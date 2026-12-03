@@ -1,0 +1,6 @@
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(MD4C REQUIRED IMPORTED_TARGET md4c)
+add_library(notaker_markdown markdown.cpp highlight.cpp)
+target_include_directories(notaker_markdown PUBLIC include)
+target_link_libraries(notaker_markdown PRIVATE PkgConfig::MD4C)
+target_compile_features(notaker_markdown PUBLIC cxx_std_20)

@@ -1,0 +1,3194 @@
+#include "application.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csetjmp>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <fcntl.h>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <jpeglib.h>
+#include <map>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <notaker/library.hpp>
+#include <notaker/markdown.hpp>
+#include <notaker/tools.hpp>
+#include <png.h>
+#include <poll.h>
+#include <rummage/core/event_loop.hpp>
+#include <rummage/platform/accessibility.hpp>
+#include <rummage/ui/activation.hpp>
+#include <rummage/ui/clipboard.hpp>
+#include <rummage/ui/egl_context.hpp>
+#include <rummage/ui/text_field.hpp>
+#include <rummage/ui/texture.hpp>
+#include <rummage/ui/window.hpp>
+#include <set>
+#include <sstream>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
+
+#include "editor/editor.hpp"
+
+namespace notaker {
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+using rummage::core::EventLoop;
+
+namespace {
+bool inside(ui::Rect r, float x, float y) {
+    return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+}
+
+std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f)
+        throw std::runtime_error("Cannot read " + p.string());
+    return {std::istreambuf_iterator<char>(f), {}};
+}
+
+std::string lower(std::string s) {
+    for (auto& c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string short_date(const std::string& s) {
+    std::tm parsed{};
+    std::istringstream in(s.substr(0, 19));
+    in >> std::get_time(&parsed, "%Y-%m-%dT%H:%M:%S");
+    if (in.fail())
+        return s;
+    auto utc = timegm(&parsed);
+    std::tm local{};
+    localtime_r(&utc, &local);
+    char text[40]{};
+    std::strftime(text, sizeof(text), "%Y-%m-%d  %H:%M", &local);
+    return text;
+}
+
+std::string decode_uri(std::string s) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            auto digit = [](char c) {
+                if (c >= '0' && c <= '9')
+                    return c - '0';
+                if (c >= 'A' && c <= 'F')
+                    return c - 'A' + 10;
+                if (c >= 'a' && c <= 'f')
+                    return c - 'a' + 10;
+                return -1;
+            };
+            int a = digit(s[i + 1]), b = digit(s[i + 2]);
+            if (a >= 0 && b >= 0) {
+                out.push_back(static_cast<char>(a * 16 + b));
+                i += 2;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+std::string language_for(const fs::path& path) {
+    auto e = path.extension().string();
+    if (e == ".py")
+        return "python";
+    if (e == ".c")
+        return "c";
+    if (e == ".cpp" || e == ".cc" || e == ".hpp" || e == ".h")
+        return "cpp";
+    return {};
+}
+
+struct Worker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> tasks;
+    bool done{};
+    std::thread thread{[this] {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [this] { return done || !tasks.empty(); });
+                if (done && tasks.empty())
+                    return;
+                task = std::move(tasks.front());
+                tasks.pop_front();
+            }
+            try {
+                task();
+            } catch (const std::exception& e) {
+                std::cerr << "Worker: " << e.what() << '\n';
+            }
+        }
+    }};
+
+    ~Worker() {
+        {
+            std::lock_guard lock(mutex);
+            done = true;
+        }
+        cv.notify_one();
+        thread.join();
+    }
+
+    void post(std::function<void()> f) {
+        {
+            std::lock_guard lock(mutex);
+            tasks.push_back(std::move(f));
+        }
+        cv.notify_one();
+    }
+};
+
+struct Session {
+    Note note;
+    std::shared_ptr<Document> document;
+    std::uint64_t saved{};
+    bool saving{}, save_again{}, conflict{}, operation{}, deleted{}, dirty_since{},
+        external_missing{};
+    std::uint64_t recovery_version{~std::uint64_t{0}};
+    std::string pending_reason;
+    EventLoop::SourceId autosave_timer{}, checkpoint_timer{};
+    Clock::time_point edited = Clock::now(), first_dirty = Clock::now();
+    std::string status = "Saved";
+    std::vector<Diagnostic> diagnostics;
+    std::string recreate_source;
+    bool recreate_empty{};
+
+    bool dirty() const { return document->version() != saved; }
+};
+
+struct PreviewPiece {
+    std::string text, target;
+    unsigned flags{};
+    float x{}, y{}, width{}, height{}, size{};
+    ui::Typeface face{ui::Typeface::proportional};
+    bool is_image{}, rule{}, code{}, heading{};
+};
+
+struct LanguageServerState {
+    std::string key;
+    std::shared_ptr<LanguageServerSession> session;
+};
+
+struct View {
+    std::unique_ptr<ui::Window> window;
+    bool scratch{}, preview{}, closing{}, help{}, awaiting_initial{};
+    std::shared_ptr<Session> session;
+    std::unique_ptr<Editor> editor;
+    std::string notebook = "Journal", query, status;
+    std::set<std::string> search_matches;
+    std::map<std::string, std::string> selected_by_notebook;
+    std::map<std::string, std::weak_ptr<Session>> selected_sessions;
+
+    struct Position {
+        std::size_t cursor, anchor;
+        float scroll;
+    };
+
+    std::map<const Session*, Position> positions;
+    float list_scroll{}, preview_scroll{}, panel_scroll{};
+    ui::Rect editor_rect{};
+    std::vector<std::pair<ui::Rect, std::function<void()>>> buttons;
+    std::unique_ptr<ui::TextField> prompt;
+    std::uint64_t prompt_generation{};
+    std::size_t tab_start{};
+    std::string prompt_title;
+    std::function<void(std::string)> prompt_done;
+    std::vector<std::string> panel_lines;
+    std::vector<std::function<void()>> panel_actions;
+    std::string panel_title;
+    std::function<void()> apply_pending;
+    std::string pending_preview;
+    std::stop_source tool_cancel;
+    std::uint64_t tool_generation{};
+    bool continuous{};
+    EventLoop::SourceId diagnostics_timer{};
+    std::shared_ptr<LanguageServerState> server_state = std::make_shared<LanguageServerState>();
+
+    ~View() { tool_cancel.request_stop(); }
+
+    std::uint64_t preview_version = ~std::uint64_t{0};
+    MarkdownDocument parsed;
+    std::uint64_t preview_requested = ~std::uint64_t{0}, preview_layout_version = ~std::uint64_t{0};
+    float preview_width{}, preview_scale{}, preview_height{};
+    std::vector<PreviewPiece> preview_pieces;
+};
+
+// A per-library Unix socket forwards launch requests; the library lock remains authoritative.
+class Instance {
+public:
+    int fd{-1};
+    fs::path path;
+    bool owner{};
+
+    explicit Instance(const fs::path& root) {
+        auto canonical = fs::weakly_canonical(fs::absolute(root)).string();
+        std::uint64_t hash = 1469598103934665603ULL;
+        for (unsigned char c : canonical) {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+        const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+        fs::path dir = runtime ? fs::path(runtime)
+                               : fs::path("/tmp") / ("notaker-" + std::to_string(getuid()));
+        fs::create_directories(dir);
+        struct stat st{};
+        if (stat(dir.c_str(), &st) || st.st_uid != getuid())
+            throw std::runtime_error("Unsafe runtime directory");
+        if (!runtime)
+            chmod(dir.c_str(), 0700);
+        path = dir / ("notaker-" + std::to_string(hash) + ".sock");
+        if (path.string().size() >= sizeof(sockaddr_un::sun_path))
+            throw std::runtime_error("Runtime socket path too long");
+    }
+
+    ~Instance() {
+        if (fd >= 0)
+            ::close(fd);
+        if (owner)
+            ::unlink(path.c_str());
+    }
+
+    sockaddr_un address() const {
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::strncpy(a.sun_path, path.c_str(), sizeof(a.sun_path) - 1);
+        return a;
+    }
+
+    bool forward(const Options& o) {
+        int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (client < 0)
+            return false;
+        auto a = address();
+        if (connect(client, reinterpret_cast<sockaddr*>(&a), sizeof(a))) {
+            ::close(client);
+            return false;
+        }
+        timeval timeout{2, 0};
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        auto msg = nlohmann::json{{"scratch", o.scratch}, {"token", o.activation}}.dump() + "\n";
+        std::size_t offset = 0;
+        while (offset < msg.size()) {
+            auto n = send(client, msg.data() + offset, msg.size() - offset, MSG_NOSIGNAL);
+            if (n <= 0) {
+                ::close(client);
+                throw std::runtime_error("Existing NoTaker instance did not accept launch request");
+            }
+            offset += static_cast<std::size_t>(n);
+        }
+        char reply[3]{};
+        auto n = recv(client, reply, 2, MSG_WAITALL);
+        ::close(client);
+        if (n != 2 || std::string_view(reply, 2) != "OK")
+            throw std::runtime_error(
+                "Existing NoTaker instance did not acknowledge launch request");
+        return true;
+    }
+
+    void listen() {
+        ::unlink(path.c_str());
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0)
+            throw std::runtime_error("Cannot create launch socket");
+        auto a = address();
+        if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) || ::listen(fd, 8))
+            throw std::runtime_error("Cannot bind launch socket");
+        chmod(path.c_str(), 0600);
+        owner = true;
+    }
+};
+
+struct Picture {
+    unsigned w{}, h{};
+    std::vector<std::uint8_t> rgba;
+    std::shared_ptr<ui::Texture> texture;
+    bool loaded{};
+    std::uint64_t used{};
+};
+
+Picture load_png(const fs::path& path) {
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_file(&image, path.c_str()))
+        return {};
+    if (image.width > 8192 || image.height > 8192 ||
+        static_cast<std::uint64_t>(image.width) * image.height > 16 * 1024 * 1024) {
+        png_image_free(&image);
+        return {};
+    }
+    image.format = PNG_FORMAT_RGBA;
+    Picture p;
+    p.w = image.width;
+    p.h = image.height;
+    p.rgba.resize(PNG_IMAGE_SIZE(image));
+    if (!png_image_finish_read(&image, nullptr, p.rgba.data(), 0, nullptr)) {
+        png_image_free(&image);
+        return {};
+    }
+    png_image_free(&image);
+    return p;
+}
+
+struct JpegFailure {
+    jpeg_error_mgr base;
+    std::jmp_buf jump;
+};
+
+void jpeg_failure(j_common_ptr common) {
+    auto* failure = reinterpret_cast<JpegFailure*>(common->err);
+    std::longjmp(failure->jump, 1);
+}
+
+Picture load_jpeg(const fs::path& path) {
+    struct State {
+        Picture picture;
+        jpeg_decompress_struct decoder{};
+        JpegFailure failure{};
+        FILE* file{};
+        bool created{};
+
+        ~State() {
+            if (created)
+                jpeg_destroy_decompress(&decoder);
+            if (file)
+                std::fclose(file);
+        }
+    };
+
+    const auto state = std::make_unique<State>();
+    state->file = std::fopen(path.c_str(), "rb");
+    if (!state->file)
+        return {};
+    state->decoder.err = jpeg_std_error(&state->failure.base);
+    state->failure.base.error_exit = jpeg_failure;
+    // Objects mutated by libjpeg and output storage live on the heap, so longjmp
+    // does not leave a modified automatic C++ object with indeterminate state.
+    if (setjmp(state->failure.jump))
+        return {};
+    state->created = true;
+    jpeg_create_decompress(&state->decoder);
+    jpeg_stdio_src(&state->decoder, state->file);
+    jpeg_read_header(&state->decoder, TRUE);
+    if (state->decoder.image_width > 8192 || state->decoder.image_height > 8192 ||
+        static_cast<std::uint64_t>(state->decoder.image_width) * state->decoder.image_height >
+            16 * 1024 * 1024)
+        return {};
+    state->decoder.out_color_space = JCS_EXT_RGBA;
+    jpeg_start_decompress(&state->decoder);
+    state->picture.w = state->decoder.output_width;
+    state->picture.h = state->decoder.output_height;
+    state->picture.rgba.resize(static_cast<std::size_t>(state->picture.w) * state->picture.h * 4);
+    while (state->decoder.output_scanline < state->decoder.output_height) {
+        auto* row = state->picture.rgba.data() +
+                    static_cast<std::size_t>(state->decoder.output_scanline) * state->picture.w * 4;
+        jpeg_read_scanlines(&state->decoder, &row, 1);
+    }
+    jpeg_finish_decompress(&state->decoder);
+    return std::move(state->picture);
+}
+
+Picture load_picture(const fs::path& path) {
+    std::error_code error;
+    const auto size = fs::file_size(path, error);
+    if (error || size > 64 * 1024 * 1024)
+        return {};
+    std::ifstream input(path, std::ios::binary);
+    unsigned char magic[8]{};
+    input.read(reinterpret_cast<char*>(magic), 8);
+    if (magic[0] == 0x89 && magic[1] == 'P' && magic[2] == 'N' && magic[3] == 'G')
+        return load_png(path);
+    if (magic[0] == 0xff && magic[1] == 0xd8)
+        return load_jpeg(path);
+    return {};
+}
+
+}  // namespace
+
+class Application {
+    using SearchIndex = std::vector<std::pair<std::string, std::string>>;
+    Options options_;
+    Instance& instance_;
+    Library library_;
+    EventLoop loop_;
+    ui::Display display_;
+    ui::EglContext egl_{display_};
+    ui::FontSystem fonts_;
+    rummage::platform::Accessibility accessibility_{loop_};
+    ui::Seat seat_{display_};
+    ui::Clipboard clipboard_{display_, loop_};
+    ui::Activation activation_{display_, loop_};
+    std::vector<std::unique_ptr<View>> views_;
+    std::map<std::string, std::shared_ptr<Session>> sessions_;
+    std::vector<Note> notes_;
+    std::shared_ptr<const SearchIndex> search_index_ = std::make_shared<SearchIndex>();
+    std::vector<std::string> notebooks_;
+    std::map<std::string, Picture> images_;
+    nlohmann::json theme_overrides_;
+    std::uint64_t image_use_{};
+    Palette palette_;
+    bool light_{};
+    bool refreshing_{};
+    std::string scratch_path_;
+    int main_width_{1180}, main_height_{780}, scratch_width_{480}, scratch_height_{400};
+    // Workers are destroyed before UI/platform/library state, so callbacks cannot race destruction.
+    int theme_watch_{-1};
+    int library_watch_{-1};
+    std::map<int, fs::path> library_watch_paths_;
+    EventLoop::SourceId library_watch_timer_{};
+    bool refresh_again_{}, library_loaded_{};
+    std::uint64_t discovery_generation_{};
+    std::stop_source discovery_stop_;
+    Worker discovery_worker_;
+    Worker worker_;
+    Worker tool_worker_;
+
+public:
+    Application(Options options, Instance& instance)
+        : options_(std::move(options)), instance_(instance), library_(options_.library) {
+        display_.attach(loop_);
+        seat_.attach(loop_);
+        instance_.listen();
+        accessibility_.set_ready_handler([this] { redraw(); });
+        notebooks_ = {"Journal"};
+        try {
+            auto config =
+                nlohmann::json::parse(read_file(library_.root() / ".notaker" / "ui.json"));
+            light_ = config.value("light", false);
+            scratch_path_ = config.value("scratch", "");
+            main_width_ = std::clamp(config.value("main_width", 1180), 760, 4096);
+            main_height_ = std::clamp(config.value("main_height", 780), 460, 2160);
+            scratch_width_ = std::clamp(config.value("scratch_width", 480), 320, 1600);
+            scratch_height_ = std::clamp(config.value("scratch_height", 400), 200, 1600);
+        } catch (...) {
+        }
+        apply_palette();
+        try {
+            theme_overrides_ =
+                nlohmann::json::parse(read_file(library_.root() / ".notaker" / "theme.json"));
+            apply_palette();
+        } catch (...) {
+            theme_overrides_ = nlohmann::json::object();
+            apply_palette();
+        }
+        theme_watch_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (theme_watch_ >= 0) {
+            inotify_add_watch(theme_watch_, (library_.root() / ".notaker").c_str(),
+                              IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE);
+            loop_.add_fd(theme_watch_, POLLIN, [this](short) {
+                alignas(inotify_event) char events[4096];
+                auto count = read(theme_watch_, events, sizeof(events));
+                for (std::size_t at = 0; count > 0 && at < static_cast<std::size_t>(count);) {
+                    auto* event = reinterpret_cast<inotify_event*>(events + at);
+                    if (event->len && std::string_view(event->name) == "theme.json") {
+                        worker_.post([this] {
+                            try {
+                                nlohmann::json theme = nlohmann::json::object();
+                                auto path = library_.root() / ".notaker" / "theme.json";
+                                if (fs::exists(path))
+                                    theme = nlohmann::json::parse(read_file(path));
+                                loop_.post([this, theme] {
+                                    auto old = theme_overrides_;
+                                    try {
+                                        theme_overrides_ = theme;
+                                        apply_palette();
+                                        redraw();
+                                    } catch (...) {
+                                        theme_overrides_ = old;
+                                        apply_palette();
+                                        for (auto& v : views_)
+                                            v->status =
+                                                "Invalid theme.json; keeping previous theme";
+                                        redraw();
+                                    }
+                                });
+                            } catch (const std::exception& e) {
+                                auto message = std::string(e.what());
+                                loop_.post([this, message] {
+                                    for (auto& v : views_)
+                                        v->status = "Theme: " + message;
+                                    redraw();
+                                });
+                            }
+                        });
+                    }
+                    at += sizeof(inotify_event) + event->len;
+                }
+            });
+        }
+        seat_.set_key_handler([this](const ui::KeyEvent& e) {
+            if (auto* v = view_for(seat_.keyboard_surface()))
+                key(*v, e);
+        });
+        seat_.set_pointer_handler([this](const ui::PointerEvent& e) {
+            if (auto* v = view_for(seat_.pointer_surface()))
+                pointer(*v, e);
+        });
+        seat_.set_text_input_provider([this] {
+            if (auto* v = view_for(seat_.keyboard_surface())) {
+                if (v->prompt)
+                    return v->prompt->input_state();
+                if (v->editor)
+                    return v->editor->input_state();
+            }
+            return ui::TextInputState{};
+        });
+        seat_.set_focus_handler([this](wl_surface* surface) {
+            for (auto& v : views_) {
+                if (v->editor)
+                    v->editor->focused = v->window->surface() == surface;
+                v->window->request_redraw();
+            }
+        });
+        clipboard_.set_drop_handler([this](const ui::DropEvent& e) {
+            auto* v = view_for(clipboard_.drop_surface());
+            if (!v)
+                return;
+            if (e.kind == ui::DropEvent::Kind::enter) {
+                auto types = clipboard_.drop_types();
+                auto type = preferred(types);
+                clipboard_.accept_drop(type.empty() ? std::nullopt : std::optional(type),
+                                       ui::kDndCopy, ui::kDndCopy);
+            }
+            if (e.kind == ui::DropEvent::Kind::drop)
+                paste(*v, false, true);
+        });
+        loop_.add_fd(instance_.fd, POLLIN, [this](short) { accept_launch(); });
+        open(options_.scratch, options_.activation);
+        watch_library();
+        refresh();
+        if (options_.smoke_seconds > 0)
+            loop_.add_timer(std::chrono::seconds(options_.smoke_seconds), 0ms, [this] {
+                for (auto& v : views_)
+                    v->closing = true;
+                flush_close();
+            });
+    }
+
+    ~Application() {
+        discovery_stop_.request_stop();
+        for (auto& v : views_)
+            v->tool_cancel.request_stop();
+        if (theme_watch_ >= 0)
+            ::close(theme_watch_);
+        if (library_watch_ >= 0)
+            ::close(library_watch_);
+    }
+
+    int run() { return loop_.run(); }
+
+private:
+    void apply_palette() {
+        auto p = light_ ? Palette::light() : Palette{};
+        auto set = [this](const char* key, ui::Color& color) {
+            if (!theme_overrides_.contains(key))
+                return;
+            auto value = theme_overrides_.at(key).get<std::string>();
+            if (value.size() != 7 || value[0] != '#' ||
+                value.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
+                throw std::runtime_error("Theme colours must use #RRGGBB");
+            color = ui::Color::rgb(
+                static_cast<std::uint32_t>(std::stoul(value.substr(1), nullptr, 16)));
+        };
+        set("background", p.background);
+        set("panel", p.panel);
+        set("raised", p.raised);
+        set("text", p.text);
+        set("muted", p.muted);
+        set("accent", p.accent);
+        set("selection", p.selection);
+        set("error", p.error);
+        set("keyword", p.keyword);
+        set("string", p.string);
+        set("number", p.number);
+        set("type", p.type);
+        palette_ = p;
+    }
+
+    View* view_for(wl_surface* surface) {
+        for (auto& v : views_)
+            if (v->window->surface() == surface)
+                return v.get();
+        return nullptr;
+    }
+
+    bool live(View* ptr) const {
+        return std::any_of(views_.begin(), views_.end(), [ptr](auto& v) { return v.get() == ptr; });
+    }
+
+    void redraw() {
+        for (auto& v : views_)
+            v->window->request_redraw();
+    }
+
+    void watch_library() {
+        library_watch_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (library_watch_ < 0) {
+            for (auto& view : views_)
+                view->status = "File watching unavailable; Ctrl+R reloads from disk";
+            return;
+        }
+        sync_library_watches(
+            {library_.root(), library_.root() / "Journal", library_.root() / "Notebooks"});
+        loop_.add_fd(library_watch_, POLLIN, [this](short) {
+            alignas(inotify_event) char events[16384];
+            bool changed = false;
+            for (;;) {
+                const auto count = ::read(library_watch_, events, sizeof(events));
+                if (count <= 0)
+                    break;
+                for (std::size_t offset = 0; offset < static_cast<std::size_t>(count);) {
+                    const auto* event = reinterpret_cast<const inotify_event*>(events + offset);
+                    if (event->mask & IN_IGNORED)
+                        library_watch_paths_.erase(event->wd);
+                    else if (event->mask &
+                             (IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_CREATE |
+                              IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW)) {
+                        const std::string_view name =
+                            event->len ? std::string_view(event->name) : std::string_view{};
+                        if (name.empty() || (!name.starts_with('.') && name != "attachments"))
+                            changed = true;
+                    }
+                    offset += sizeof(inotify_event) + event->len;
+                }
+            }
+            if (changed) {
+                if (library_watch_timer_)
+                    loop_.remove(library_watch_timer_);
+                library_watch_timer_ = loop_.add_timer(150ms, 0ms, [this] {
+                    library_watch_timer_ = 0;
+                    refresh();
+                });
+            }
+        });
+    }
+
+    void sync_library_watches(const std::vector<fs::path>& directories) {
+        if (library_watch_ < 0)
+            return;
+        for (auto it = library_watch_paths_.begin(); it != library_watch_paths_.end();) {
+            if (std::find(directories.begin(), directories.end(), it->second) ==
+                directories.end()) {
+                ::inotify_rm_watch(library_watch_, it->first);
+                it = library_watch_paths_.erase(it);
+            } else
+                ++it;
+        }
+        for (const auto& path : directories) {
+            if (std::any_of(library_watch_paths_.begin(), library_watch_paths_.end(),
+                            [&](const auto& pair) { return pair.second == path; }))
+                continue;
+            const int wd = ::inotify_add_watch(
+                library_watch_, path.c_str(),
+                IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_ATTRIB |
+                    IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW);
+            if (wd >= 0)
+                library_watch_paths_[wd] = path;
+        }
+    }
+
+    void external_conflict(const std::shared_ptr<Session>& s, bool missing) {
+        s->conflict = true;
+        s->external_missing = missing;
+        s->status = missing ? "Removed externally. Ctrl+S keeps a new copy; Ctrl+R preserves "
+                              "recovery and closes this entry."
+                            : "Changed externally. Local edits retained; Ctrl+R preserves recovery "
+                              "and loads disk.";
+        for (auto& view : views_)
+            if (view->session == s) {
+                view->closing = false;
+                view->status.clear();
+            }
+        const auto version = s->document->version();
+        if (s->recovery_version == version)
+            return;
+        s->recovery_version = version;
+        const auto note = s->note;
+        const auto body = s->document->text();
+        worker_.post([this, s, note, body, version] {
+            try {
+                const auto path = library_.preserve_recovery(note, body);
+                loop_.post([this, s, path, version] {
+                    if (s->conflict && s->recovery_version == version) {
+                        s->status += " Recovery: " + path.string();
+                        redraw();
+                    }
+                });
+            } catch (const std::exception& e) {
+                const auto error = std::string(e.what());
+                loop_.post([this, s, error] {
+                    s->status += " Recovery failed: " + error;
+                    redraw();
+                });
+            }
+        });
+    }
+
+    void search(View& view) {
+        view.search_matches.clear();
+        if (view.query.empty())
+            return;
+        auto* ptr = &view;
+        const auto query = view.query;
+        const auto index = search_index_;
+        worker_.post([this, ptr, query, index] {
+            const auto needle = lower(query);
+            std::set<std::string> matches;
+            for (const auto& [path, text] : *index)
+                if (text.find(needle) != std::string::npos)
+                    matches.insert(path);
+            loop_.post([this, ptr, query, index, matches = std::move(matches)]() mutable {
+                if (!live(ptr) || ptr->query != query || search_index_ != index)
+                    return;
+                ptr->search_matches = std::move(matches);
+                redraw();
+            });
+        });
+    }
+
+    void refresh() {
+        const auto generation = ++discovery_generation_;
+        if (refreshing_) {
+            refresh_again_ = true;
+            return;
+        }
+        refreshing_ = true;
+        discovery_worker_.post([this, generation] {
+            try {
+                auto books = library_.notebooks();
+                loop_.post([this, generation, books] {
+                    if (generation == discovery_generation_) {
+                        notebooks_ = books;
+                        redraw();
+                    }
+                });
+                auto notes = library_.list_notes({}, discovery_stop_.get_token());
+                auto index = std::make_shared<SearchIndex>();
+                index->reserve(notes.size());
+                for (const auto& note : notes)
+                    index->emplace_back(note.path.string(), lower(note.title + "\n" + note.body));
+                std::vector<fs::path> directories{library_.root()};
+                for (const auto& name : {"Journal", "Notebooks"}) {
+                    const auto base = library_.root() / name;
+                    if (!fs::exists(base))
+                        continue;
+                    directories.push_back(base);
+                    for (auto it = fs::recursive_directory_iterator(base);
+                         it != fs::recursive_directory_iterator{}; ++it) {
+                        if (it->is_symlink() || it->path().filename().string().starts_with('.')) {
+                            if (it->is_directory())
+                                it.disable_recursion_pending();
+                            continue;
+                        }
+                        if (it->is_directory())
+                            directories.push_back(it->path());
+                    }
+                }
+                loop_.post([this, generation, notes = std::move(notes), books = std::move(books),
+                            index, directories = std::move(directories)]() mutable {
+                    if (generation != discovery_generation_) {
+                        refreshing_ = false;
+                        refresh_again_ = false;
+                        refresh();
+                        return;
+                    }
+                    const auto active = sessions_;
+                    for (const auto& [key, s] : active) {
+                        if (s->note.path.empty() || s->deleted || s->saving || s->operation)
+                            continue;
+                        auto found =
+                            std::find_if(notes.begin(), notes.end(),
+                                         [&](const Note& note) { return note.id == s->note.id; });
+                        if (found == notes.end())
+                            found = std::find_if(notes.begin(), notes.end(), [&](const Note& note) {
+                                return note.path == s->note.path;
+                            });
+                        if (found == notes.end()) {
+                            external_conflict(s, true);
+                            continue;
+                        }
+                        if (found->disk_content == s->note.disk_content &&
+                            found->path == s->note.path && found->title == s->note.title)
+                            continue;
+                        if (s->dirty() || s->conflict) {
+                            external_conflict(s, false);
+                            continue;
+                        }
+                        const bool moved = found->path != s->note.path;
+                        s->note = *found;
+                        if (s->document->text() != found->body)
+                            s->document->reset(found->body);
+                        s->saved = s->document->version();
+                        s->status = "Updated from disk";
+                        s->diagnostics.clear();
+                        if (moved)
+                            remember_session(s);
+                        for (auto& view : views_)
+                            if (view->session == s) {
+                                view->editor->cursor = view->editor->anchor = 0;
+                                view->editor->diagnostics.clear();
+                                view->preview_version = ~std::uint64_t{0};
+                                view->apply_pending = {};
+                            }
+                    }
+                    notes_ = std::move(notes);
+                    search_index_ = index;
+                    for (auto& view : views_)
+                        search(*view);
+                    notebooks_ = std::move(books);
+                    sync_library_watches(directories);
+                    refreshing_ = false;
+                    library_loaded_ = true;
+                    for (auto& view : views_)
+                        if (view->awaiting_initial) {
+                            view->awaiting_initial = false;
+                            if (!view->session || view->session->dirty() || view->session->saving ||
+                                view->session->operation ||
+                                !view->session->document->text().empty() ||
+                                view->session->note.title != "Untitled")
+                                continue;
+                            for (const auto& note : notes_)
+                                if (view->scratch
+                                        ? (!scratch_path_.empty() && note.path == scratch_path_ &&
+                                           note.notebook == "Journal")
+                                        : note.notebook == view->notebook) {
+                                    select_note(*view, note);
+                                    break;
+                                }
+                        }
+                    redraw();
+                    if (refresh_again_) {
+                        refresh_again_ = false;
+                        refresh();
+                    }
+                });
+            } catch (const std::exception& e) {
+                const auto error = std::string(e.what());
+                loop_.post([this, error] {
+                    refreshing_ = false;
+                    for (auto& view : views_)
+                        view->status = "Library: " + error;
+                    redraw();
+                    if (refresh_again_) {
+                        refresh_again_ = false;
+                        refresh();
+                    }
+                });
+            }
+        });
+    }
+
+    void config() {
+        nlohmann::json j{{"light", light_},
+                         {"scratch", scratch_path_},
+                         {"main_width", main_width_},
+                         {"main_height", main_height_},
+                         {"scratch_width", scratch_width_},
+                         {"scratch_height", scratch_height_}};
+        auto path = library_.root() / ".notaker" / "ui.json";
+        auto value = j.dump(2);
+        worker_.post([path, value] {
+            auto temp = path;
+            temp += ".tmp";
+            {
+                std::ofstream f(temp);
+                f << value;
+                if (!f)
+                    throw std::runtime_error("Cannot save UI settings");
+            }
+            fs::rename(temp, path);
+        });
+    }
+
+    void accept_launch() {
+        for (;;) {
+            int client = accept4(instance_.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (client < 0)
+                break;
+
+            struct Pending {
+                int fd;
+                std::string bytes;
+                EventLoop::SourceId source{}, timer{};
+            };
+
+            auto request = std::make_shared<Pending>();
+            request->fd = client;
+            auto close_request = [this, request] {
+                if (request->fd < 0)
+                    return;
+                loop_.remove(request->source);
+                loop_.remove(request->timer);
+                ::close(request->fd);
+                request->fd = -1;
+            };
+            request->timer = loop_.add_timer(2s, 0ms, close_request);
+            request->source =
+                loop_.add_fd(client, POLLIN | POLLHUP, [this, request, close_request](short) {
+                    char buffer[4096];
+                    auto n = read(request->fd, buffer, sizeof(buffer));
+                    if (n > 0)
+                        request->bytes.append(buffer, static_cast<std::size_t>(n));
+                    bool ready = request->bytes.find('\n') != std::string::npos;
+                    if (ready) {
+                        try {
+                            auto message = nlohmann::json::parse(request->bytes);
+                            open(message.value("scratch", false), message.value("token", ""));
+                            (void)send(request->fd, "OK", 2, MSG_NOSIGNAL);
+                        } catch (const std::exception& e) {
+                            std::cerr << "Launch request: " << e.what() << '\n';
+                        }
+                        close_request();
+                    } else if (n == 0 || request->bytes.size() > 8192 ||
+                               (n < 0 && errno != EAGAIN && errno != EINTR))
+                        close_request();
+                });
+        }
+    }
+
+    std::shared_ptr<Session> blank(std::string notebook) {
+        auto s = std::make_shared<Session>();
+        s->note.notebook = std::move(notebook);
+        s->note.title = "Untitled";
+        s->note.kind = s->note.notebook == "Journal" ? "journal" : "note";
+        s->document = std::make_shared<Document>();
+        s->saved = s->document->version();
+        s->status = "New entry";
+        sessions_["draft:" + Library::new_id()] = s;
+        return s;
+    }
+
+    void attach(View& v, std::shared_ptr<Session> s) {
+        release_language_server(v);
+        if (v.editor && v.session)
+            v.positions[v.session.get()] = {v.editor->cursor, v.editor->anchor, v.editor->scroll};
+        if (v.session && v.session != s && v.session->dirty() && !v.session->deleted)
+            save(v.session, "leave");
+        v.awaiting_initial = false;
+        v.session = std::move(s);
+        if (std::find(notebooks_.begin(), notebooks_.end(), v.session->note.notebook) ==
+            notebooks_.end()) {
+            notebooks_.push_back(v.session->note.notebook);
+            std::sort(notebooks_.begin() + 1, notebooks_.end());
+        }
+        v.selected_sessions[v.session->note.notebook] = v.session;
+        v.editor = std::make_unique<Editor>(v.session->document);
+        const auto language = language_for(v.session->note.path);
+        v.editor->language = language.empty() ? "markdown" : language;
+        const auto weak = std::weak_ptr(v.session);
+        auto* ptr = &v;
+        v.editor->can_edit = [weak] {
+            auto session = weak.lock();
+            return session && !session->operation && !session->deleted;
+        };
+        v.editor->changed = [this, weak] {
+            if (auto session = weak.lock())
+                edited(session);
+        };
+        v.editor->copy_text = [this](std::string text) {
+            clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
+                             seat_.input_serial());
+        };
+        v.editor->paste_text = [this, ptr] {
+            if (live(ptr))
+                paste(*ptr);
+        };
+        if (auto it = v.positions.find(v.session.get()); it != v.positions.end()) {
+            v.editor->cursor = std::min(it->second.cursor, v.session->document->size());
+            v.editor->anchor = std::min(it->second.anchor, v.session->document->size());
+            v.editor->scroll = it->second.scroll;
+        }
+        v.editor->normalize_selection();
+        v.preview_version = v.preview_requested = v.preview_layout_version = ~std::uint64_t{0};
+        v.preview_scroll = 0;
+        v.panel_lines.clear();
+        v.panel_actions.clear();
+        v.panel_scroll = 0;
+        v.apply_pending = {};
+        v.status.clear();
+        schedule_diagnostics(v);
+        redraw();
+    }
+
+    void select_note(View& v, const Note& note) {
+        auto key = note.path.string();
+        auto it = sessions_.find(key);
+        std::shared_ptr<Session> s;
+        if (it != sessions_.end())
+            s = it->second;
+        else {
+            s = std::make_shared<Session>();
+            s->note = note;
+            s->document = std::make_shared<Document>(note.body);
+            s->saved = s->document->version();
+            sessions_[key] = s;
+        }
+        v.selected_by_notebook[v.notebook] = key;
+        attach(v, s);
+    }
+
+    void open(bool scratch, const std::string& token = {}) {
+        for (auto& v : views_)
+            if (v->scratch == scratch) {
+                v->closing = false;
+                activation_.activate(token, v->window->surface());
+                v->window->request_redraw();
+                return;
+            }
+        auto v = std::make_unique<View>();
+        v->scratch = scratch;
+        auto* raw = v.get();
+        v->window = std::make_unique<ui::Window>(
+            display_, egl_, fonts_,
+            ui::WindowOptions{.title = scratch ? "NoTaker Scratch" : "NoTaker",
+                              .app_id = scratch ? "notaker-scratch" : "notaker",
+                              .width = scratch ? scratch_width_ : main_width_,
+                              .height = scratch ? scratch_height_ : main_height_,
+                              .min_width = scratch ? 320 : 760,
+                              .min_height = scratch ? 200 : 460,
+                              .background = palette_.background,
+                              .parent_window = {}});
+        v->window->set_draw_handler(
+            [this, raw](ui::Renderer& r, const ui::Rect& rect) { draw(*raw, r, rect); });
+        v->window->set_close_handler([this, raw] {
+            if (raw->scratch) {
+                scratch_width_ = raw->window->width();
+                scratch_height_ = raw->window->height();
+            } else {
+                main_width_ = raw->window->width();
+                main_height_ = raw->window->height();
+            }
+            config();
+            raw->closing = true;
+            if (raw->session && raw->session->dirty())
+                save(raw->session, "close");
+            flush_close();
+        });
+        if (!token.empty())
+            v->window->set_frame_shown_handler([this, raw, token] {
+                activation_.activate(token, raw->window->surface());
+                raw->window->set_frame_shown_handler({});
+            });
+        views_.push_back(std::move(v));
+        bool selected = false;
+        if (scratch && !scratch_path_.empty())
+            for (auto& n : notes_)
+                if (n.path == scratch_path_ && n.notebook == "Journal") {
+                    select_note(*raw, n);
+                    selected = true;
+                    break;
+                }
+        if (!selected && !scratch)
+            for (auto& n : notes_)
+                if (n.notebook == "Journal") {
+                    select_note(*raw, n);
+                    selected = true;
+                    break;
+                }
+        if (!selected)
+            attach(*raw, blank("Journal"));
+        raw->awaiting_initial = !library_loaded_;
+        if (scratch && !selected && !scratch_path_.empty()) {
+            const auto path = fs::path(scratch_path_);
+            const auto initial = raw->session;
+            worker_.post([this, raw, path, initial] {
+                try {
+                    if (!fs::exists(path))
+                        return;
+                    auto note = library_.load(path);
+                    loop_.post([this, raw, initial, note = std::move(note)] {
+                        if (live(raw) && raw->session == initial && !initial->dirty() &&
+                            !initial->saving && !initial->operation &&
+                            initial->document->size() == 0 && note.notebook == "Journal")
+                            select_note(*raw, note);
+                    });
+                } catch (const std::exception& error) {
+                    report(raw, "Scratch recovery: " + std::string(error.what()));
+                }
+            });
+        }
+        raw->window->request_redraw();
+    }
+
+    void edited(const std::shared_ptr<Session>& s) {
+        if (!s->dirty())
+            return;
+        const auto now = Clock::now();
+        if (!s->dirty_since) {
+            s->first_dirty = now;
+            s->dirty_since = true;
+        }
+        s->edited = now;
+        if (!s->conflict)
+            s->status = "Unsaved";
+        if (s->autosave_timer)
+            loop_.remove(s->autosave_timer);
+        if (s->checkpoint_timer)
+            loop_.remove(s->checkpoint_timer);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - s->first_dirty);
+        const auto delay = std::max(0ms, std::min(750ms, 5000ms - elapsed));
+        s->autosave_timer = loop_.add_timer(delay, 0ms, [this, s] {
+            s->autosave_timer = 0;
+            save(s, "autosave");
+        });
+        const auto version = s->document->version();
+        s->checkpoint_timer = loop_.add_timer(30s, 0ms, [this, s, version] {
+            s->checkpoint_timer = 0;
+            if (s->document->version() == version && !s->note.path.empty())
+                save(s, "checkpoint");
+        });
+        s->diagnostics.clear();
+        for (auto& v : views_)
+            if (v->session == s) {
+                v->tool_cancel.request_stop();
+                ++v->tool_generation;
+                v->editor->diagnostics.clear();
+                v->apply_pending = {};
+                v->awaiting_initial = false;
+                schedule_diagnostics(*v);
+            }
+        redraw();
+        seat_.update_text_input();
+    }
+
+    void remember_session(const std::shared_ptr<Session>& s) {
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (it->second == s)
+                it = sessions_.erase(it);
+            else
+                ++it;
+        }
+        sessions_[s->note.path.empty() ? "draft:" + Library::new_id() : s->note.path.string()] = s;
+        bool scratch = false;
+        for (auto& v : views_)
+            if (v->scratch && v->session == s)
+                scratch = true;
+        if (scratch && !s->note.path.empty()) {
+            scratch_path_ = s->note.path.string();
+            config();
+        }
+    }
+
+    void failed_save(const std::shared_ptr<Session>& s, const std::string& error, bool conflict) {
+        s->saving = false;
+        s->operation = false;
+        s->save_again = false;
+        s->pending_reason.clear();
+        s->conflict = conflict;
+        s->status = error;
+        bool shown = false;
+        for (auto& v : views_) {
+            v->closing = false;
+            if (v->session == s) {
+                v->status = error;
+                shown = true;
+            }
+        }
+        // A failed save of a note left behind by tab switching must stay reachable.
+        if (!shown && !views_.empty())
+            attach(*views_.front(), s);
+        if (conflict)
+            refresh();
+        redraw();
+    }
+
+    void save(const std::shared_ptr<Session>& s, std::string reason) {
+        if (!s || s->deleted)
+            return;
+        if (s->conflict) {
+            if (s->external_missing && reason == "save") {
+                s->recreate_empty = true;
+                auto ext = lower(s->note.path.extension().string());
+                if (ext != ".md" && ext != ".markdown")
+                    s->recreate_source = s->note.path.filename().string();
+                s->note.path.clear();
+                s->note.id.clear();
+                s->note.disk_content.clear();
+                s->conflict = false;
+                s->external_missing = false;
+            } else
+                return;
+        }
+        if (s->saving || s->operation) {
+            s->save_again = true;
+            if (reason != "autosave")
+                s->pending_reason = reason;
+            return;
+        }
+        if (!s->dirty() && reason == "autosave")
+            return;
+        auto body = s->document->text();
+        if (s->note.path.empty() && body.empty() && !s->recreate_empty) {
+            s->saved = s->document->version();
+            s->dirty_since = false;
+            s->status = "New entry";
+            flush_close();
+            return;
+        }
+        auto note = s->note;
+        const auto recreate_source = s->recreate_source;
+        const auto version = s->document->version();
+        s->saving = true;
+        s->status = "Saving…";
+        for (auto& view : views_)
+            if (view->session == s)
+                view->status.clear();
+        redraw();
+        worker_.post([this, s, note = std::move(note), body = std::move(body), version, reason,
+                      recreate_source]() mutable {
+            try {
+                if (note.path.empty()) {
+                    auto title = note.title;
+                    if (title == "Untitled") {
+                        auto first = body.substr(0, body.find('\n'));
+                        while (!first.empty() && (first[0] == '#' || first[0] == ' '))
+                            first.erase(0, 1);
+                        title = first.empty() ? "Journal entry" : first.substr(0, 80);
+                        while (!Document::valid_utf8(title))
+                            title.pop_back();
+                    }
+                    note = recreate_source.empty()
+                               ? library_.create_note(note.notebook, title, body)
+                               : library_.create_source(note.notebook, recreate_source, body);
+                } else
+                    library_.save(note, body, reason);
+                if (reason != "autosave")
+                    library_.checkpoint(note, reason);
+                loop_.post([this, s, note = std::move(note), version]() mutable {
+                    s->note = std::move(note);
+                    s->recreate_source.clear();
+                    s->recreate_empty = false;
+                    s->saved = version;
+                    s->saving = false;
+                    s->dirty_since = false;
+                    s->status = s->dirty() ? "Unsaved" : "Saved";
+                    remember_session(s);
+                    const auto pending = s->pending_reason.empty() ? "autosave" : s->pending_reason;
+                    const bool again = s->save_again;
+                    s->save_again = false;
+                    s->pending_reason.clear();
+                    if (again || s->dirty())
+                        save(s, pending);
+                    refresh();
+                    flush_close();
+                    redraw();
+                });
+            } catch (const ConflictError& e) {
+                const auto error = std::string(e.what()) +
+                                   " — Ctrl+R reloads disk and preserves current local edits";
+                loop_.post([this, s, error] { failed_save(s, error, true); });
+            } catch (const std::exception& e) {
+                const auto error = "Save failed: " + std::string(e.what());
+                loop_.post([this, s, error, note] {
+                    s->note = note;
+                    failed_save(s, error, false);
+                });
+            }
+        });
+    }
+
+    void flush_close() {
+        loop_.post([this] {
+            const bool all_closing =
+                !views_.empty() &&
+                std::all_of(views_.begin(), views_.end(), [](const auto& v) { return v->closing; });
+            if (all_closing) {
+                // Include detached drafts and notes with a previous failed save.
+                const auto sessions = sessions_;
+                for (const auto& [key, s] : sessions)
+                    if (!s->deleted && (s->dirty() || s->saving || s->operation || s->conflict)) {
+                        if (s->conflict) {
+                            failed_save(s, s->status, true);
+                            return;
+                        }
+                        if (s->saving || s->operation)
+                            return;
+                        save(s, "close");
+                        return;
+                    }
+            }
+            for (auto it = views_.begin(); it != views_.end();) {
+                auto& v = *it;
+                if (v->closing &&
+                    (!v->session || (!v->session->dirty() && !v->session->saving &&
+                                     !v->session->operation && !v->session->conflict))) {
+                    release_language_server(*v);
+                    accessibility_.remove_window(v->scratch ? "scratch" : "main");
+                    seat_.forget_surface(v->window->surface());
+                    if (views_.size() == 1)
+                        images_.clear();
+                    it = views_.erase(it);
+                } else
+                    ++it;
+            }
+            if (views_.empty())
+                loop_.quit();
+        });
+    }
+
+    void prompt(View& v, std::string title, std::string initial,
+                std::function<void(std::string)> done) {
+        ++v.prompt_generation;
+        v.prompt_title = std::move(title);
+        v.prompt = std::make_unique<ui::TextField>(std::move(initial));
+        v.prompt->select_all();
+        ui::TextField::focus_input(v.prompt.get());
+        v.prompt_done = std::move(done);
+        v.window->request_redraw();
+        seat_.update_text_input();
+    }
+
+    void new_note(View& v) { attach(v, blank(v.scratch ? "Journal" : v.notebook)); }
+
+    void switch_book(View& v, std::string book) {
+        if (std::find(notebooks_.begin(), notebooks_.end(), book) == notebooks_.end()) {
+            notebooks_.push_back(book);
+            std::sort(notebooks_.begin() + 1, notebooks_.end());
+        }
+        v.notebook = book;
+        v.query.clear();
+        v.list_scroll = 0;
+        if (auto previous_session = v.selected_sessions[book].lock();
+            previous_session && !previous_session->deleted &&
+            previous_session->note.notebook == book) {
+            attach(v, previous_session);
+            return;
+        }
+        auto previous = v.selected_by_notebook[book];
+        for (auto& note : notes_)
+            if (note.notebook == book && (previous.empty() || note.path == previous)) {
+                select_note(v, note);
+                return;
+            }
+        attach(v, blank(book));
+    }
+
+    void new_source(View& v) {
+        auto* ptr = &v;
+        auto book = v.notebook == "Journal" ? "Programming" : v.notebook;
+        prompt(v, "New source file in " + book, "example.cpp", [this, ptr, book](std::string name) {
+            if (name.empty())
+                return;
+            worker_.post([this, ptr, book, name] {
+                try {
+                    auto note = library_.create_source(book, name);
+                    loop_.post([this, ptr, note, book] {
+                        refresh();
+                        if (live(ptr)) {
+                            ptr->notebook = book;
+                            select_note(*ptr, note);
+                        }
+                    });
+                } catch (const std::exception& e) {
+                    report(ptr, e.what());
+                }
+            });
+        });
+    }
+
+    void new_book(View& v) {
+        auto* ptr = &v;
+        prompt(v, "New notebook", "", [this, ptr](std::string name) {
+            if (name.empty())
+                return;
+            worker_.post([this, ptr, name] {
+                try {
+                    library_.create_notebook(name);
+                    loop_.post([this, ptr, name] {
+                        refresh();
+                        if (live(ptr))
+                            switch_book(*ptr, name);
+                    });
+                } catch (const std::exception& e) {
+                    report(ptr, e.what());
+                }
+            });
+        });
+    }
+
+    void report(View* v, std::string message) {
+        loop_.post([this, v, message = std::move(message)] {
+            if (live(v)) {
+                v->status = message;
+                v->window->request_redraw();
+            }
+        });
+    }
+
+    void operation_error(View* ptr, const std::shared_ptr<Session>& s, const std::string& message) {
+        s->operation = false;
+        s->status = message;
+        for (auto& view : views_)
+            if (view->session == s)
+                view->closing = false;
+        if (live(ptr))
+            ptr->status = message;
+        redraw();
+    }
+
+    void rename(View& v) {
+        auto* ptr = &v;
+        const auto s = v.session;
+        if (!s)
+            return;
+        prompt(v, "Note title", s->note.title, [this, ptr, s](std::string title) {
+            if (title.empty() || !live(ptr) || ptr->session != s)
+                return;
+            if (s->saving || s->operation) {
+                ptr->status = "Wait for the current operation before renaming";
+                redraw();
+                return;
+            }
+            if (s->note.path.empty()) {
+                s->note.title = title;
+                redraw();
+                return;
+            }
+            if (s->dirty()) {
+                ptr->status = "Save the note before renaming";
+                redraw();
+                return;
+            }
+            auto note = s->note;
+            s->operation = true;
+            worker_.post([this, ptr, s, note, title]() mutable {
+                try {
+                    library_.rename(note, title);
+                    loop_.post([this, s, note] {
+                        s->note = note;
+                        s->operation = false;
+                        s->status = "Renamed";
+                        refresh();
+                        flush_close();
+                        redraw();
+                    });
+                } catch (const std::exception& e) {
+                    const auto error = std::string(e.what());
+                    loop_.post([this, ptr, s, error] { operation_error(ptr, s, error); });
+                }
+            });
+        });
+    }
+
+    void move_note(View& v) {
+        auto* ptr = &v;
+        const auto s = v.session;
+        if (!s || s->note.path.empty())
+            return;
+        prompt(v, "Move to notebook", v.notebook, [this, ptr, s](std::string book) {
+            if (!live(ptr) || ptr->session != s)
+                return;
+            for (const auto& view : views_)
+                if (view->scratch && view->session == s && book != "Journal") {
+                    ptr->status =
+                        "Close this entry's scratch window before moving it out of Journal";
+                    redraw();
+                    return;
+                }
+            std::vector<std::shared_ptr<Session>> affected;
+            for (const auto& [key, session] : sessions_) {
+                if (session->dirty() || session->saving || session->operation ||
+                    session->conflict) {
+                    ptr->status =
+                        "Save or resolve open notes before moving; linked notes may also change";
+                    redraw();
+                    return;
+                }
+                affected.push_back(session);
+            }
+            for (const auto& session : affected)
+                session->operation = true;
+            auto note = s->note;
+            worker_.post([this, ptr, s, note, book, affected]() mutable {
+                try {
+                    library_.move(note, book);
+                    auto updated = library_.list_notes();
+                    loop_.post([this, s, note, affected, updated = std::move(updated)] {
+                        for (const auto& session : affected) {
+                            const auto found = std::find_if(
+                                updated.begin(), updated.end(),
+                                [&](const Note& n) { return n.id == session->note.id; });
+                            if (found != updated.end()) {
+                                session->note = *found;
+                                if (session->document->text() != found->body)
+                                    session->document->reset(found->body);
+                                session->saved = session->document->version();
+                                session->status = "Saved";
+                                remember_session(session);
+                                for (auto& view : views_)
+                                    if (view->session == session) {
+                                        view->editor->cursor = std::min(view->editor->cursor,
+                                                                        session->document->size());
+                                        view->editor->anchor = std::min(view->editor->anchor,
+                                                                        session->document->size());
+                                        view->preview_version = ~std::uint64_t{0};
+                                    }
+                            }
+                            session->operation = false;
+                        }
+                        for (auto& view : views_)
+                            if (view->session == s && !view->scratch)
+                                view->notebook = note.notebook;
+                        notes_ = updated;
+                        refresh();
+                        flush_close();
+                        redraw();
+                    });
+                } catch (const std::exception& e) {
+                    const auto error = std::string(e.what());
+                    loop_.post([this, ptr, s, affected, error] {
+                        for (const auto& session : affected)
+                            session->operation = false;
+                        operation_error(ptr, s, error);
+                        refresh();
+                    });
+                }
+            });
+        });
+    }
+
+    void trash_note(View& v) {
+        auto* ptr = &v;
+        const auto s = v.session;
+        if (!s || s->note.path.empty())
+            return;
+        prompt(v, "Move note to trash? Type yes", "", [this, ptr, s](std::string answer) {
+            if (answer != "yes" || !live(ptr) || ptr->session != s)
+                return;
+            if (s->saving || s->operation || s->conflict) {
+                ptr->status = "Wait for saves or resolve the conflict before deleting";
+                redraw();
+                return;
+            }
+            auto note = s->note;
+            const auto body = s->document->text();
+            const auto version = s->document->version();
+            s->operation = true;
+            worker_.post([this, ptr, s, note, body, version]() mutable {
+                try {
+                    library_.save(note, body, "before trash");
+                    const auto trashed = library_.trash(note);
+                    loop_.post([this, s, note, version, trashed] {
+                        s->note = note;
+                        s->saved = version;
+                        s->deleted = true;
+                        s->operation = false;
+                        if (s->autosave_timer)
+                            loop_.remove(s->autosave_timer);
+                        if (s->checkpoint_timer)
+                            loop_.remove(s->checkpoint_timer);
+                        for (auto it = sessions_.begin(); it != sessions_.end();)
+                            if (it->second == s)
+                                it = sessions_.erase(it);
+                            else
+                                ++it;
+                        if (scratch_path_ == note.path.string()) {
+                            scratch_path_.clear();
+                            config();
+                        }
+                        for (auto& view : views_)
+                            if (view->session == s) {
+                                attach(*view, blank(view->scratch ? "Journal" : view->notebook));
+                                view->status = "Moved to trash: " + trashed.string();
+                            }
+                        refresh();
+                        flush_close();
+                        redraw();
+                    });
+                } catch (const std::exception& e) {
+                    const auto error = std::string(e.what());
+                    loop_.post([this, ptr, s, note, error] {
+                        s->note = note;
+                        operation_error(ptr, s, error);
+                    });
+                }
+            });
+        });
+    }
+
+    void restore_revision(View* ptr, const std::shared_ptr<Session>& s, const Revision& revision) {
+        if (!live(ptr) || ptr->session != s)
+            return;
+        if (s->dirty() || s->saving || s->operation || s->conflict) {
+            ptr->status = "Save or resolve current edits before restoring a revision";
+            redraw();
+            return;
+        }
+        auto note = s->note;
+        s->operation = true;
+        worker_.post([this, ptr, s, note, revision]() mutable {
+            try {
+                library_.restore(note, revision);
+                loop_.post([this, s, note] {
+                    s->note = note;
+                    s->document->reset(note.body);
+                    s->saved = s->document->version();
+                    s->operation = false;
+                    s->status = "Revision restored";
+                    for (auto& view : views_)
+                        if (view->session == s) {
+                            view->apply_pending = {};
+                            view->panel_lines.clear();
+                            view->editor->cursor = view->editor->anchor = 0;
+                            view->preview_version = ~std::uint64_t{0};
+                        }
+                    refresh();
+                    flush_close();
+                    redraw();
+                });
+            } catch (const std::exception& e) {
+                const auto error = std::string(e.what());
+                loop_.post([this, ptr, s, error] { operation_error(ptr, s, error); });
+            }
+        });
+    }
+
+    void inspect_revision(View* ptr, const std::shared_ptr<Session>& s, const Revision& revision) {
+        if (!live(ptr) || ptr->session != s)
+            return;
+        const auto note = s->note;
+        const auto current = s->document->text();
+        const auto version = s->document->version();
+        worker_.post([this, ptr, s, note, current, version, revision] {
+            try {
+                const auto previous = library_.revision_body(note, revision);
+                auto lines = [](const std::string& text) {
+                    std::vector<std::string> result;
+                    std::istringstream in(text);
+                    std::string line;
+                    while (std::getline(in, line))
+                        result.push_back(line);
+                    return result;
+                };
+                const auto old = lines(previous), fresh = lines(current);
+                std::vector<std::string> diff;
+                if (previous == current)
+                    diff.push_back("No differences from the current document.");
+                else {
+                    diff.push_back("− selected revision    + current document");
+                    std::size_t prefix = 0, suffix = 0;
+                    while (prefix < old.size() && prefix < fresh.size() &&
+                           old[prefix] == fresh[prefix])
+                        ++prefix;
+                    while (suffix < old.size() - prefix && suffix < fresh.size() - prefix &&
+                           old[old.size() - 1 - suffix] == fresh[fresh.size() - 1 - suffix])
+                        ++suffix;
+                    if (prefix > 3)
+                        diff.push_back("… " + std::to_string(prefix - 3) + " unchanged lines");
+                    for (auto i = prefix > 3 ? prefix - 3 : 0; i < prefix; ++i)
+                        diff.push_back("  " + old[i]);
+                    const auto old_end = old.size() - suffix, new_end = fresh.size() - suffix;
+                    for (auto i = prefix; i < old_end && i < prefix + 500; ++i)
+                        diff.push_back("− " + old[i]);
+                    if (old_end - prefix > 500)
+                        diff.push_back("… remaining removed lines omitted from preview");
+                    for (auto i = prefix; i < new_end && i < prefix + 500; ++i)
+                        diff.push_back("+ " + fresh[i]);
+                    if (new_end - prefix > 500)
+                        diff.push_back("… remaining added lines omitted from preview");
+                    for (std::size_t i = 0; i < std::min<std::size_t>(suffix, 3); ++i)
+                        diff.push_back("  " + fresh[new_end + i]);
+                    if (suffix > 3)
+                        diff.push_back("… " + std::to_string(suffix - 3) + " unchanged lines");
+                    if ((!previous.empty() && previous.back() == '\n') !=
+                        (!current.empty() && current.back() == '\n'))
+                        diff.push_back("Final newline differs.");
+                }
+                loop_.post([this, ptr, s, version, revision, diff = std::move(diff)]() mutable {
+                    if (!live(ptr) || ptr->session != s)
+                        return;
+                    if (s->document->version() != version) {
+                        ptr->status = "Document changed while comparing; select the revision again";
+                        redraw();
+                        return;
+                    }
+                    ptr->panel_title = "Revision " + short_date(revision.timestamp) +
+                                       " — differences from current source";
+                    ptr->panel_lines = std::move(diff);
+                    ptr->panel_actions.clear();
+                    ptr->panel_scroll = 0;
+                    ptr->apply_pending = [this, ptr, s, revision] {
+                        restore_revision(ptr, s, revision);
+                    };
+                    redraw();
+                });
+            } catch (const std::exception& e) {
+                report(ptr, e.what());
+            }
+        });
+    }
+
+    void history(View& v) {
+        auto* ptr = &v;
+        const auto s = v.session;
+        if (!s || s->note.path.empty())
+            return;
+        const auto note = s->note;
+        worker_.post([this, ptr, s, note] {
+            try {
+                const auto revisions = library_.history(note);
+                loop_.post([this, ptr, s, revisions] {
+                    if (!live(ptr) || ptr->session != s)
+                        return;
+                    ptr->panel_title = "Revision history — select a revision to compare";
+                    ptr->panel_scroll = 0;
+                    ptr->panel_lines.clear();
+                    ptr->panel_actions.clear();
+                    ptr->apply_pending = {};
+                    for (const auto& revision : revisions) {
+                        ptr->panel_lines.push_back(short_date(revision.timestamp) + "  " +
+                                                   revision.reason + "  " + revision.id);
+                        ptr->panel_actions.push_back(
+                            [this, ptr, s, revision] { inspect_revision(ptr, s, revision); });
+                    }
+                    if (revisions.empty())
+                        ptr->panel_lines.push_back(
+                            "No saved revisions yet. Ctrl+S creates a checkpoint.");
+                    redraw();
+                });
+            } catch (const std::exception& e) {
+                report(ptr, e.what());
+            }
+        });
+    }
+
+    std::string preferred(const std::vector<std::string>& types) {
+        for (auto desired : {"text/uri-list", "image/png", "image/jpeg", "text/plain;charset=utf-8",
+                             "text/plain", "UTF8_STRING"})
+            if (std::find(types.begin(), types.end(), desired) != types.end())
+                return desired;
+        return {};
+    }
+
+    void paste(View& v, bool as_code = false, bool drop = false) {
+        if (v.session && v.session->operation) {
+            v.status = "Finishing document operation…";
+            redraw();
+            return;
+        }
+        auto types = drop ? clipboard_.drop_types() : clipboard_.types();
+        const bool into_prompt = static_cast<bool>(v.prompt);
+        const auto generation = v.prompt_generation;
+        auto type = preferred(types);
+        if (into_prompt) {
+            type.clear();
+            for (auto mime : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"})
+                if (std::find(types.begin(), types.end(), mime) != types.end()) {
+                    type = mime;
+                    break;
+                }
+        }
+        if (type.empty()) {
+            v.status = "No supported clipboard content";
+            redraw();
+            return;
+        }
+        auto* ptr = &v;
+        auto s = v.session;
+        auto done = [this, ptr, s, type, as_code, into_prompt,
+                     generation](std::optional<std::string> bytes) {
+            if (!live(ptr) || ptr->session != s || s->operation)
+                return;
+            if (into_prompt) {
+                if (!ptr->prompt || ptr->prompt_generation != generation)
+                    return;
+                if (bytes && Document::valid_utf8(*bytes) && bytes->find('\0') == std::string::npos)
+                    ptr->prompt->insert(*bytes);
+                else if (bytes)
+                    ptr->status = "Clipboard text must be UTF-8 without NUL bytes";
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
+            if (ptr->prompt)
+                return;
+            if (!bytes) {
+                ptr->status = "Clipboard transfer failed";
+                redraw();
+                return;
+            }
+            if (type == "text/uri-list" || type.starts_with("image/")) {
+                import(*ptr, type, *bytes);
+                return;
+            }
+            if (!Document::valid_utf8(*bytes) || bytes->find('\0') != std::string::npos) {
+                ptr->status = "Clipboard text must be UTF-8 without NUL bytes";
+                redraw();
+                return;
+            }
+            if (as_code) {
+                auto text = *bytes;
+                prompt(*ptr, "Code language (cpp, python, …)", "cpp",
+                       [this, ptr, s, text](std::string language) {
+                           if (live(ptr) && ptr->session == s && !s->operation)
+                               ptr->editor->insert(fenced_code(text, language));
+                       });
+            } else
+                ptr->editor->insert(*bytes);
+        };
+        if (drop)
+            clipboard_.read_drop(type, std::move(done));
+        else
+            clipboard_.read(type, std::move(done));
+    }
+
+    void import(View& v, const std::string& type, const std::string& bytes) {
+        auto* ptr = &v;
+        const auto s = v.session;
+        if (s->saving || s->operation || s->conflict) {
+            v.status = "Wait for saves or resolve the conflict before importing";
+            redraw();
+            return;
+        }
+        auto note = s->note;
+        const auto version = s->document->version();
+        const auto body = s->document->text();
+        const auto [first, last] = v.editor->selection();
+        v.status = "Importing attachment…";
+        s->saving = true;
+        s->operation = true;
+        worker_.post([this, ptr, s, note, version, body, first, last, type, bytes]() mutable {
+            std::string insertion, error;
+            try {
+                if (note.path.empty())
+                    note = library_.create_note(note.notebook, note.title, body);
+                if (type == "text/uri-list") {
+                    std::istringstream lines(bytes);
+                    std::string uri;
+                    while (std::getline(lines, uri)) {
+                        if (!uri.empty() && uri.back() == '\r')
+                            uri.pop_back();
+                        if (uri.empty() || uri[0] == '#')
+                            continue;
+                        if (!uri.starts_with("file:///"))
+                            throw std::runtime_error("Only local files can be imported");
+                        const fs::path path = decode_uri(uri.substr(7));
+                        const auto relative = library_.import_attachment(note, path);
+                        auto name = path.filename().string();
+                        for (auto& c : name)
+                            if (c == '[' || c == ']' || c == '\n' || c == '\r')
+                                c = '_';
+                        const auto extension = lower(path.extension().string());
+                        const bool image =
+                            extension == ".png" || extension == ".jpg" || extension == ".jpeg";
+                        insertion += (image ? "![" : "[") + name + "](" + relative + ")\n";
+                    }
+                } else {
+                    const auto relative = library_.import_bytes(
+                        note, type == "image/png" ? "pasted-image.png" : "pasted-image.jpg", bytes);
+                    insertion = "![Pasted image](" + relative + ")\n";
+                }
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            loop_.post([this, ptr, s, note, version, first, last, insertion, error] {
+                s->saving = false;
+                s->operation = false;
+                if (s->note.path.empty() && !note.path.empty()) {
+                    s->note = note;
+                    s->saved = version;
+                    remember_session(s);
+                }
+                if (!insertion.empty()) {
+                    // Selection is captured at paste time; switching windows cannot redirect the
+                    // paste.
+                    if (s->document->version() == version)
+                        s->document->replace(first, last - first, insertion);
+                    else
+                        s->document->insert(s->document->size(), insertion);
+                    if (live(ptr) && ptr->session == s)
+                        ptr->editor->select(s->document->edit_caret(), s->document->edit_caret());
+                    edited(s);
+                    save(s, "attachment");
+                } else if (s->dirty() || s->save_again) {
+                    s->save_again = false;
+                    save(s, "autosave");
+                }
+                if (live(ptr) && ptr->session == s)
+                    ptr->status = error.empty() ? "" : "Import failed: " + error;
+                if (!error.empty())
+                    for (auto& view : views_)
+                        if (view->session == s)
+                            view->closing = false;
+                refresh();
+                flush_close();
+                redraw();
+            });
+        });
+    }
+
+    void release_language_server(View& v) {
+        v.tool_cancel.request_stop();
+        ++v.tool_generation;
+        if (v.diagnostics_timer) {
+            loop_.remove(v.diagnostics_timer);
+            v.diagnostics_timer = 0;
+        }
+        auto previous = std::move(v.server_state);
+        v.server_state = std::make_shared<LanguageServerState>();
+        tool_worker_.post([previous = std::move(previous)] { previous->session.reset(); });
+    }
+
+    void schedule_diagnostics(View& v) {
+        if (v.diagnostics_timer) {
+            loop_.remove(v.diagnostics_timer);
+            v.diagnostics_timer = 0;
+        }
+        if (!v.continuous || !v.session)
+            return;
+        auto* ptr = &v;
+        auto s = v.session;
+        const auto version = s->document->version();
+        v.diagnostics_timer = loop_.add_timer(750ms, 0ms, [this, ptr, s, version] {
+            if (!live(ptr) || ptr->session != s)
+                return;
+            ptr->diagnostics_timer = 0;
+            if (ptr->continuous && s->document->version() == version &&
+                (!language_for(s->note.path).empty() ||
+                 code_fence_at(s->document->text(), ptr->editor->cursor)))
+                tool(*ptr, false, true);
+        });
+    }
+
+    void tool(View& v, bool format, bool lsp = false) {
+        if (v.session && v.session->operation) {
+            v.status = "Finishing document operation…";
+            redraw();
+            return;
+        }
+        auto* ptr = &v;
+        auto s = v.session;
+        auto source = s->document->text();
+        auto version = s->document->version();
+        auto fence = code_fence_at(source, v.editor->cursor);
+        std::string language = language_for(s->note.path), code = source;
+        if (fence) {
+            language = fence->language;
+            code = fence_text(source, *fence);
+        }
+        if (language.empty()) {
+            v.status = "Place the cursor inside a labelled code fence, or open a source file";
+            redraw();
+            return;
+        }
+        v.tool_cancel.request_stop();
+        v.tool_cancel = std::stop_source{};
+        auto stop = v.tool_cancel.get_token();
+        const auto generation = ++v.tool_generation;
+        v.status = format ? "Formatting…" : "Checking…";
+        v.panel_title = "Code tools";
+        v.panel_lines.clear();
+        v.panel_actions.clear();
+        v.panel_scroll = 0;
+        v.apply_pending = {};
+        v.pending_preview.clear();
+        redraw();
+        auto server_state = v.server_state;
+        auto config_path = library_.root() / ".notaker" / "tools.json";
+        auto note_path = s->note.path;
+        auto library_root = library_.root();
+        tool_worker_.post([this, ptr, s, source, version, fence, language, code, format, lsp, stop,
+                           generation, config_path, note_path, library_root, server_state] {
+            ToolResult result;
+            try {
+                ToolOptions adapters;
+                LspOptions server;
+                const auto server_language =
+                    (language == "py" || language == "python3") ? "python"
+                    : (language == "c++" || language == "cc" || language == "cxx" ||
+                       language == "hpp" || language == "h")
+                        ? "cpp"
+                        : language;
+                bool server_configured = server_language == "cpp" || server_language == "c" ||
+                                         server_language == "python";
+                server.argv = (server_language == "python")
+                                  ? std::vector<std::string>{"ruff", "server"}
+                                  : std::vector<std::string>{"clangd"};
+                server.working_directory = fence ? library_root : note_path.parent_path();
+                if (!fence)
+                    server.document_path = note_path;
+                else
+                    server.document_path = server.working_directory /
+                                           ("notaker-snippet-" + std::to_string(fence->open_begin) +
+                                            (language == "python" || language == "py" ? ".py"
+                                             : language == "c"                        ? ".c"
+                                                                                      : ".cpp"));
+                if (fs::exists(config_path)) {
+                    if (fs::file_size(config_path) > 64 * 1024)
+                        throw std::runtime_error("tools.json exceeds 64 KiB");
+                    auto config = nlohmann::json::parse(read_file(config_path));
+                    if (!config.is_object())
+                        throw std::runtime_error("tools.json must contain an object");
+                    adapters.ruff = config.value("ruff", adapters.ruff);
+                    adapters.clang_format = config.value("clang_format", adapters.clang_format);
+                    auto valid_arg = [](const std::string& arg) {
+                        return !arg.empty() && arg.size() <= 8192 &&
+                               arg.find('\0') == std::string::npos;
+                    };
+                    if (!valid_arg(adapters.ruff) || !valid_arg(adapters.clang_format))
+                        throw std::runtime_error("Invalid tool executable in tools.json");
+                    auto timeout = config.value("timeout_ms", 10000);
+                    if (timeout < 100 || timeout > 120000)
+                        throw std::runtime_error("timeout_ms must be between 100 and 120000");
+                    adapters.timeout = server.timeout = std::chrono::milliseconds(timeout);
+                    auto servers = config.value("servers", nlohmann::json::object());
+                    auto name = server_language == "c" ? "cpp" : server_language;
+                    if (servers.contains(name)) {
+                        server_configured = true;
+                        const auto& selected = servers.at(name);
+                        server.argv = selected.at("command").get<std::vector<std::string>>();
+                        if (server.argv.empty() || server.argv.size() > 32 ||
+                            !std::all_of(server.argv.begin(), server.argv.end(), valid_arg))
+                            throw std::runtime_error(
+                                "Server command must be a nonempty array of valid arguments");
+                        if (selected.contains("working_directory")) {
+                            server.working_directory =
+                                selected.at("working_directory").get<std::string>();
+                            if (server.working_directory.is_relative())
+                                server.working_directory = library_root / server.working_directory;
+                        }
+                        if (fence)
+                            server.document_path =
+                                server.working_directory / server.document_path.filename();
+                    }
+                }
+                adapters.working_directory = server.working_directory;
+                if (stop.stop_requested())
+                    return;
+                if (lsp) {
+                    if (!server_configured)
+                        throw std::runtime_error("Configure a language server for " + language +
+                                                 " in .notaker/tools.json");
+                    const auto key =
+                        nlohmann::json{{"language", server_language},
+                                       {"command", server.argv},
+                                       {"directory", server.working_directory.string()},
+                                       {"path", server.document_path.string()},
+                                       {"timeout", server.timeout.count()}}
+                            .dump();
+                    if (!server_state->session || server_state->key != key) {
+                        server_state->session =
+                            std::make_shared<LanguageServerSession>(server_language, server);
+                        server_state->key = key;
+                    }
+                    result = format ? server_state->session->format(code, version, stop)
+                                    : server_state->session->check(code, version, stop);
+                } else
+                    result = format ? format_code(language, code, adapters, stop)
+                                    : check_code(language, code, adapters, stop);
+            } catch (const std::exception& e) {
+                result.message = e.what();
+            }
+            loop_.post([this, ptr, s, source, version, fence, result = std::move(result), format,
+                        generation, stop]() mutable {
+                if (!live(ptr) || ptr->session != s || ptr->tool_generation != generation ||
+                    stop.stop_requested())
+                    return;
+                if (s->document->version() != version) {
+                    ptr->status = "Tool result discarded because the document changed";
+                    redraw();
+                    return;
+                }
+                ptr->status =
+                    (result.tool.empty() ? std::string{} : result.tool + ": ") + result.message;
+                ptr->panel_title = (result.tool.empty() ? "Code tools" : result.tool) +
+                                   (format ? " — formatting preview" : " — diagnostics");
+                ptr->panel_lines.clear();
+                ptr->panel_actions.clear();
+                ptr->panel_scroll = 0;
+                s->diagnostics.clear();
+                for (auto d : result.diagnostics) {
+                    if (fence) {
+                        d.begin = fence_source_offset(source, *fence, d.begin);
+                        d.end = fence_source_offset(source, *fence, d.end);
+                    }
+                    s->diagnostics.push_back(d);
+                    ptr->panel_lines.push_back(std::to_string(s->document->line_at(d.begin) + 1) +
+                                               ": " + d.code + " " + d.message);
+                    ptr->panel_actions.push_back([this, ptr, s, version, d] {
+                        if (ptr->session != s || s->document->version() != version)
+                            return;
+                        ptr->preview = false;
+                        ptr->editor->select(d.begin, d.end);
+                        redraw();
+                    });
+                }
+                for (auto& view : views_)
+                    if (view->session == s)
+                        view->editor->diagnostics = s->diagnostics;
+                if (format && result.success) {
+                    std::string before =
+                        fence ? source.substr(fence->content_begin,
+                                              fence->content_end - fence->content_begin)
+                              : source;
+                    std::string after =
+                        fence ? fence_replacement(*fence, result.formatted) : result.formatted;
+                    if (before == after)
+                        ptr->panel_lines.push_back("Already formatted. No changes.");
+                    else {
+                        ptr->pending_preview = after;
+                        std::istringstream old(before), fresh(after);
+                        std::string line;
+                        while (std::getline(old, line))
+                            ptr->panel_lines.push_back("− " + line);
+                        while (std::getline(fresh, line))
+                            ptr->panel_lines.push_back("+ " + line);
+                        ptr->apply_pending = [this, ptr, s, version, fence, after, generation] {
+                            if (s->operation || ptr->session != s ||
+                                ptr->tool_generation != generation ||
+                                s->document->version() != version) {
+                                ptr->status = "Document changed; run Format again";
+                                ptr->apply_pending = {};
+                                return;
+                            }
+                            const auto start = fence ? fence->content_begin : 0;
+                            const auto length = fence ? fence->content_end - fence->content_begin
+                                                      : s->document->size();
+                            ptr->editor->select(start, start + length);
+                            ptr->editor->insert(after);
+                            ptr->apply_pending = {};
+                            ptr->panel_lines.clear();
+                            ptr->pending_preview.clear();
+                            save(s, "format");
+                            redraw();
+                        };
+                    }
+                }
+                if (ptr->panel_lines.empty())
+                    ptr->panel_lines.push_back(result.success ? "No issues reported."
+                                                              : result.message);
+                redraw();
+            });
+        });
+    }
+
+    void reload(View& v) {
+        auto* ptr = &v;
+        const auto s = v.session;
+        if (!s || s->note.path.empty() || s->saving || s->operation)
+            return;
+        const auto before = s->note;
+        const auto version = s->document->version();
+        const auto body = s->document->text();
+        const bool preserve = s->dirty();
+        s->operation = true;
+        worker_.post([this, ptr, s, before, version, body, preserve] {
+            try {
+                fs::path recovered;
+                const bool missing = !fs::exists(before.path);
+                if (preserve || missing)
+                    recovered = library_.preserve_recovery(before, body);
+                if (missing) {
+                    loop_.post([this, s, version, recovered] {
+                        s->operation = false;
+                        if (s->document->version() != version) {
+                            s->status = "Document changed while reloading; current edits retained";
+                            redraw();
+                            return;
+                        }
+                        s->deleted = true;
+                        s->saved = version;
+                        s->conflict = false;
+                        for (auto it = sessions_.begin(); it != sessions_.end();)
+                            if (it->second == s)
+                                it = sessions_.erase(it);
+                            else
+                                ++it;
+                        for (auto& view : views_)
+                            if (view->session == s) {
+                                attach(*view, blank(view->scratch ? "Journal" : view->notebook));
+                                view->status = "Removed entry closed; local copy preserved at " +
+                                               recovered.string();
+                            }
+                        refresh();
+                        flush_close();
+                        redraw();
+                    });
+                    return;
+                }
+                const auto note = library_.load(before.path);
+                loop_.post([this, ptr, s, note, version, recovered] {
+                    s->operation = false;
+                    if (s->document->version() != version) {
+                        s->status = "Document changed while reloading; current edits retained";
+                        redraw();
+                        return;
+                    }
+                    s->note = note;
+                    s->document->reset(note.body);
+                    s->saved = s->document->version();
+                    s->conflict = false;
+                    s->dirty_since = false;
+                    s->save_again = false;
+                    s->pending_reason.clear();
+                    s->status = recovered.empty() ? "Reloaded"
+                                                  : "Reloaded; previous local edits preserved at " +
+                                                        recovered.string();
+                    for (auto& view : views_)
+                        if (view->session == s) {
+                            view->status.clear();
+                            view->editor->cursor = view->editor->anchor = 0;
+                            view->preview_version = ~std::uint64_t{0};
+                            view->apply_pending = {};
+                        }
+                    refresh();
+                    flush_close();
+                    redraw();
+                });
+            } catch (const std::exception& e) {
+                const auto error = std::string(e.what());
+                loop_.post([this, ptr, s, error] { operation_error(ptr, s, error); });
+            }
+        });
+    }
+
+    void key(View& v, const ui::KeyEvent& e) {
+        if (v.session && v.session->operation) {
+            v.status = "Finishing document operation…";
+            redraw();
+            return;
+        }
+        auto sym = e.keysym;
+        bool ctrl = e.modifiers.ctrl, shift = e.modifiers.shift;
+        if (v.prompt) {
+            if (sym == XKB_KEY_Escape) {
+                v.prompt.reset();
+                ui::TextField::focus_input(nullptr);
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
+            if (sym == XKB_KEY_Return) {
+                auto value = v.prompt->text();
+                auto done = v.prompt_done;
+                v.prompt.reset();
+                ui::TextField::focus_input(nullptr);
+                if (done)
+                    done(value);
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
+            if (ctrl && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
+                paste(v);
+                return;
+            }
+            if (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_x)) {
+                auto text = sym == XKB_KEY_x ? v.prompt->cut() : v.prompt->selected_text();
+                clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
+                                 seat_.input_serial());
+            } else if (e.input_edit)
+                v.prompt->input_edit(*e.input_edit);
+            else
+                v.prompt->key(e);
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        if (ctrl && sym == XKB_KEY_Tab && !v.scratch && !notebooks_.empty()) {
+            auto it = std::find(notebooks_.begin(), notebooks_.end(), v.notebook);
+            auto index =
+                it == notebooks_.end() ? 0 : static_cast<std::size_t>(it - notebooks_.begin());
+            index = (index + notebooks_.size() + (shift ? -1 : 1)) % notebooks_.size();
+            v.tab_start = index;
+            switch_book(v, notebooks_[index]);
+            return;
+        }
+        if (sym == XKB_KEY_F1) {
+            v.help = !v.help;
+            redraw();
+            return;
+        }
+        if (sym == XKB_KEY_Escape) {
+            v.tool_cancel.request_stop();
+            ++v.tool_generation;
+            v.help = false;
+            v.query.clear();
+            v.panel_lines.clear();
+            v.apply_pending = {};
+            redraw();
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_W)) {
+            v.window->close();
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+            for (auto& view : views_)
+                view->window->close();
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_s || sym == XKB_KEY_S)) {
+            save(v.session, "save");
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_n || sym == XKB_KEY_N)) {
+            if (e.modifiers.alt && !v.scratch)
+                new_source(v);
+            else if (shift && !v.scratch)
+                new_book(v);
+            else
+                new_note(v);
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_j || sym == XKB_KEY_J)) {
+            activation_.request(display_.seat(), seat_.input_serial(), v.window->surface(),
+                                [this](std::string token) { open(true, token); });
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_P)) {
+            v.preview = !v.preview;
+            redraw();
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_f || sym == XKB_KEY_F)) {
+            auto* ptr = &v;
+            prompt(v, shift ? "Find in note" : "Search all notes", v.query,
+                   [this, ptr, shift](std::string query) {
+                       if (!live(ptr))
+                           return;
+                       if (shift) {
+                           ptr->preview = false;
+                           ptr->editor->find(query);
+                       } else {
+                           ptr->query = query;
+                           ptr->list_scroll = 0;
+                           search(*ptr);
+                       }
+                       redraw();
+                   });
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_r || sym == XKB_KEY_R)) {
+            reload(v);
+            return;
+        }
+        if (ctrl && shift && (sym == XKB_KEY_h || sym == XKB_KEY_H)) {
+            auto* ptr = &v;
+            auto session = v.session;
+            prompt(v, "Replace all — find text", "", [this, ptr, session](std::string find) {
+                if (find.empty() || !live(ptr) || ptr->session != session)
+                    return;
+                prompt(*ptr, "Replace all — replacement", "",
+                       [this, ptr, session, find](std::string replacement) {
+                           if (!live(ptr) || ptr->session != session || session->operation)
+                               return;
+                           auto source = session->document->text();
+                           std::size_t at = 0, count = 0;
+                           while ((at = source.find(find, at)) != std::string::npos) {
+                               source.replace(at, find.size(), replacement);
+                               at += replacement.size();
+                               ++count;
+                           }
+                           if (count) {
+                               ptr->editor->select(0, session->document->size());
+                               ptr->editor->insert(source);
+                           }
+                           ptr->status = "Replaced " + std::to_string(count) + " occurrences";
+                           redraw();
+                       });
+            });
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_h || sym == XKB_KEY_H)) {
+            history(v);
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_t || sym == XKB_KEY_T)) {
+            light_ = !light_;
+            apply_palette();
+            config();
+            redraw();
+            return;
+        }
+        if (sym == XKB_KEY_F2) {
+            rename(v);
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && v.apply_pending) {
+            auto apply = v.apply_pending;
+            apply();
+            return;
+        }
+        if (ctrl && sym == XKB_KEY_F7) {
+            v.continuous = !v.continuous;
+            if (v.continuous)
+                tool(v, false, true);
+            else {
+                release_language_server(v);
+                v.status = "Automatic diagnostics off";
+            }
+            redraw();
+            return;
+        }
+        if (sym == XKB_KEY_F5) {
+            tool(v, false, ctrl);
+            return;
+        }
+        if (sym == XKB_KEY_F6) {
+            tool(v, true, ctrl);
+            return;
+        }
+        if (ctrl &&
+            (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X)) {
+            auto text = v.editor->selected();
+            if (e.modifiers.alt && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
+                const auto source = v.session->document->text();
+                if (const auto block = code_fence_at(source, v.editor->cursor))
+                    text = fence_text(source, *block);
+            }
+            if (!text.empty()) {
+                clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
+                                 seat_.input_serial());
+                if (sym == XKB_KEY_x || sym == XKB_KEY_X)
+                    v.editor->insert("");
+            }
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
+            paste(v, shift);
+            return;
+        }
+        if (ctrl && (sym == XKB_KEY_plus || sym == XKB_KEY_equal || sym == XKB_KEY_minus)) {
+            v.editor->font_size =
+                std::clamp(v.editor->font_size + (sym == XKB_KEY_minus ? -1.F : 1.F), 11.F, 30.F);
+            redraw();
+            return;
+        }
+        if (!v.preview && v.editor->key(e)) {
+            seat_.update_text_input();
+            redraw();
+        }
+    }
+
+    void pointer(View& v, const ui::PointerEvent& e) {
+        seat_.set_cursor_scale(v.window->scale());
+        if (v.prompt) {
+            v.prompt->pointer(e);
+            redraw();
+            return;
+        }
+        const auto w = static_cast<float>(v.window->width()),
+                   h = static_cast<float>(v.window->height());
+        if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left &&
+            (e.x < 5 || e.x > w - 5 || e.y < 5 || e.y > h - 5)) {
+            auto edge = e.x < 5 ? (e.y < 5 ? ui::Edge::top_left
+                                           : (e.y > h - 5 ? ui::Edge::bottom_left : ui::Edge::left))
+                                : (e.x > w - 5 ? (e.y < 5 ? ui::Edge::top_right
+                                                          : (e.y > h - 5 ? ui::Edge::bottom_right
+                                                                         : ui::Edge::right))
+                                               : (e.y < 5 ? ui::Edge::top : ui::Edge::bottom));
+            v.window->resize(display_.seat(), seat_.input_serial(), edge);
+            return;
+        }
+        if (e.kind == ui::PointerEvent::Kind::scroll && !v.panel_lines.empty() &&
+            e.x >= v.editor_rect.x && e.y >= v.editor_rect.bottom()) {
+            v.panel_scroll =
+                std::clamp(v.panel_scroll + e.scroll_y, 0.F,
+                           std::max(0.F, static_cast<float>(v.panel_lines.size()) * 22 - 150));
+            redraw();
+            return;
+        }
+        if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left) {
+            for (auto it = v.buttons.rbegin(); it != v.buttons.rend(); ++it)
+                if (inside(it->first, e.x, e.y)) {
+                    auto action = it->second;
+                    action();
+                    redraw();
+                    return;
+                }
+        }
+        if (v.editor && v.editor->dragging() &&
+            (e.kind == ui::PointerEvent::Kind::motion ||
+             e.kind == ui::PointerEvent::Kind::release)) {
+            v.editor->pointer(e);
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        if (!v.scratch && e.x < 256 && e.y > 116) {
+            if (e.kind == ui::PointerEvent::Kind::scroll) {
+                v.list_scroll = std::max(0.F, v.list_scroll + e.scroll_y);
+                redraw();
+            }
+            return;
+        }
+        if (inside(v.editor_rect, e.x, e.y)) {
+            seat_.set_cursor(ui::CursorShape::text);
+            if (v.preview && e.kind == ui::PointerEvent::Kind::scroll) {
+                v.preview_scroll = std::max(0.F, v.preview_scroll + e.scroll_y);
+                redraw();
+            } else if (!v.preview) {
+                v.editor->pointer(e);
+                seat_.update_text_input();
+                redraw();
+            }
+        } else
+            seat_.set_cursor(ui::CursorShape::standard);
+        if (e.kind == ui::PointerEvent::Kind::press && e.y < 30 && v.window->client_decorations())
+            v.window->move(display_.seat(), seat_.input_serial());
+    }
+
+    void button(View& v, ui::Renderer& r, ui::Rect rect, std::string text,
+                std::function<void()> action, bool selected = false) {
+        rummage::core::AccessibleNode node;
+        node.id = "action-" + std::to_string(v.buttons.size());
+        node.name = text;
+        node.role = rummage::core::AccessibleRole::button;
+        node.selected = selected;
+        auto* ptr = &v;
+        node.perform = [this, ptr, action](const rummage::core::AccessibleEdit& e) {
+            if (!live(ptr))
+                return false;
+            if (e.kind == rummage::core::AccessibleEdit::Kind::activate) {
+                action();
+                redraw();
+                return true;
+            }
+            return false;
+        };
+        r.accessible(std::move(node), rect);
+        r.draw_box(rect, {.fill = selected ? palette_.selection : palette_.raised,
+                          .radius = ui::Corners::all(6)});
+        const float padding = rect.width < 40 ? 6 : 10;
+        r.draw_text(text, rect.x + padding, rect.y + 7, 12,
+                    selected ? palette_.accent : palette_.text, rect.width - padding * 2);
+        v.buttons.emplace_back(rect, std::move(action));
+    }
+
+    std::optional<fs::path> image_path(const View& v, const std::string& target) {
+        if (!v.session || v.session->note.path.empty())
+            return std::nullopt;
+        if (target.starts_with("file:///"))
+            return fs::path(decode_uri(target.substr(7)));
+        if (target.find(':') != std::string::npos)
+            return std::nullopt;
+        return (v.session->note.path.parent_path() / decode_uri(target)).lexically_normal();
+    }
+
+    void image(View& v, ui::Renderer& r, const MarkdownRun& run, float x, float& y, float width) {
+        auto path = image_path(v, run.target);
+        if (!path) {
+            r.draw_text("Image: " + run.text + " (external resource)", x, y, 13, palette_.muted,
+                        width);
+            y += 32;
+            return;
+        }
+        auto key = path->string();
+        auto it = images_.find(key);
+        if (it == images_.end()) {
+            // Limit decoded images and GPU textures to a bounded working set.
+            std::size_t bytes = 0;
+            for (const auto& [name, p] : images_) {
+                (void)name;
+                bytes += static_cast<std::size_t>(p.w) * p.h * 4;
+            }
+            while (bytes > 64 * 1024 * 1024 && !images_.empty()) {
+                auto oldest = std::min_element(
+                    images_.begin(), images_.end(),
+                    [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+                bytes -= static_cast<std::size_t>(oldest->second.w) * oldest->second.h * 4;
+                images_.erase(oldest);
+            }
+            images_[key] = {};
+            worker_.post([this, key, path = *path] {
+                auto pic = load_picture(path);
+                pic.loaded = true;
+                loop_.post([this, key, pic = std::move(pic)]() mutable {
+                    images_[key] = std::move(pic);
+                    for (auto& view : views_)
+                        view->preview_layout_version = ~std::uint64_t{0};
+                    redraw();
+                });
+            });
+            r.draw_text("Loading image…", x, y, 13, palette_.muted, width);
+            y += 160;
+            return;
+        }
+        auto& p = it->second;
+        p.used = ++image_use_;
+        if (!p.loaded) {
+            r.draw_text("Loading image…", x, y, 13, palette_.muted, width);
+            y += 160;
+            return;
+        }
+        if (p.rgba.empty() && !p.texture) {
+            r.draw_text("Image unavailable: " + run.text, x, y, 13, palette_.muted, width);
+            y += 32;
+            return;
+        }
+        float w = std::min(width, static_cast<float>(p.w)),
+              h = w * static_cast<float>(p.h) / static_cast<float>(p.w);
+        if (h > 360) {
+            w *= 360 / h;
+            h = 360;
+        }
+        if (!p.texture) {
+            p.texture = std::make_shared<ui::Texture>(p.w, p.h, p.rgba);
+            p.rgba.clear();
+            p.rgba.shrink_to_fit();
+        }
+        r.draw_image(*p.texture, {x, y, w, h}, ui::Corners::all(6));
+        y += h + 16;
+    }
+
+    void preview(View& v, ui::Renderer& r, ui::Rect bounds) {
+        auto session = v.session;
+        const auto version = session->document->version();
+        if (v.preview_version != version && v.preview_requested != version) {
+            v.preview_requested = version;
+            auto source = session->document->text();
+            auto* ptr = &v;
+            worker_.post([this, ptr, session, version, source = std::move(source)] {
+                try {
+                    auto parsed = parse_markdown(source);
+                    loop_.post([this, ptr, session, version, parsed = std::move(parsed)]() mutable {
+                        if (!live(ptr) || ptr->session != session ||
+                            session->document->version() != version)
+                            return;
+                        ptr->parsed = std::move(parsed);
+                        ptr->preview_version = version;
+                        ptr->preview_layout_version = ~std::uint64_t{0};
+                        redraw();
+                    });
+                } catch (const std::exception& e) {
+                    auto error = std::string(e.what());
+                    loop_.post([this, ptr, session, version, error] {
+                        if (!live(ptr) || ptr->session != session ||
+                            session->document->version() != version)
+                            return;
+                        ptr->status = "Preview failed: " + error;
+                        ptr->parsed = {};
+                        ptr->preview_version = version;
+                        ptr->preview_layout_version = ~std::uint64_t{0};
+                        redraw();
+                    });
+                }
+            });
+        }
+        if (v.preview_version != version) {
+            r.draw_text("Preparing preview…", bounds.x + 24, bounds.y + 24, 14, palette_.muted,
+                        bounds.width - 48);
+            return;
+        }
+        const float available = std::max(30.F, bounds.width - 60);
+        if (v.preview_layout_version != version || v.preview_width != available ||
+            v.preview_scale != r.scale()) {
+            v.preview_pieces.clear();
+            float y = 24;
+            for (const auto& block : v.parsed.blocks) {
+                const bool code = block.kind == BlockKind::code;
+                const float size = block.kind == BlockKind::heading
+                                       ? std::max(18.F, 32.F - static_cast<float>(block.level) * 3)
+                                       : 16;
+                const float line_height = size * 1.6F;
+                float x = 0;
+                if (block.kind == BlockKind::rule) {
+                    v.preview_pieces.push_back({{},
+                                                {},
+                                                0,
+                                                30,
+                                                y,
+                                                available,
+                                                1,
+                                                16,
+                                                ui::Typeface::proportional,
+                                                false,
+                                                true});
+                    y += 22;
+                    continue;
+                }
+                auto newline = [&] {
+                    x = 0;
+                    y += line_height;
+                };
+                for (const auto& run : block.runs) {
+                    if (run.flags & RunFlag::image) {
+                        if (x > 0)
+                            newline();
+                        float height = 160;
+                        auto path = image_path(v, run.target);
+                        if (!path)
+                            height = 32;
+                        else if (auto found = images_.find(path->string());
+                                 found != images_.end() && found->second.loaded) {
+                            const auto& p = found->second;
+                            if (!p.w || !p.h)
+                                height = 32;
+                            else
+                                height =
+                                    std::min(360.F, std::min(available, static_cast<float>(p.w)) *
+                                                        static_cast<float>(p.h) /
+                                                        static_cast<float>(p.w)) +
+                                    16;
+                        }
+                        v.preview_pieces.push_back({run.text, run.target, run.flags, 30, y,
+                                                    available, height, size,
+                                                    ui::Typeface::proportional, true, false});
+                        y += height;
+                        continue;
+                    }
+                    const auto face =
+                        code || (run.flags & RunFlag::inline_code) ? ui::Typeface::monospace
+                        : (run.flags & RunFlag::strong) && (run.flags & RunFlag::emphasis)
+                            ? ui::Typeface::bold_italic
+                        : (run.flags & RunFlag::strong) || block.kind == BlockKind::heading
+                            ? ui::Typeface::bold
+                        : (run.flags & RunFlag::emphasis) ? ui::Typeface::italic
+                                                          : ui::Typeface::proportional;
+                    auto width = [&](std::string_view text) {
+                        return r.fonts()
+                                   .layout(text, size, r.scale(), 0, ui::Ellipsis::end, face)
+                                   .width /
+                               r.scale();
+                    };
+                    for (std::size_t at = 0; at < run.text.size();) {
+                        if (run.text[at] == '\n') {
+                            newline();
+                            ++at;
+                            continue;
+                        }
+                        if (run.text[at] == '\r') {
+                            ++at;
+                            continue;
+                        }
+                        auto end = at + 1;
+                        const bool whitespace = run.text[at] == ' ' || run.text[at] == '\t';
+                        while (end < run.text.size() && run.text[end] != '\n' &&
+                               run.text[end] != '\r' &&
+                               ((run.text[end] == ' ' || run.text[end] == '\t') == whitespace))
+                            ++end;
+                        std::string token = run.text.substr(at, end - at);
+                        at = end;
+                        if (token.find('\t') != std::string::npos) {
+                            std::string expanded;
+                            for (char c : token)
+                                if (c == '\t')
+                                    expanded += "    ";
+                                else
+                                    expanded += c;
+                            token = std::move(expanded);
+                        }
+                        if (!code && whitespace)
+                            token = " ";
+                        float extent = width(token);
+                        if (x > 0 && x + extent > available)
+                            newline();
+                        if (!code && whitespace && x == 0)
+                            continue;
+                        // Split long tokens only at grapheme boundaries, using measured widths.
+                        Document graphemes(token);
+                        std::size_t begin = 0;
+                        while (begin < token.size()) {
+                            const auto remaining = std::string_view(token).substr(begin);
+                            std::size_t finish = token.size();
+                            if (width(remaining) > available - x) {
+                                finish = graphemes.next_grapheme(begin);
+                                for (auto next = graphemes.next_grapheme(finish);
+                                     next > finish && next <= token.size();
+                                     next = graphemes.next_grapheme(finish)) {
+                                    if (width(std::string_view(token).substr(begin, next - begin)) >
+                                        available - x)
+                                        break;
+                                    finish = next;
+                                }
+                            }
+                            const auto part = token.substr(begin, finish - begin);
+                            extent = width(part);
+                            v.preview_pieces.push_back(
+                                {part, run.target, run.flags, 30 + x, y, extent, line_height, size,
+                                 face, false, false, code, block.kind == BlockKind::heading});
+                            x += extent;
+                            begin = finish;
+                            if (begin < token.size())
+                                newline();
+                        }
+                    }
+                }
+                y += line_height + 14;
+            }
+            v.preview_height = y;
+            v.preview_width = available;
+            v.preview_scale = r.scale();
+            v.preview_layout_version = version;
+        }
+        v.preview_scroll =
+            std::clamp(v.preview_scroll, 0.F, std::max(0.F, v.preview_height - bounds.height + 24));
+        r.push_clip(bounds);
+        for (const auto& piece : v.preview_pieces) {
+            const float x = bounds.x + piece.x, y = bounds.y + piece.y - v.preview_scroll;
+            if (y + piece.height < bounds.y || y > bounds.y + bounds.height)
+                continue;
+            if (piece.rule) {
+                r.fill_rect({x, y, piece.width, 1}, palette_.raised);
+                continue;
+            }
+            if (piece.is_image) {
+                float image_y = y;
+                image(v, r, {piece.text, piece.flags, piece.target}, x, image_y, piece.width);
+                continue;
+            }
+            const auto color =
+                (piece.flags & RunFlag::link) || piece.heading ? palette_.accent : palette_.text;
+            if (piece.code || (piece.flags & RunFlag::inline_code))
+                r.fill_rect({x - 2, y - 2, piece.width + 4, piece.height}, palette_.panel);
+            r.draw_text(piece.text, x, y, piece.size, color, 0, ui::Ellipsis::end, piece.face);
+            if (piece.flags & RunFlag::strike)
+                r.fill_rect({x, y + piece.size * .6F, piece.width, 1}, palette_.muted);
+            if (piece.flags & RunFlag::link) {
+                r.fill_rect({x, y + piece.size + 2, piece.width, 1}, palette_.accent);
+                const float left = std::max(x, bounds.x), top = std::max(y, bounds.y),
+                            right = std::min(x + piece.width, bounds.x + bounds.width),
+                            bottom = std::min(y + piece.height, bounds.y + bounds.height);
+                if (right > left && bottom > top) {
+                    auto* ptr = &v;
+                    auto target = piece.target;
+                    v.buttons.emplace_back(
+                        ui::Rect{left, top, right - left, bottom - top}, [this, ptr, target] {
+                            std::string url = target;
+                            if (!target.starts_with("https://") && !target.starts_with("http://")) {
+                                if (target.find(':') != std::string::npos) {
+                                    ptr->status = "Unsupported link scheme";
+                                    return;
+                                }
+                                if (target.starts_with('#')) {
+                                    ptr->status = "Anchor: " + target.substr(1);
+                                    return;
+                                }
+                                const auto fragment = target.find('#');
+                                const auto local = (ptr->session->note.path.parent_path() /
+                                                    decode_uri(target.substr(0, fragment)))
+                                                       .lexically_normal();
+                                const auto ext = lower(local.extension().string());
+                                if (ext == ".md" || ext == ".markdown") {
+                                    auto note = std::find_if(
+                                        notes_.begin(), notes_.end(), [&](const Note& value) {
+                                            return value.path.lexically_normal() == local;
+                                        });
+                                    if (note == notes_.end()) {
+                                        ptr->status = "Note not found in this library";
+                                        return;
+                                    }
+                                    auto selected = *note;
+                                    if (ptr->scratch && selected.notebook != "Journal") {
+                                        open(false);
+                                        for (auto& main : views_)
+                                            if (!main->scratch) {
+                                                main->notebook = selected.notebook;
+                                                select_note(*main, selected);
+                                                break;
+                                            }
+                                        ptr->status = "Opened notebook note in the main window";
+                                        return;
+                                    }
+                                    ptr->notebook = selected.notebook;
+                                    select_note(*ptr, selected);
+                                    if (fragment != std::string::npos)
+                                        ptr->status =
+                                            "Opened note; anchor navigation is not yet available";
+                                    return;
+                                }
+                                url = local.string();
+                            }
+                            tool_worker_.post([url] {
+                                ProcessRequest request;
+                                request.argv = {"xdg-open", url};
+                                request.timeout = 5s;
+                                run_process(request);
+                            });
+                        });
+                }
+            }
+        }
+        r.pop_clip();
+    }
+
+    void draw(View& v, ui::Renderer& r, ui::Rect bounds) {
+        ui::AccessibleFrame accessible(accessibility_.active());
+        v.buttons.clear();
+        r.fill_rect(bounds, palette_.background);
+        float width = bounds.width, height = bounds.height;
+        auto* ptr = &v;
+        r.fill_rect({0, 0, width, v.scratch ? 46.F : 116.F}, palette_.panel);
+        r.draw_text(v.scratch ? "SCRATCH" : "NoTaker", 20, 15, v.scratch ? 12 : 20,
+                    palette_.accent);
+        if (v.scratch) {
+            button(v, r, {width - 200, 8, 70, 30}, "New", [this, ptr] { new_note(*ptr); });
+            button(v, r, {width - 122, 8, 68, 30}, "Open", [this, ptr] {
+                auto session = ptr->session;
+                open(false);
+                for (auto& main : views_)
+                    if (!main->scratch) {
+                        main->notebook = session->note.notebook;
+                        attach(*main, session);
+                        break;
+                    }
+            });
+            button(v, r, {width - 46, 8, 28, 30}, "×", [ptr] { ptr->window->close(); });
+            v.editor_rect = {0, 50, width, height - 84};
+        } else {
+            button(v, r, {width - 340, 12, 84, 30}, "Scratch", [this, ptr] {
+                activation_.request(display_.seat(), seat_.input_serial(), ptr->window->surface(),
+                                    [this](std::string token) { open(true, token); });
+            });
+            button(v, r, {width - 248, 12, 86, 30}, "Theme", [this] {
+                light_ = !light_;
+                apply_palette();
+                config();
+                redraw();
+            });
+            button(v, r, {width - 154, 12, 96, 30}, "Shortcuts", [ptr] { ptr->help = !ptr->help; });
+            button(v, r, {width - 50, 12, 30, 30}, "×", [ptr] { ptr->window->close(); });
+            float x = 16;
+            float total_tab_width = 0;
+            for (const auto& book : notebooks_)
+                total_tab_width +=
+                    std::clamp(32.F + static_cast<float>(book.size()) * 8, 94.F, 175.F) + 8;
+            if (total_tab_width <= width - 156)
+                v.tab_start = 0;
+            for (std::size_t i = v.tab_start; i < notebooks_.size(); ++i) {
+                auto book = notebooks_[i];
+                float w = std::clamp(32.F + static_cast<float>(book.size()) * 8, 94.F, 175.F);
+                if (x + w > width - 140)
+                    break;
+                button(
+                    v, r, {x, 68, w, 34}, book, [this, ptr, book] { switch_book(*ptr, book); },
+                    v.notebook == book);
+                x += w + 8;
+            }
+            button(v, r, {width - 132, 68, 34, 34}, "‹", [ptr] {
+                if (ptr->tab_start > 0)
+                    --ptr->tab_start;
+            });
+            button(v, r, {width - 92, 68, 34, 34}, "›", [this, ptr] {
+                if (ptr->tab_start + 1 < notebooks_.size())
+                    ++ptr->tab_start;
+            });
+            button(v, r, {width - 52, 68, 36, 34}, "+", [this, ptr] { new_book(*ptr); });
+            r.fill_rect({0, 116, 256, height - 146}, palette_.panel);
+            r.draw_text(v.query.empty() ? "ENTRIES" : "SEARCH RESULTS", 20, 137, 11, palette_.muted,
+                        180);
+            button(v, r, {196, 126, 42, 30}, "+", [this, ptr] { new_note(*ptr); });
+            std::vector<const Note*> filtered;
+            for (auto& note : notes_) {
+                if (v.query.empty() ? note.notebook == v.notebook
+                                    : v.search_matches.contains(note.path.string()))
+                    filtered.push_back(&note);
+            }
+            if (v.query.empty() && v.notebook == "Journal")
+                std::stable_sort(
+                    filtered.begin(), filtered.end(),
+                    [](const Note* a, const Note* b) { return a->created > b->created; });
+            std::size_t groups = 0;
+            std::string previous_day;
+            if (v.query.empty() && v.notebook == "Journal")
+                for (auto* note : filtered) {
+                    auto day = short_date(note->created).substr(0, 10);
+                    if (day != previous_day) {
+                        ++groups;
+                        previous_day = day;
+                    }
+                }
+            previous_day.clear();
+            float list_height = std::max(1.F, height - 210);
+            v.list_scroll = std::min(
+                v.list_scroll, std::max(0.F, static_cast<float>(filtered.size()) * 86 +
+                                                 static_cast<float>(groups) * 28 - list_height));
+            r.push_clip({0, 166, 256, list_height});
+            float y = 168 - v.list_scroll;
+            for (auto* note_ptr : filtered) {
+                const auto& note = *note_ptr;
+                if (v.query.empty() && v.notebook == "Journal") {
+                    auto day = short_date(note.created).substr(0, 10);
+                    if (day != previous_day) {
+                        if (y >= 166 && y < height - 44)
+                            r.draw_text(day, 22, y + 5, 11, palette_.accent, 210);
+                        y += 28;
+                        previous_day = day;
+                    }
+                }
+                if (y + 78 > 166 && y < height - 44) {
+                    bool selected = v.session && !v.session->note.path.empty() &&
+                                    v.session->note.path == note.path;
+                    ui::Rect card{12, y, 232, 78};
+                    if (selected)
+                        r.draw_box(card, {.fill = palette_.raised, .radius = ui::Corners::all(8)});
+                    r.draw_text(note.title, 22, y + 12, 14,
+                                selected ? palette_.accent : palette_.text, 210);
+                    r.draw_text(short_date(note.modified), 22, y + 36, 11, palette_.muted, 210);
+                    std::string snippet = note.body.substr(0, 120);
+                    std::replace(snippet.begin(), snippet.end(), '\n', ' ');
+                    r.draw_text(snippet, 22, y + 54, 11, palette_.muted, 210);
+                    v.buttons.emplace_back(card.intersect({0, 166, 256, list_height}),
+                                           [this, ptr, note] { select_note(*ptr, note); });
+                }
+                y += 86;
+            }
+            if (filtered.empty()) {
+                r.draw_text(library_loaded_ ? "A place for your thoughts." : "Discovering notes…",
+                            22, 185, 13, palette_.muted, 210);
+                r.draw_text(library_loaded_ ? "Create an entry with Ctrl+N."
+                                            : "You can keep writing while notes load.",
+                            22, 210, 12, palette_.muted, 210);
+            }
+            r.pop_clip();
+            r.draw_text(v.session ? v.session->note.title : "Untitled", 284, 136, 23, palette_.text,
+                        width - 320);
+            if (v.session) {
+                auto stamp = v.session->note.created.empty() ? "New note"
+                                                             : short_date(v.session->note.created);
+                r.draw_text(v.notebook + "   /   " + stamp, 285, 168, 12, palette_.muted,
+                            width - 330);
+            }
+            float tx = 282;
+            auto toolbutton = [&](const std::string& label, float w, std::function<void()> action,
+                                  bool selected = false) {
+                button(v, r, {tx, 200, w, 30}, label, std::move(action), selected);
+                tx += w + 7;
+            };
+            toolbutton(
+                v.preview ? "Source" : "Preview", 78, [ptr] { ptr->preview = !ptr->preview; },
+                v.preview);
+            toolbutton("Check", 62, [this, ptr] { tool(*ptr, false); });
+            toolbutton("Format", 68, [this, ptr] { tool(*ptr, true); });
+            toolbutton("History", 72, [this, ptr] { history(*ptr); });
+            toolbutton("Rename", 74, [this, ptr] { rename(*ptr); });
+            toolbutton("Move", 58, [this, ptr] { move_note(*ptr); });
+            toolbutton("Trash", 58, [this, ptr] { trash_note(*ptr); });
+            v.editor_rect = {268, 244, width - 280, height - 282};
+        }
+        float panel_height = 0;
+        if (!v.panel_lines.empty()) {
+            panel_height = std::min(230.F, height * .35F);
+            v.editor_rect.height -= panel_height;
+            float top = height - 32 - panel_height;
+            r.fill_rect({v.editor_rect.x, top, width - v.editor_rect.x, panel_height},
+                        palette_.panel);
+            r.draw_text(v.panel_title, v.editor_rect.x + 16, top + 12, 12, palette_.accent,
+                        width - v.editor_rect.x - 180);
+            button(v, r, {width - 54, top + 5, 34, 28}, "×", [ptr] {
+                ptr->tool_cancel.request_stop();
+                ++ptr->tool_generation;
+                ptr->panel_lines.clear();
+                ptr->apply_pending = {};
+            });
+            if (v.apply_pending)
+                button(v, r, {width - 144, top + 5, 82, 28}, "Apply", [ptr] {
+                    auto action = ptr->apply_pending;
+                    if (action)
+                        action();
+                });
+            r.push_clip({v.editor_rect.x, top + 42, width - v.editor_rect.x, panel_height - 45});
+            for (std::size_t i = 0; i < v.panel_lines.size(); ++i) {
+                float y = top + 44 + static_cast<float>(i) * 22 - v.panel_scroll;
+                if (y < top + 40 || y + 22 > height - 32)
+                    continue;
+                auto& line = v.panel_lines[i];
+                r.draw_text(line, v.editor_rect.x + 16, y, 12,
+                            line.starts_with("−")
+                                ? palette_.error
+                                : (line.starts_with("+") ? palette_.accent : palette_.text),
+                            width - v.editor_rect.x - 32, ui::Ellipsis::end,
+                            ui::Typeface::monospace);
+                if (i < v.panel_actions.size())
+                    v.buttons.emplace_back(
+                        ui::Rect{v.editor_rect.x, y, width - v.editor_rect.x, 22},
+                        v.panel_actions[i]);
+            }
+            r.pop_clip();
+        }
+        if (v.editor) {
+            v.editor->focused = seat_.keyboard_surface() == v.window->surface() && !v.prompt;
+            if (v.preview)
+                preview(v, r, v.editor_rect);
+            else
+                v.editor->draw(r, v.editor_rect, palette_);
+        }
+        r.fill_rect({0, height - 30, width, 30}, palette_.panel);
+        std::string status =
+            v.status.empty() ? (v.session ? v.session->status : "Ready") : v.status;
+        r.draw_text(status, 16, height - 22, 11, palette_.muted, width - 150);
+        if (v.session)
+            r.draw_text(std::to_string(v.session->document->line_count()) + " lines", width - 110,
+                        height - 22, 11, palette_.muted, 100);
+        if (v.help) {
+            ui::Rect box{std::max(20.F, (width - 560) / 2), std::max(45.F, (height - 400) / 2),
+                         std::min(560.F, width - 40), std::min(400.F, height - 60)};
+            r.draw_box(box, {.fill = palette_.raised,
+                             .radius = ui::Corners::all(12),
+                             .border_width = 1,
+                             .border = palette_.accent});
+            r.draw_text("A notebook at your fingertips", box.x + 24, box.y + 24, 21,
+                        palette_.accent, box.width - 48);
+            std::vector<std::string> help = {
+                "Ctrl+N  New entry       Ctrl+Shift+N  New notebook",
+                "Ctrl+Alt+N  New source file    Ctrl+Shift+H  Replace",
+                "Ctrl+S  Save checkpoint     Ctrl+J  Scratch window",
+                "Ctrl+P  Preview/source     Ctrl+T  Light/dark theme",
+                "Ctrl+F  Search notes       Ctrl+Shift+F  Find in note",
+                "Ctrl+Shift+V  Paste code with a language",
+                "F5  Check code    F6  Format    F2  Rename",
+                "Ctrl+F7  Automatic language-server diagnostics",
+                "Ctrl+H  History     Ctrl+R  Reload from disk",
+                "Ctrl+C / X / V  Copy / cut / paste",
+                "Ctrl+Z / Shift+Ctrl+Z  Undo / redo",
+                "Ctrl+plus / minus  Text size     Esc  Close panel"};
+            float y = box.y + 68;
+            for (auto& line : help) {
+                r.draw_text(line, box.x + 24, y, 13, palette_.text, box.width - 48);
+                y += 27;
+            }
+        }
+        if (v.prompt) {
+            ui::Rect box{std::max(12.F, (width - 440) / 2), std::max(48.F, (height - 150) / 2),
+                         std::min(440.F, width - 24), 150};
+            r.draw_box(box, {.fill = palette_.raised,
+                             .radius = ui::Corners::all(10),
+                             .border_width = 1,
+                             .border = palette_.accent});
+            r.draw_text(v.prompt_title, box.x + 20, box.y + 18, 16, palette_.text, box.width - 40);
+            v.prompt->draw(r, {box.x + 20, box.y + 55, box.width - 40, 40}, 16,
+                           {palette_.background, palette_.muted, palette_.text, palette_.selection,
+                            palette_.accent});
+            r.draw_text("Enter to confirm  ·  Escape to cancel", box.x + 20, box.y + 112, 12,
+                        palette_.muted);
+        }
+        accessibility_.update_window(
+            v.scratch ? "scratch" : "main", v.scratch ? "NoTaker Scratch" : "NoTaker",
+            std::move(accessible.nodes), seat_.keyboard_surface() == v.window->surface());
+    }
+};
+
+int run_application(const Options& options) {
+    fs::create_directories(options.library);
+    Instance instance(options.library);
+    if (instance.forward(options))
+        return 0;
+    // Library construction acquires the writer lock before the stale socket is replaced.
+    Application application(options, instance);
+    return application.run();
+}
+}  // namespace notaker

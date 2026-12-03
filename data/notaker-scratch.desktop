@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NoTaker Scratch
+Comment=Capture a journal entry
+Exec=notaker --scratch
+Icon=notaker
+Terminal=false
+Categories=Office;
+StartupWMClass=notaker-scratch

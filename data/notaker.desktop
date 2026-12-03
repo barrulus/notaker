@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NoTaker
+Comment=Local notebooks and journal
+Exec=notaker
+Icon=notaker
+Terminal=false
+Categories=Office;TextEditor;
+StartupWMClass=notaker

@@ -1,0 +1,91 @@
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace notaker {
+struct Note {
+    std::string id, title, kind, notebook, created, modified;
+    std::filesystem::path path;  // absolute
+    std::string body;
+    // Save guards and preserved front matter; applications should not modify these.
+    std::string disk_content, front_matter;
+    bool managed_front_matter{};
+};
+
+struct Revision {
+    std::string id, timestamp, reason, content_hash;
+    std::filesystem::path path;
+    std::uint64_t sequence{};
+};
+
+class ConflictError : public std::runtime_error {
+public:
+    ConflictError(const std::string& message, std::filesystem::path recovery)
+        : std::runtime_error(message), recovery_path(std::move(recovery)) {}
+
+    std::filesystem::path recovery_path;
+};
+
+class Library {
+public:
+    explicit Library(std::filesystem::path root, bool acquire_lock = true);
+    ~Library();
+    Library(const Library&) = delete;
+    Library& operator=(const Library&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& root() const noexcept { return root_; }
+
+    [[nodiscard]] std::vector<std::string> notebooks() const;  // includes Journal
+    void create_notebook(const std::string& name);
+    // Loads lock individually, allowing saves between files. The returned collection
+    // is not a transaction snapshot; callers must discard it after concurrent writes.
+    // Concurrent filesystem removals may throw and should trigger a discovery retry.
+    [[nodiscard]] std::vector<Note> list_notes(const std::string& notebook = {},
+                                               std::stop_token stop = {});
+    [[nodiscard]] Note load(const std::filesystem::path& path);
+    [[nodiscard]] Note create_note(const std::string& notebook, const std::string& title,
+                                   const std::string& body = {});
+    [[nodiscard]] Note create_source(const std::string& notebook, const std::string& filename,
+                                     const std::string& body = {});
+    void save(Note& note, const std::string& body, const std::string& reason = "autosave");
+    [[nodiscard]] std::vector<Revision> history(const Note& note) const;
+    void checkpoint(const Note& note, const std::string& reason = "save");
+    [[nodiscard]] std::string revision_body(const Note& note, const Revision& revision) const;
+    void restore(Note& note, const Revision& revision);
+    void rename(Note& note, const std::string& title);
+    void move(Note& note, const std::string& notebook);
+    [[nodiscard]] std::filesystem::path trash(const Note& note);
+    // Returned path is percent-encoded, relative to the note, ready for Markdown links.
+    [[nodiscard]] std::string import_attachment(const Note& note,
+                                                const std::filesystem::path& file);
+    [[nodiscard]] std::string import_bytes(const Note& note, const std::string& name,
+                                           std::string_view bytes);
+    [[nodiscard]] std::vector<std::filesystem::path> recovery_files() const;
+    [[nodiscard]] std::filesystem::path preserve_recovery(const Note& note,
+                                                          const std::string& body);
+    [[nodiscard]] static std::string timestamp();
+    [[nodiscard]] static std::string new_id();
+
+private:
+    std::filesystem::path root_, state_;
+    int lock_fd_{-1};
+    mutable std::recursive_mutex mutex_;
+    bool metadata_loaded_{};
+    std::map<std::string, std::string> path_ids_;
+    std::map<std::string, std::string> id_paths_;
+    void index_identity(const std::string& id, const std::string& relative);
+    std::filesystem::path checked(const std::filesystem::path& path) const;
+    void metadata(const Note& note);
+    void ensure_metadata();
+    std::string serialize(const Note& note, const std::string& body) const;
+    void snapshot(const Note& note, const std::string& bytes, const std::string& reason);
+    void recover_moves();
+};
+}  // namespace notaker

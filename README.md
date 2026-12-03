@@ -1,0 +1,111 @@
+# NoTaker
+
+A native local-first notebook and journal for Linux/Wayland. C++20, a custom Rummage-derived interface, and ordinary Markdown/source files. No Electron, TypeScript, Qt or GTK.
+
+Notebook tabs group notes. Journal entries have creation/modification timestamps and revision history. The small scratch window writes directly to the journal and uses its own app ID for compositor workspace rules.
+
+## Build and run
+
+```sh
+nix develop
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure
+./build/notaker
+```
+
+Run a specific library or open scratch:
+
+```sh
+./build/notaker --library ~/Notes
+./build/notaker --library ~/Notes --scratch
+```
+
+The default library is `~/Documents/NoTaker`. Launches for the same library share one process, while main and scratch windows remain independent. `notaker --help` lists command-line options. The application needs a Wayland compositor and OpenGL ES 3.0; core tests can build without a display using `-DNOTAKER_GUI=OFF`.
+
+`nix build` builds the installable package; `./result/bin/notaker` starts it. CMake installation also installs separate main and scratch desktop entries and an icon:
+
+```sh
+cmake --install build --prefix ~/.local
+```
+
+For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C, nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. Ruff, clang-format and language servers are optional external tools.
+
+## Using the application
+
+| Action | Shortcut |
+| --- | --- |
+| New entry in the selected notebook | Ctrl+N |
+| New notebook | Ctrl+Shift+N |
+| New standalone source file | Ctrl+Alt+N |
+| Next/previous notebook | Ctrl+Tab / Ctrl+Shift+Tab |
+| Save a revision checkpoint | Ctrl+S |
+| Open scratch | Ctrl+J |
+| Source/Markdown preview | Ctrl+P |
+| Search all notes / find in current note | Ctrl+F / Ctrl+Shift+F |
+| Replace all in current note | Ctrl+Shift+H |
+| Close window / quit application | Ctrl+W / Ctrl+Q |
+| Rename title | F2 |
+| Check / format code | F5 / F6 |
+| Apply the displayed formatting or restore preview | Ctrl+Enter |
+| Copy current code block without fences | Ctrl+Alt+C |
+| Language-server check / format | Ctrl+F5 / Ctrl+F6 |
+| Toggle automatic language-server diagnostics | Ctrl+F7 |
+| Revision history | Ctrl+H |
+| Reload from disk | Ctrl+R |
+| Paste as a labelled code block | Ctrl+Shift+V |
+| Light/dark theme | Ctrl+T |
+| Text size | Ctrl+plus / Ctrl+minus |
+| Help | F1 |
+
+The editor supports selection, copy/cut/paste, grouped undo/redo, indentation, wrapping, Unicode grapheme navigation, bidirectional text and input-method composition. Source text is authoritative; preview does not reserialize the document. Image and file clipboard payloads become attachments with relative Markdown links. PNG and JPEG are displayed in preview. Dropping local files imports them without modifying the originals.
+
+Formatting opens a change preview. Apply accepts it as one undoable edit. Diagnostics jump to their source positions. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
+
+Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The New button starts another journal entry. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. See [storage and recovery](docs/storage.md).
+
+## Compositor rules
+
+The stable Wayland app IDs are:
+
+- `notaker` for main windows.
+- `notaker-scratch` for scratch windows.
+
+They are set before mapping and never depend on the note title. Both windows may belong to the same process. Match the app ID, not a PID or title. See [Umbriel and niri examples](docs/compositor-rules.md).
+
+## Themes
+
+Ctrl+T switches the baseline light/dark palette. Override individual semantic colours in the library's `.notaker/theme.json`:
+
+```json
+{
+  "background": "#151a23",
+  "panel": "#1c2330",
+  "raised": "#293447",
+  "text": "#eeeae2",
+  "muted": "#9aa8bb",
+  "accent": "#80d9bd",
+  "selection": "#355368",
+  "error": "#ffa29b",
+  "keyword": "#9ebfff",
+  "string": "#a8d9a2",
+  "number": "#e5bd84",
+  "type": "#c7adeb"
+}
+```
+
+Omitted roles retain their baseline values. The file reloads when changed; invalid updates retain the previous palette. Removing it restores the baseline. Theme files, UI preferences and tool settings are readable JSON.
+
+## Development
+
+[PLAN.md](PLAN.md) records the architecture, milestones and acceptance criteria. The modules isolate storage, documents and tools from the native platform. [THIRD_PARTY.md](THIRD_PARTY.md) records Rummage provenance and dependencies; vendored source retains its original license.
+
+The tests cover document operations, Unicode editing, storage/recovery/conflicts, Markdown source mapping, subprocess limits and cancellation, and language-server framing/coordinates. Native render checks and isolated compositor tests live in `src/platform/tests` and `tests`. See [validation results and screenshots](docs/validation.md) for measured behavior and remaining desktop checks.
+
+```sh
+cmake -S . -B build-asan -G Ninja -DNOTAKER_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-asan -j 4
+ctest --test-dir build-asan --output-on-failure
+```
+
+This is an initial implementation. Linux/Wayland is the implemented backend; Windows, macOS and X11 require additional platform work. Source editing plus preview is the initial editing model. No cloud service or proprietary note database is required.

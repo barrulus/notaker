@@ -1,0 +1,6 @@
+/build*/
+/.cache/
+/result
+/result-*
+*.core
+__pycache__/

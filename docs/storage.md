@@ -1,0 +1,73 @@
+# NoTaker storage and recovery
+
+A library is an ordinary directory. Back up the entire directory, including `.notaker`, to retain revision history and recovery copies. NoTaker needs no server or Git repository to read or save notes.
+
+## Files and identity
+
+```text
+Notes/
+  Journal/YYYY/MM/<timestamp>-<id-prefix>.md
+  Notebooks/<notebook>/<title>.md
+  attachments/<uuid>/<original-name>
+  .notaker/library.json
+  .notaker/metadata/<document-id>.json
+  .notaker/history/<document-id>/
+  .notaker/recovery/
+  .notaker/trash/
+  .notaker/ui.json
+  .notaker/theme.json
+  .notaker/lock
+```
+
+Journal is a reserved notebook name. Other notebooks are non-hidden folders immediately below `Notebooks`; notes can also be discovered in their subdirectories. New journal entries use UTC-based paths. The interface displays timestamps in the local timezone; changing a title does not change its file path or identity.
+
+New Markdown notes contain YAML front matter with string fields `id`, `title`, `kind`, `created`, and `modified`. `kind` is `journal` or `note`. IDs are UUIDs; timestamps use UTC ISO 8601 with millisecond precision. Values written by NoTaker are JSON-quoted strings, which are valid YAML scalars. Unknown front matter fields are preserved. Existing notes without NoTaker metadata are adopted using sidecars; their content is not rewritten merely by opening them. Front matter is not added to source code.
+
+Metadata sidecars are JSON objects containing `id`, `title`, `kind`, `created`, `modified`, `path`, and `managed_front_matter`. `path` is relative to the library root. The final flag records whether NoTaker maintains its own front matter fields. Notes and attachments remain readable without sidecars; sidecars are needed to preserve identity for files that cannot carry front matter. Duplicate document identities are reported instead of being merged silently.
+
+The first discovery of imported files durably writes identity sidecars. Importing thousands of existing notes can therefore take time on storage with slow flushes; discovery releases the storage lock between notes so saves can interleave. Later unchanged scans only read files and metadata. The optional `notaker_storage_benchmark` build target measures 10,000-file adoption separately from warm and reopened read-only scans; it uses a temporary fixture and checks that the warm scan does not rewrite metadata.
+
+`.notaker/library.json` contains `format_version` (currently 1), a library UUID, and a creation timestamp. The `lock` file is an advisory operating-system lock used to prevent two NoTaker writer processes from opening the same library. Its presence alone does not indicate an active process.
+
+## Saves and revisions
+
+The app autosaves after 750 ms of idle typing, with a five-second maximum dirty interval during sustained typing. Explicit save, leaving a note, closing, formatting, attachment insertion, and the idle checkpoint request produce historical checkpoints. An untouched blank draft creates no file. The interface reports saving, saved, or a failure; it does not treat a queued write as a completed save.
+
+A save writes a temporary sibling, flushes its bytes, atomically replaces the note, and flushes the containing directory. Existing file permissions are retained. Creation of new attachment/history directories also flushes their parents. Before overwriting, NoTaker compares the current disk bytes with the version that was loaded or last saved.
+
+Autosave keeps the previous durable version at `.notaker/recovery/<id>-previous<extension>`. Permanent history stores snapshots in the original file format alongside `<revision-id>.revision.json` manifests. A manifest records:
+
+- `id`, `document_id`, and `timestamp`.
+- `reason` and the monotonic per-document `sequence`.
+- `path`, the snapshot filename within that history directory.
+- `source_path`, relative to the library root at the time.
+- `content_hash`, an FNV-1a 64-bit checksum with an `fnv1a64:` prefix.
+- `previous_revision`, the prior manifest's revision ID, or an empty string.
+
+Checksums detect accidental changes; they are not authentication. A checkpoint identical to the latest snapshot is omitted. The history panel compares the selected revision's body with current source, strips Markdown front matter for that comparison, and retains an Apply action to restore the selected body. Restore writes a new revision. No automatic history pruning is performed.
+
+Data typed after the last completed save may be lost if the process or machine terminates. The autosave interval is a bounded recovery window, not a promise to persist every keystroke.
+
+## External edits and conflicts
+
+Recursive inotify watches cover Journal and Notebooks. Changes are debounced, discovery runs on the worker thread, and newly created directories are added to the watch set. Clean open documents reload from disk. Dirty documents retain their local text and display a conflict rather than overwriting external changes.
+
+A conflicting save writes a separate recovery file containing the local version and leaves the external file unchanged. Further typing remains in the current editor. **Ctrl+R preserves the latest local body again before loading the disk version**, so edits made after the first conflict are not discarded without a copy. Recovery filenames include an ID and random suffix; open them directly in a text editor or copy them into a notebook.
+
+If a file is removed externally, its open buffer is retained. Ctrl+S saves a new local copy. Ctrl+R preserves a recovery copy and closes that removed entry. Unsaved or conflicting sessions prevent silent application shutdown, including drafts no longer visible in the active tab.
+
+## Attachments and relative links
+
+Clipboard images are stored as image files; pasted files retain their original bytes. Each import receives a UUID directory, preventing filename collisions. File imports use filesystem copying rather than loading the entire file into application memory. The note receives a percent-encoded relative Markdown link only after the attachment is durable. Imported files are retained if a subsequent note save fails.
+
+Moving a note updates incoming and outgoing Markdown link destinations using MD4C source ranges. Inline links, image links, and referenced link definitions are supported; text in code fences and remote URLs are not rewritten. Escaped or multiline destinations that MD4C cannot map back to exact source ranges, and entity-encoded local destinations, are rejected before modification. Rewrite such destinations as percent-encoded URLs before moving the note.
+
+Moves stage old/new file contents plus a `transaction.json` manifest under `.notaker/recovery/move-<uuid>/`. The manifest describes source/destination paths, before/after staging files, and updated metadata. On library opening, an interrupted commit-ready move is completed only if affected paths still contain the expected before/after data. Unexpected external edits stop recovery and retain the staged originals for manual reconciliation. Staging directories without a manifest never reached the commit-ready boundary.
+
+Trash moves a note into `.notaker/trash/<document-id>-<uuid>/` with a JSON manifest recording its original path and deletion timestamp. The note and its attachments are not destroyed. Restore a trashed file manually to its recorded path; a dedicated trash browser is not implemented yet.
+
+## Settings and backup boundaries
+
+`ui.json` records light/dark preference, window sizes and the last scratch entry path. `theme.json` contains user colour overrides. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
+
+Do not back up only visible `.md` files if history, source-file identity, attachments, or recovery matter. A normal complete folder backup is sufficient. Built-in cloud synchronization, encryption, and multi-writer merging are outside the current implementation.

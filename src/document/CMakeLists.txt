@@ -1,0 +1,6 @@
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(UTF8PROC REQUIRED IMPORTED_TARGET libutf8proc)
+add_library(notaker_document document.cpp)
+target_include_directories(notaker_document PUBLIC include)
+target_link_libraries(notaker_document PRIVATE PkgConfig::UTF8PROC)
+target_compile_features(notaker_document PUBLIC cxx_std_20)

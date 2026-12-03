@@ -1,0 +1,25 @@
+{
+  "fixture_notes": 10000,
+  "fixture_source_bytes": 3950000,
+  "first_window_observed_ms": 605.0546820006275,
+  "early_editor_copy_roundtrip_ms": 275.9685359997093,
+  "first_save_observed_ms": 436.2152800003969,
+  "main_after_first_save": {
+    "VmHWM_KiB": 122516,
+    "VmRSS_KiB": 122516,
+    "settle_seconds": 3,
+    "idle_seconds": 2.000646765998681,
+    "idle_cpu_seconds": 0.1
+  },
+  "environment": "Headless Umbriel; llvmpipe software rendering; 10000 preexisting fixture notes; process-only RSS/CPU",
+  "hot_scratch_window_observed_ms": 45.05990899997414,
+  "cold_scratch_window_observed_ms": 87.41560300040874,
+  "cold_scratch_content_observed_ms": 526.974087999406,
+  "main_and_scratch_after_edits": {
+    "VmHWM_KiB": 127284,
+    "VmRSS_KiB": 127284,
+    "settle_seconds": 3,
+    "idle_seconds": 2.000243409000177,
+    "idle_cpu_seconds": 0.08
+  }
+}

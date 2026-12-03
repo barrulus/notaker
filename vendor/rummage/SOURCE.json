@@ -1,0 +1,246 @@
+{
+  "repository": "https://github.com/barrulus/rummage",
+  "commit": "a3879b75adba706d48fb377ec5f41773e73c9aaf",
+  "files": [
+    {
+      "upstream": "src/core/include/rummage/core/accessibility.hpp",
+      "vendored": "include/rummage/core/accessibility.hpp",
+      "sha256": "f51ab5b6d0c7f2ce442e46c8dc1ed8a54eeff003e1d7b6be6a1ac0d57e831d45"
+    },
+    {
+      "upstream": "src/core/include/rummage/core/event_loop.hpp",
+      "vendored": "include/rummage/core/event_loop.hpp",
+      "sha256": "549cf6c694768a6dea6663d48f71c0716a2335ded5b230c0e43efd7e522a14dd"
+    },
+    {
+      "upstream": "src/core/include/rummage/core/log.hpp",
+      "vendored": "include/rummage/core/log.hpp",
+      "sha256": "f262a5fe1a0df3ea279c3a11e49cb53b17e23bc39099f6d278d42639d017ebc8"
+    },
+    {
+      "upstream": "src/core/include/rummage/core/motion.hpp",
+      "vendored": "include/rummage/core/motion.hpp",
+      "sha256": "6a482008aad770b92ba3463da5f8c0ac660d4140ea4848e052cf0549c5540150"
+    },
+    {
+      "upstream": "src/core/src/event_loop.cpp",
+      "vendored": "src/core/event_loop.cpp",
+      "sha256": "0edde336d3251080d2aa433290998906f42e95d23f8453ce45121c88058c3774"
+    },
+    {
+      "upstream": "src/core/src/log.cpp",
+      "vendored": "src/core/log.cpp",
+      "sha256": "2c0446288521d1d527aa73604c2c2fa1fc0f2cbe066efbfb984b91768b225735"
+    },
+    {
+      "upstream": "src/platform/include/rummage/platform/accessibility.hpp",
+      "vendored": "include/rummage/platform/accessibility.hpp",
+      "sha256": "f0b9348e5f0bb753cbfdb0aad83c18f0fde54364c0ce881cfe0a640e163aa6b2"
+    },
+    {
+      "upstream": "src/platform/src/accessibility.cpp",
+      "vendored": "src/platform/accessibility.cpp",
+      "sha256": "884144f13ba0831c89930e4cb38b7a1fde7e96a39cfccd878629e58eea8940e1"
+    },
+    {
+      "upstream": "src/platform/src/bus_loop.cpp",
+      "vendored": "src/platform/bus_loop.cpp",
+      "sha256": "a6850dbcfdeef51f64ab87f5c2563fc15d232a6707bf84d4d994891f7f8e2a0a"
+    },
+    {
+      "upstream": "src/platform/src/bus_loop.hpp",
+      "vendored": "src/platform/bus_loop.hpp",
+      "sha256": "239a8c11da43636a143dea916b68c3c64ba7a2db1100ee129473b7c31ae23532"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/accessibility.hpp",
+      "vendored": "include/rummage/ui/accessibility.hpp",
+      "sha256": "aec1d85f3a3972ebd02b5c8f2516bac1eb39eeeeda653e9ec6feb7d3d42de0eb"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/activation.hpp",
+      "vendored": "include/rummage/ui/activation.hpp",
+      "sha256": "dc095b49a038dc097a0e33bcf2bd8b018df2961a94a8cff6f4e0b577f857cf60"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/clipboard.hpp",
+      "vendored": "include/rummage/ui/clipboard.hpp",
+      "sha256": "3a8d2d270e6f858fb7520c811e30dc22e2294c236e590cc14a186264201b258a"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/color.hpp",
+      "vendored": "include/rummage/ui/color.hpp",
+      "sha256": "c8a978d5410a2275915c54fecc1db9ace567d3bcc27444edcdfc08e09fbf55ae"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/content_map.hpp",
+      "vendored": "include/rummage/ui/content_map.hpp",
+      "sha256": "9d52098c01b6b47da1ed9c0d2636ec1b61fc0a1a32c2f5ef37db1d259a1fb51b"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/display.hpp",
+      "vendored": "include/rummage/ui/display.hpp",
+      "sha256": "8aee6fbefac27e72b84df5d93aa1e3608e6cc8e78b7aa9532bae027cc43d9ef4"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/egl_context.hpp",
+      "vendored": "include/rummage/ui/egl_context.hpp",
+      "sha256": "3cc2f9a96da7014183d9246d621e61fe69ae94efe62b7848cbb2f9cc1ccfe2f2"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/geometry.hpp",
+      "vendored": "include/rummage/ui/geometry.hpp",
+      "sha256": "f3adb65dc4b24187b20663c32af27e3b73b11d466628f78eb6308b7261323c45"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/motion.hpp",
+      "vendored": "include/rummage/ui/motion.hpp",
+      "sha256": "7fb3ff4c64044e6f262f0d436a58b23377b80bcd95c037bea9b665f72864f316"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/offscreen.hpp",
+      "vendored": "include/rummage/ui/offscreen.hpp",
+      "sha256": "063d8a0893b29b2ca26f4615866fc711865b8466ad968145a206ba9dfb046486"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/renderer.hpp",
+      "vendored": "include/rummage/ui/renderer.hpp",
+      "sha256": "dbfb09f2d5fb5c1b58f812527f0e927b7a902454376e763c78f71ba22e9c94f8"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/scrollbar.hpp",
+      "vendored": "include/rummage/ui/scrollbar.hpp",
+      "sha256": "5b2e186db99b9965f8421c1a78a0a9081940c52df130b2139800ea542692f81c"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/scroller.hpp",
+      "vendored": "include/rummage/ui/scroller.hpp",
+      "sha256": "d24a5b14d7b2a9324576b1525c623b81d81a1cb3a7ea78d4541efc727a1ecfa6"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/seat.hpp",
+      "vendored": "include/rummage/ui/seat.hpp",
+      "sha256": "17b13076654b0557becbacc2b91dff027cc425f840f8e9e0c375bbb35e5232bb"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/text.hpp",
+      "vendored": "include/rummage/ui/text.hpp",
+      "sha256": "97e5e388c9549e6d541828c7b5b3669c2eaaf01fca173e47383a91aa54a10f30"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/text_field.hpp",
+      "vendored": "include/rummage/ui/text_field.hpp",
+      "sha256": "8eef65455011cac77e027e8e17de202a5cfc094ab5dd8764105dbff15428fb2a"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/text_input.hpp",
+      "vendored": "include/rummage/ui/text_input.hpp",
+      "sha256": "8bcb15d2813431b10968560656d02b9b09c5e8840794611367f50f2225263823"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/texture.hpp",
+      "vendored": "include/rummage/ui/texture.hpp",
+      "sha256": "aee42d82e8689d897930d5d45add3ee6137c95851346918e57fb001ec9f46939"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/window.hpp",
+      "vendored": "include/rummage/ui/window.hpp",
+      "sha256": "bbb6b0f2a5271c1c013f15754b8bc6a109e3be862c438fe5ec997cfb240f3013"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/wl_ptr.hpp",
+      "vendored": "include/rummage/ui/wl_ptr.hpp",
+      "sha256": "1aafd6e67fedb94177bae9d14a32f5363dc69179ea14985182eb66b7ca41f61a"
+    },
+    {
+      "upstream": "src/ui/include/rummage/ui/xcursor.hpp",
+      "vendored": "include/rummage/ui/xcursor.hpp",
+      "sha256": "025a24a7a057c5937d8a1c38c7031fc4f03691f95979c4f01035628125d505b1"
+    },
+    {
+      "upstream": "src/ui/src/activation.cpp",
+      "vendored": "src/ui/activation.cpp",
+      "sha256": "6a07b571f4a28426ed151cba79e3e87ee1e457d59a3c44a7173ebf860b2e038c"
+    },
+    {
+      "upstream": "src/ui/src/clipboard.cpp",
+      "vendored": "src/ui/clipboard.cpp",
+      "sha256": "8be279d354b82c19232d53aae1e3c485fd5386ed83af8cb2455156a42f030449"
+    },
+    {
+      "upstream": "src/ui/src/display.cpp",
+      "vendored": "src/ui/display.cpp",
+      "sha256": "6ebb0ee5c02928c48003c7460321b529ba6418182b4419c3d11f38ae67dc07b7"
+    },
+    {
+      "upstream": "src/ui/src/egl_context.cpp",
+      "vendored": "src/ui/egl_context.cpp",
+      "sha256": "7f68d2b1aff2359eee66098adf2033f8fe9dba6fa7d9c422b1d28c4adba26ba5"
+    },
+    {
+      "upstream": "src/ui/src/motion.cpp",
+      "vendored": "src/ui/motion.cpp",
+      "sha256": "c47b9ff30e3dc5208de2baed929de5506762f65213e6c79fcf99c7a2111836fa"
+    },
+    {
+      "upstream": "src/ui/src/motion_shaders.hpp",
+      "vendored": "src/ui/motion_shaders.hpp",
+      "sha256": "0acb5c1bd5e5aad9ef60bff792dad2642082b33cd4bdd86ca730f22e7b6df96b"
+    },
+    {
+      "upstream": "src/ui/src/offscreen.cpp",
+      "vendored": "src/ui/offscreen.cpp",
+      "sha256": "8751e659e9212f05d3d3ee9deb001d20ea39900a6daee72eaaacd393a20b7af4"
+    },
+    {
+      "upstream": "src/ui/src/renderer.cpp",
+      "vendored": "src/ui/renderer.cpp",
+      "sha256": "8722b184b8543c012e41182963585ba5d1859cb5515740bb81dc06b9581a0432"
+    },
+    {
+      "upstream": "src/ui/src/scrollbar.cpp",
+      "vendored": "src/ui/scrollbar.cpp",
+      "sha256": "8553979f65c112abcf68225d5953349dfdab6a3efc8e4b4bfe9a6f650c90f159"
+    },
+    {
+      "upstream": "src/ui/src/scroller.cpp",
+      "vendored": "src/ui/scroller.cpp",
+      "sha256": "26f5eef7a01bffe034104b293347aa9a60ea94473cf36459d7952001250e2ca7"
+    },
+    {
+      "upstream": "src/ui/src/seat.cpp",
+      "vendored": "src/ui/seat.cpp",
+      "sha256": "d20a6ffeda6a397740f0cda5d1f02a64cd903ffdb7c20f9b437318f976b29713"
+    },
+    {
+      "upstream": "src/ui/src/text.cpp",
+      "vendored": "src/ui/text.cpp",
+      "sha256": "cabbb6b339e3878105e1f88b491ba47555743ec3ce8519dbda68524246732f89"
+    },
+    {
+      "upstream": "src/ui/src/text_field.cpp",
+      "vendored": "src/ui/text_field.cpp",
+      "sha256": "995c858c94fe71d8fd049f6c3f9d8331f9267b5461645cd3f5935d723e195924"
+    },
+    {
+      "upstream": "src/ui/src/texture.cpp",
+      "vendored": "src/ui/texture.cpp",
+      "sha256": "edcc8d484a09cdb60d4db50945847a919640fb9b56f172b1f3e1028fae0e09ee"
+    },
+    {
+      "upstream": "src/ui/src/window.cpp",
+      "vendored": "src/ui/window.cpp",
+      "sha256": "784983f80b4d596dba38400cffa50db6902647ce63846430da0508ef5e884077"
+    },
+    {
+      "upstream": "src/ui/src/wl_ptr.cpp",
+      "vendored": "src/ui/wl_ptr.cpp",
+      "sha256": "750b2845e7155b63414a108aacc09daac6285cd5c2004370be17cf9e4531d751"
+    },
+    {
+      "upstream": "src/ui/src/xcursor.cpp",
+      "vendored": "src/ui/xcursor.cpp",
+      "sha256": "7b01c8aab321ca95ba31b3d9fa280a0469b02d1ac8c1e22188d3b76d5ee74cd2"
+    }
+  ]
+}
