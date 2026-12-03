@@ -44,7 +44,7 @@ Autosave keeps the previous durable version at `.notaker/recovery/<id>-previous<
 - `content_hash`, an FNV-1a 64-bit checksum with an `fnv1a64:` prefix.
 - `previous_revision`, the prior manifest's revision ID, or an empty string.
 
-Checksums detect accidental changes; they are not authentication. A checkpoint identical to the latest snapshot is omitted. The history panel compares the selected revision's body with current source, strips Markdown front matter for that comparison, and retains an Apply action to restore the selected body. Restore writes a new revision. No automatic history pruning is performed.
+Checksums detect accidental changes; they are not authentication. A checkpoint identical to the latest snapshot is omitted. The history panel compares the selected revision's body with current source, strips Markdown front matter for that comparison, and retains an Apply action to restore the selected body. Restore writes a new revision. When a note has moved between notebooks, the displayed/restored body resolves relative links from the revision's recorded `source_path` to the current location; the historical snapshot bytes remain unchanged. No automatic history pruning is performed.
 
 A process terminated during a temporary-file write can leave an unreferenced hidden temporary sibling (or an attachment `.importing` file). It does not replace the last durable note or publish a partial attachment. These leftovers are ignored on reopening and can be removed manually after confirming no import/save is running.
 
@@ -70,7 +70,7 @@ Trash moves a note into `.notaker/trash/<document-id>-<uuid>/` with a JSON manif
 
 ## Settings and backup boundaries
 
-`ui.json` records light/dark preference, window sizes and the last scratch entry path, relative to the library root. The app accepts older absolute scratch preferences and resolves their Journal-relative suffix after a library move; the next settings write stores the relative form. Moving the complete library preserves scratch identity, note links, attachment bytes and revision history. Cancelling an import into a new draft can leave an empty journal entry, but never inserts links to incomplete files. `theme.json` contains user colour overrides. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
+`ui.json` records light/dark preference, window sizes, dragged notebook order (`notebook_order`), and the last scratch entry path, relative to the library root. The app accepts older absolute scratch preferences and resolves their Journal- or Notebooks-relative suffix after a library move; the next settings write stores the relative form. Moving the complete library preserves scratch identity, note links, attachment bytes and revision history. Cancelling an import into a new draft can leave an empty journal entry, but never inserts links to incomplete files. `theme.json` contains user colour overrides. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
 
 Do not back up only visible `.md` files if history, source-file identity, attachments, or recovery matter. A normal complete folder backup is sufficient. Built-in cloud synchronization, encryption, and multi-writer merging are outside the current implementation.
 

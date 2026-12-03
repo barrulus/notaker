@@ -24,6 +24,7 @@ struct Revision {
     std::string id, timestamp, reason, content_hash;
     std::filesystem::path path;
     std::uint64_t sequence{};
+    std::filesystem::path source_path;  // library-relative location when captured
 };
 
 class ConflictError : public std::runtime_error {

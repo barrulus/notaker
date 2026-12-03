@@ -876,7 +876,8 @@ std::vector<Revision> Library::history(const Note& note) const {
         if (path.parent_path() != dir)
             throw std::runtime_error("Invalid history snapshot path");
         result.push_back({data.at("id"), data.at("timestamp"), data.at("reason"),
-                          data.at("content_hash"), path, data.value("sequence", std::uint64_t{0})});
+                          data.at("content_hash"), path, data.value("sequence", std::uint64_t{0}),
+                          data.value("source_path", "")});
     }
     std::sort(result.begin(), result.end(), [](const Revision& a, const Revision& b) {
         return a.sequence != b.sequence     ? a.sequence > b.sequence
@@ -899,7 +900,10 @@ std::string Library::revision_body(const Note& note, const Revision& revision) c
         parse_content(old, bytes);
     else
         old.body = bytes;
-    return old.body;
+    old.path = revision.source_path.empty() ? checked(note.path) : checked(revision.source_path);
+    // Snapshot bytes remain immutable; interpret their relative destinations from
+    // the captured location before restoring into a note moved to another book.
+    return relocate_links(old, checked(note.path), old.path, checked(note.path));
 }
 
 void Library::restore(Note& note, const Revision& revision) {

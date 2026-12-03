@@ -105,8 +105,9 @@ class AccessibilityScenario(Scenario):
                 "light"
             ),
         )
+        self.key("Escape")  # Return from the Settings popover to the note editor.
         self.record(
-            "Real libatspi client discovered editor, edited Unicode text, moved caret and activated Theme"
+            "Real libatspi client verified icon labels, edited Unicode text, moved caret and activated Settings → Theme"
         )
         apps = self.run([self.args.orca, "--list-apps"])
         (self.root / "orca-apps.log").write_bytes(apps.stdout + apps.stderr)

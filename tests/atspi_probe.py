@@ -27,6 +27,7 @@ def main():
     child = bind("atspi_accessible_get_child_at_index", ptr, ptr, integer, ptr)
     name = bind("atspi_accessible_get_name", ct.c_char_p, ptr, ptr)
     role = bind("atspi_accessible_get_role_name", ct.c_char_p, ptr, ptr)
+    clear_cache = bind("atspi_accessible_clear_cache", None, ptr)
     get_text = bind("atspi_accessible_get_text_iface", ptr, ptr)
     get_editable = bind("atspi_accessible_get_editable_text_iface", ptr, ptr)
     text_read = bind("atspi_text_get_text", ct.c_char_p, ptr, integer, integer, ptr)
@@ -47,6 +48,9 @@ def main():
     def walk(node, depth=0):
         if not node or depth > 8:
             return
+        # This standalone ctypes probe has no GLib event loop consuming cache
+        # invalidations. Explicitly refresh dynamic popup descendants.
+        clear_cache(node)
         nodes.append(
             (
                 node,
@@ -94,16 +98,49 @@ def main():
     while time.monotonic() < deadline and get_caret(text, None) != 11:
         time.sleep(0.05)
     require(get_caret(text, None) == 11, "AT-SPI caret offset not applied")
-    theme = next((p for p, n, _ in nodes if n == "Theme"), None)
+    editor_character_count, editor_caret = text_count(text, None), get_caret(text, None)
+    editor_nodes = [{"name": n, "role": r} for _, n, r in nodes]
+    icon_labels = [
+        "Settings",
+        "Preview · Ctrl+P",
+        "Check code · F5",
+        "Format code · F6",
+        "Revision history · Ctrl+H",
+        "Rename · F2",
+        "Move to notebook",
+        "Move to trash",
+    ]
+    for label in icon_labels:
+        require(
+            any(n == label for _, n, _ in nodes),
+            "Icon button lacks accessible label: " + label,
+        )
+    settings = next((p for p, n, _ in nodes if n == "Settings"), None)
+    require(
+        settings and action(get_action(settings), 0, None),
+        "AT-SPI Settings action failed",
+    )
+    deadline = time.monotonic() + 5
+    theme = None
+    while time.monotonic() < deadline:
+        nodes.clear()
+        walk(desktop(0))
+        theme = next((p for p, n, _ in nodes if n == "Theme"), None)
+        if theme:
+            break
+        time.sleep(0.05)
     require(theme and action(get_action(theme), 0, None), "AT-SPI button action failed")
     args.output.write_text(
         json.dumps(
             {
-                "nodes": [{"name": n, "role": r} for _, n, r in nodes],
+                "nodes": editor_nodes,
+                "settings_nodes": [{"name": n, "role": r} for _, n, r in nodes],
                 "text": fixture,
-                "character_count": text_count(text, None),
-                "caret": get_caret(text, None),
+                "character_count": editor_character_count,
+                "caret": editor_caret,
                 "theme_action": True,
+                "settings_action": True,
+                "icon_labels": icon_labels,
             },
             indent=2,
             ensure_ascii=False,

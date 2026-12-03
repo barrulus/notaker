@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Exercise notebook chrome, settings and scratch destinations on private Umbriel."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+from gui_smoke import Scenario, require, wait_for
+from performance_smoke import events
+
+
+class ChromeScenario(Scenario):
+    def pointer(self, app_id, x, y, *commands):
+        self.ipc("settle")
+        window = self.window(app_id)
+        require(window is not None, "Missing window: " + app_id)
+        self.run(
+            [
+                self.args.pointer_client,
+                "1280",
+                "720",
+                "move",
+                round(window["x"] + x),
+                round(window["y"] + y),
+                *commands,
+            ]
+        )
+
+    def click(self, app_id, x, y):
+        self.pointer(app_id, x, y, "click", "272")
+
+    def hover(self, app_id, x, y, name):
+        self.ipc("settle")
+        window = self.window(app_id)
+        pointer = self.launch(
+            [
+                self.args.pointer_client,
+                "1280",
+                "720",
+                "move",
+                round(window["x"] + x),
+                round(window["y"] + y),
+                "pause",
+                "1600",
+            ],
+            name + "-pointer",
+        )
+        time.sleep(0.8)
+        self.screenshot(name)
+        require(pointer.wait(timeout=3) == 0, "Tooltip pointer client failed")
+
+    def drag(self, app_id, start, finish):
+        self.ipc("settle")
+        window = self.window(app_id)
+        commands = [
+            self.args.pointer_client,
+            "1280",
+            "720",
+            "move",
+            round(window["x"] + start[0]),
+            round(window["y"] + start[1]),
+            "press",
+            "272",
+            "pause",
+            "100",
+        ]
+        for index in range(1, 7):
+            progress = index / 6
+            commands.extend(
+                [
+                    "move",
+                    round(window["x"] + start[0] + (finish[0] - start[0]) * progress),
+                    round(window["y"] + start[1] + (finish[1] - start[1]) * progress),
+                    "pause",
+                    "60",
+                ]
+            )
+        commands.extend(["release", "272"])
+        self.run(commands)
+
+    def ui(self):
+        path = self.library / ".notaker" / "ui.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def notebook_notes(self, notebook, marker):
+        if notebook == "Journal":
+            return self.notes_containing(marker)
+        folder = self.library / "Notebooks" / notebook
+        return [p for p in folder.glob("*.md") if marker in p.read_text()]
+
+    @staticmethod
+    def tab_center(order, name):
+        # Public chrome geometry: overlapped tabs begin after the New notebook control.
+        x = 64
+        for notebook in order:
+            width = 110  # All fixture names fit the minimum rendered tab width.
+            if notebook == name:
+                return x + width / 2, 92
+            x += width - 12
+        raise AssertionError("Unknown notebook tab: " + name)
+
+    def create_note_with_button(self, notebook, marker):
+        window = self.window("notaker")
+        self.click("notaker", window["w"] - 34, 85)
+        self.type_text(marker)
+        self.key("s", ctrl=True)
+        return wait_for(
+            "note created in " + notebook,
+            lambda: next(iter(self.notebook_notes(notebook, marker)), None),
+        )
+
+    def settings(self, item):
+        window = self.window("notaker")
+        self.key("Escape")
+        self.click("notaker", window["w"] - 75, 27)
+        # Final menu coordinates are kept here so test intent stays readable.
+        self.click("notaker", window["w"] - 140, 73 + 34 * item)
+
+    def minimum_width_overflow(self, trace):
+        main = self.focus("notaker")
+        if not main.get("floating", False):
+            self.ipc("msg", "window-toggle-floating", main["id"])
+            wait_for(
+                "main floating for resize",
+                lambda: self.window("notaker").get("floating"),
+            )
+        main = self.window("notaker")
+        self.drag("notaker", (main["w"] - 2, main["h"] / 2), (400, main["h"] / 2))
+        wait_for("main minimum width", lambda: self.window("notaker")["w"] == 760)
+        self.screenshot("06-minimum-width")
+        for index in range(8):
+            name = f"Overflow {index:02d}"
+            prior = len(events(trace))
+            self.click("notaker", 34, 85)
+            self.type_text(name)
+            self.key("Return")
+            wait_for(
+                "overflow notebook " + name,
+                lambda name=name: (self.library / "Notebooks" / name).is_dir(),
+            )
+            wait_for(
+                "overflow notebook selected",
+                lambda prior=prior: any(
+                    e.get("event") == "document_loaded" for e in events(trace)[prior:]
+                ),
+            )
+        self.screenshot("07-overflow-current-tab")
+        self.key("Tab", ctrl=True)
+        self.click("notaker", 119, 92)
+        self.create_note_with_button(
+            "Journal", "Keyboard revealed Journal at minimum width.\n"
+        )
+        self.pointer(
+            "notaker", 400, 92, "axis", "horizontal", "10000", "axis-stop", "horizontal"
+        )
+        self.click("notaker", self.window("notaker")["w"] - 120, 92)
+        self.create_note_with_button(
+            "Overflow 07", "Wheel reached the final overflowing notebook.\n"
+        )
+        self.screenshot("08-overflow-wheel")
+        self.record(
+            "At 760px minimum width, keyboard switching reveals the selected tab and horizontal wheel reaches overflowing notebooks"
+        )
+
+    def exercise(self):
+        journal = self.library / "Journal" / "start.md"
+        journal.parent.mkdir(parents=True)
+        journal.write_text("# Journal fixture\n\nNotebook chrome validation.\n")
+        for notebook in ("Alpha", "Beta"):
+            folder = self.library / "Notebooks" / notebook
+            folder.mkdir(parents=True)
+            (folder / "start.md").write_text(
+                "# " + notebook + "\n\nPortable fixture.\n"
+            )
+        self.start()
+        trace = self.root / "events.jsonl"
+        self.env["NOTAKER_TRACE_PRESENTATION"] = str(trace)
+        binary = self.args.binary.resolve()
+        app = self.launch([binary, "--library", self.library], "app")
+        self.focus("notaker")
+        wait_for(
+            "initial library discovery",
+            lambda: any(e.get("event") == "library_ready" for e in events(trace)),
+        )
+        self.screenshot("01-initial-chrome")
+
+        before_create = len(events(trace))
+        self.click("notaker", 34, 85)
+        self.type_text("Gamma")
+        self.key("Return")
+        wait_for(
+            "new notebook from left control",
+            lambda: (self.library / "Notebooks/Gamma").is_dir(),
+        )
+        wait_for(
+            "new notebook selected",
+            lambda: any(
+                e.get("event") == "document_loaded"
+                for e in events(trace)[before_create:]
+            ),
+        )
+        gamma_note = self.create_note_with_button(
+            "Gamma", "Created using the right New note button.\n"
+        )
+        self.record(
+            "Left New notebook and right New note controls create distinct portable notebook/note data"
+        )
+
+        order = ["Journal", "Alpha", "Beta", "Gamma"]
+        alpha_x, alpha_y = self.tab_center(order, "Alpha")
+        self.drag("notaker", self.tab_center(order, "Beta"), (alpha_x - 20, alpha_y))
+        expected = ["Journal", "Beta", "Alpha", "Gamma"]
+        wait_for(
+            "dragged notebook order persisted",
+            lambda: self.ui().get("notebook_order") == expected,
+        )
+        self.screenshot("02-reordered-tabs")
+        self.key("q", ctrl=True)
+        require(
+            app.wait(timeout=10) == 0, "Application did not close after tab reorder"
+        )
+        before_restart = len(events(trace))
+        app = self.launch([binary, "--library", self.library], "app-restarted")
+        self.focus("notaker")
+        wait_for(
+            "restarted library discovery",
+            lambda: any(
+                e.get("event") == "library_ready"
+                for e in events(trace)[before_restart:]
+            ),
+        )
+        self.click("notaker", *self.tab_center(expected, "Beta"))
+        beta_note = self.create_note_with_button(
+            "Beta", "Selected the persisted second tab after restart.\n"
+        )
+        require(
+            self.ui().get("notebook_order") == expected,
+            "Tab order changed after restart",
+        )
+        self.record(
+            "Dragging reorders overlapping tabs; restart retains order and the second visible tab selects Beta"
+        )
+
+        self.hover("notaker", 299, 217, "03-preview-icon-tooltip")
+        prior = len(events(trace))
+        self.click("notaker", 299, 217)
+        wait_for(
+            "preview toolbar icon",
+            lambda: any(
+                e.get("event") == "preview_ready" for e in events(trace)[prior:]
+            ),
+        )
+        self.screenshot("04-icon-preview")
+        self.click("notaker", 299, 217)
+        self.click("notaker", 299 + 4 * 42, 217)
+        self.drag("notaker", self.tab_center(expected, "Gamma"), (90, 92))
+        require(
+            self.ui().get("notebook_order") == expected,
+            "Modal rename prompt allowed notebook reorder",
+        )
+        self.type_text("Renamed with toolbar icon")
+        self.key("Return")
+        wait_for(
+            "rename toolbar icon",
+            lambda: "Renamed with toolbar icon" in beta_note.read_text(),
+        )
+        self.record(
+            "Compact toolbar icons expose hover help and retain preview/rename actions"
+        )
+
+        original_theme = self.ui().get("light", False)
+        self.settings(0)
+        wait_for(
+            "theme from settings gear",
+            lambda: self.ui().get("light", False) != original_theme,
+        )
+        self.settings(1)
+        self.screenshot("05-settings-shortcuts")
+        self.key("Escape")
+        self.record("Settings gear opens theme and keyboard-shortcut actions")
+
+        self.minimum_width_overflow(trace)
+
+        self.key("j", ctrl=True)
+        scratch = self.focus("notaker-scratch")
+        require(
+            scratch["workspace"].endswith(":2"),
+            "Scratch lost its distinct compositor identity",
+        )
+        seed = "Shared scratch starts in Journal.\n"
+        self.type_text(seed)
+        self.key("s", ctrl=True)
+        journal_scratch = wait_for(
+            "saved Journal scratch",
+            lambda: next(iter(self.notes_containing(seed)), None),
+        )
+        original_id = next(
+            line
+            for line in journal_scratch.read_text().splitlines()
+            if line.startswith("id:")
+        )
+        self.click("notaker-scratch", scratch["w"] - 88, 23)
+        self.focus("notaker")
+        require(
+            seed.encode() in self.copied_text(seed.encode()),
+            "Open did not share the scratch entry in main",
+        )
+        self.focus("notaker-scratch")
+        self.key("End", ctrl=True)
+        dirty = "Dirty edit retained while changing destination.\n"
+        self.type_text(dirty)
+        # Move before the 750ms autosave interval, exercising the dirty-session path.
+        self.click("notaker-scratch", 100, 66)
+        self.click("notaker-scratch", 100, 108 + 34 * expected.index("Gamma"))
+        moved = wait_for(
+            "dirty scratch moved to Gamma",
+            lambda: next(iter(self.notebook_notes("Gamma", seed + dirty)), None),
+        )
+        wait_for("old Journal path removed", lambda: not journal_scratch.exists())
+        require(
+            original_id in moved.read_text().splitlines(),
+            "Scratch move changed document identity",
+        )
+        self.focus("notaker")
+        require(
+            (seed + dirty).encode() in self.copied_text((seed + dirty).encode()),
+            "Shared main buffer lost the dirty scratch edit",
+        )
+        self.create_note_with_button(
+            "Gamma", "Main followed the moved scratch notebook.\n"
+        )
+        self.record(
+            "Moving a saved, dirty Journal scratch preserves its ID/content and updates the shared main-window notebook"
+        )
+        scratch = self.focus("notaker-scratch")
+        self.click("notaker-scratch", scratch["w"] - 165, 23)
+        marker = "Scratch selected Gamma and retained this entry.\n"
+        self.type_text(marker)
+        self.key("s", ctrl=True)
+        scratch_note = wait_for(
+            "scratch saved to selected notebook",
+            lambda: next(iter(self.notebook_notes("Gamma", marker)), None),
+        )
+        require(
+            scratch_note != gamma_note,
+            "Scratch New overwrote the earlier notebook note",
+        )
+        require(
+            not self.notes_containing(marker),
+            "Scratch destination selection still wrote to Journal",
+        )
+        self.screenshot("09-scratch-destination")
+        self.key("q", ctrl=True)
+        require(app.wait(timeout=10) == 0, "Application did not flush scratch on quit")
+        app = self.launch(
+            [binary, "--library", self.library, "--scratch"], "app-scratch-restarted"
+        )
+        scratch = self.focus("notaker-scratch")
+        require(
+            scratch["workspace"].endswith(":2"),
+            "Cold scratch restart lost workspace/app ID rule",
+        )
+        require(
+            marker.encode() in self.copied_text(marker.encode()),
+            "Scratch did not resume the selected notebook entry",
+        )
+        require(
+            marker in scratch_note.read_text(), "Scratch restart changed saved entry"
+        )
+        self.screenshot("10-scratch-reopened")
+        self.key("q", ctrl=True)
+        require(app.wait(timeout=10) == 0, "Restarted scratch failed clean exit")
+        self.record(
+            "Scratch notebook selector routes new entries to Gamma and restores the entry and scratch app ID after restart"
+        )
+        (self.root / "chrome.json").write_text(
+            json.dumps(
+                {
+                    "new_notebook_control": True,
+                    "new_note_control": True,
+                    "tab_order_persisted": expected,
+                    "icon_actions": ["preview", "rename"],
+                    "tooltip_screenshot": "03-preview-icon-tooltip.png",
+                    "settings_theme": True,
+                    "settings_shortcuts_screenshot": "05-settings-shortcuts.png",
+                    "minimum_width": 760,
+                    "overflow_keyboard_reveal": True,
+                    "overflow_wheel": True,
+                    "dirty_scratch_move": True,
+                    "shared_main_follows_move": True,
+                    "scratch_destination": "Gamma",
+                    "scratch_reopened": True,
+                    "scratch_app_id": "notaker-scratch",
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path("build/notaker"))
+    parser.add_argument("--artifacts", type=Path, required=True)
+    parser.add_argument("--pointer-client", type=Path, required=True)
+    parser.add_argument(
+        "--umbriel",
+        default=shutil.which("umbriel") or "/run/current-system/sw/bin/umbriel",
+    )
+    args = parser.parse_args()
+    args.notes = 0
+    with tempfile.TemporaryDirectory(prefix="ntchrome-") as runtime:
+        os.chmod(runtime, 0o700)
+        scenario = ChromeScenario(args, runtime)
+        try:
+            scenario.exercise()
+        except Exception as error:
+            (scenario.root / "failure.txt").write_text(traceback.format_exc())
+            if isinstance(error, subprocess.CalledProcessError):
+                (scenario.root / "failure-command.log").write_bytes(
+                    (error.stdout or b"") + (error.stderr or b"")
+                )
+            try:
+                scenario.screenshot("99-failure")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as capture_error:
+                print("Failure screenshot:", capture_error)
+            raise
+        finally:
+            scenario.cleanup()
+    print("Chrome artifacts:", args.artifacts)
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,7 @@
 
 A native local-first notebook and journal for Linux/Wayland. C++20, a custom Rummage-derived interface, and ordinary Markdown/source files. No Electron, TypeScript, Qt or GTK.
 
-Notebook tabs group notes. Journal entries have creation/modification timestamps and revision history. The small scratch window writes directly to the journal and uses its own app ID for compositor workspace rules.
+Notebook tabs group notes. Journal entries have creation/modification timestamps and revision history. The small scratch window defaults to the journal, offers a notebook selector, and uses its own app ID for compositor workspace rules.
 
 ## Build and run
 
@@ -32,6 +32,10 @@ cmake --install build --prefix ~/.local
 For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C (including its md4c-html development library), nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. Ruff, clang-format and language servers are optional external tools.
 
 ## Using the application
+
+Drag the overlapping notebook tabs to reorder them; the library remembers their order. The notebook-plus button to the left creates a notebook. The page-plus button at the right creates a note in the current notebook. When tabs overflow, scroll over the strip or use Ctrl+Tab / Ctrl+Shift+Tab to select and reveal a notebook.
+
+The note toolbar uses icons with hover labels and accessible names. The settings gear contains Theme and Keyboard shortcuts; Ctrl+T and F1 still work directly.
 
 | Action | Shortcut |
 | --- | --- |
@@ -65,7 +69,7 @@ Preview follows heading fragments within a note and across local notes, includin
 
 Formatting opens a change preview. Apply accepts it as one undoable edit. Checks and formatting also work inside fenced blocks nested in lists and quotes, preserving the surrounding Markdown. Diagnostics jump to their source positions and show details on hover. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
 
-Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The New button starts another journal entry. Scratch preferences use a library-relative path, so moving the complete library preserves the last entry; older absolute-path preferences migrate automatically. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. See [storage and recovery](docs/storage.md).
+Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The Save to selector changes the current capture's notebook, saving and moving an existing entry while preserving its identity and relative links. New starts another entry in the selected notebook. Journal remains the default destination. Scratch preferences use a library-relative path, so moving the complete library preserves the last entry; older absolute-path preferences migrate automatically. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. See [storage and recovery](docs/storage.md).
 
 ## Compositor rules
 

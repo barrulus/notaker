@@ -1,0 +1,25 @@
+{
+  "new_notebook_control": true,
+  "new_note_control": true,
+  "tab_order_persisted": [
+    "Journal",
+    "Beta",
+    "Alpha",
+    "Gamma"
+  ],
+  "icon_actions": [
+    "preview",
+    "rename"
+  ],
+  "tooltip_screenshot": "03-preview-icon-tooltip.png",
+  "settings_theme": true,
+  "settings_shortcuts_screenshot": "05-settings-shortcuts.png",
+  "minimum_width": 760,
+  "overflow_keyboard_reveal": true,
+  "overflow_wheel": true,
+  "dirty_scratch_move": true,
+  "shared_main_follows_move": true,
+  "scratch_destination": "Gamma",
+  "scratch_reopened": true,
+  "scratch_app_id": "notaker-scratch"
+}

@@ -181,6 +181,8 @@ int main() {
                 "[note](../Work/Meeting.md#hello)\n[reference][n]\n\n[n]: "
                 "../Work/Meeting.md\n\n```md\n[example](../Work/Meeting.md)\n```\n");
             const auto original_path = note.path;
+            const auto before_move_revision = library.history(note).front();
+            const auto immutable_snapshot = read(before_move_revision.path);
             library.move(note, "Journal");
             check(!fs::exists(original_path) && fs::exists(note.path) && note.notebook == "Journal",
                   "move to journal");
@@ -194,6 +196,15 @@ int main() {
                   "move leaves code fence untouched");
             check(note.body.find("https://example.com/x") != std::string::npos,
                   "move leaves remote URL untouched");
+            check(library.revision_body(note, before_move_revision).find("../../../attachments/") !=
+                      std::string::npos,
+                  "pre-move history inspection rebases attachments to the current notebook");
+            library.restore(note, before_move_revision);
+            check(
+                note.body.find("../../../attachments/") != std::string::npos &&
+                    note.body.find("https://example.com/x") != std::string::npos &&
+                    read(before_move_revision.path) == immutable_snapshot,
+                "restoring pre-move history preserves portable links and immutable snapshot bytes");
             const auto journal = library.create_note("Journal", "Capture", "scratch\n");
             check(journal.kind == "journal" &&
                       journal.path.string().find("/Journal/") != std::string::npos,

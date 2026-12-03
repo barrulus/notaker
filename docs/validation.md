@@ -2,6 +2,20 @@
 
 Recorded on 2026-12-03, x86_64 Linux, Intel Core Ultra 9 275HX and the pinned Nix environment. Desktop tests use private compositors, buses, configuration directories and temporary libraries; they do not modify the user's running desktop or notes. Rendering uses Mesa llvmpipe.
 
+## Notebook controls and scratch destinations
+
+The updated [notebook toolbar](screenshots/notebook-toolbar.png) uses native icons with hover labels and accessible names. Notebook tabs overlap, drag to reorder, and retain their order after restart. New notebook sits to the left; New note sits at the right. The obsolete tab arrows are removed; wheel/trackpad scrolling and Ctrl+Tab reveal overflow. Theme and Keyboard shortcuts are available through the settings gear.
+
+The [scratch notebook selector](screenshots/scratch-notebook-selector.png) changes the capture destination. A saved, dirty Journal capture is saved and moved to the selected notebook while retaining its ID and current content; a shared main-window view follows the move. New and cold reopen retain the selected notebook. Historical attachment links are rebased when restoring a pre-move revision, without modifying snapshot bytes.
+
+`tests/chrome_smoke.py` exercises these actions through the real UI, including tab order after restart, prompt isolation from tab dragging, the 760-pixel minimum window width, overflowing tabs, dirty scratch moves, and the distinct scratch workspace identity. [Recorded observations](measurements/chrome.json) and screenshots retain the results. The accessibility client also verifies icon labels and Settings → Theme before returning to the editor.
+
+```sh
+python3 tests/chrome_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-chrome
+```
+
 ## Feature and durability checks
 
 Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all five CTest suites. A clean `NOTAKER_GUI=OFF` build also passes its three core suites without the platform/editor targets. Real Ruff, clang-format and clangd checks pass. The native GUI feature scenario also passes under both builds with leak detection disabled. The following workflows are exercised through the application:
