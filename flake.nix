@@ -9,9 +9,10 @@
         wayland wayland-scanner wayland-protocols libffi glib sysprof fribidi sdbus-cpp_2 libglvnd libxkbcommon freetype harfbuzz fontconfig
         nlohmann_json md4c utf8proc libpng libjpeg_turbo
       ];
+      formatters = pkgs: with pkgs; [ biome rustfmt zig nixfmt shfmt stylua ruff clang-tools ];
     in {
-      packages = each (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
-        default = pkgs.stdenv.mkDerivation {
+      packages = each (system: let pkgs = nixpkgs.legacyPackages.${system}; in rec {
+        minimal = pkgs.stdenv.mkDerivation {
           pname = "notaker"; version = "0.1.0"; src = self;
           nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
           buildInputs = dependencies pkgs;
@@ -24,10 +25,18 @@
           checkPhase = "ctest --output-on-failure";
           meta = { description = "Native notebook and journal"; mainProgram = "notaker"; platforms = pkgs.lib.platforms.linux; };
         };
+        default = minimal.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+          nativeCheckInputs = formatters pkgs;
+          NOTAKER_TEST_REAL_FORMATTERS = "1";
+          postInstall = (old.postInstall or "") + ''
+            wrapProgram "$out/bin/notaker" --suffix PATH : ${pkgs.lib.makeBinPath (formatters pkgs)}
+          '';
+        });
       });
       devShells = each (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cmake ninja pkg-config gcc clang-tools gdb python3 weston grim wtype wl-clipboard ruff ];
+          packages = with pkgs; [ cmake ninja pkg-config gcc gdb python3 weston grim wtype wl-clipboard ] ++ formatters pkgs;
           buildInputs = dependencies pkgs;
           dontUseCmakeConfigure = true;
           FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts-cjk-sans ]; };

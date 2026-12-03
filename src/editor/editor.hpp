@@ -51,6 +51,8 @@ public:
 
     [[nodiscard]] bool dragging() const { return dragging_; }
 
+    [[nodiscard]] bool composing() const { return !preedit_.empty(); }
+
     [[nodiscard]] bool needs_autoscroll() const;
     bool autoscroll(float elapsed_seconds);
     std::vector<Diagnostic> diagnostics_at(float x, float y);

@@ -2,6 +2,25 @@
 
 Recorded on 2026-12-03, x86_64 Linux, Intel Core Ultra 9 275HX and the pinned Nix environment. Desktop tests use private compositors, buses, configuration directories and temporary libraries; they do not modify the user's running desktop or notes. Rendering uses Mesa llvmpipe.
 
+## Mixed-language formatting
+
+The [format-as-you-type setting](screenshots/format-as-you-type.png) is off by default and persists per library. F6 previews changes to every labelled fence; automatic formatting applies them after a one-second pause. A [mixed page with a malformed Python block](screenshots/mixed-page-formatting.png) demonstrates valid Python/C++ blocks formatting while prose, the failing block, and the selected prose range remain intact.
+
+Release and AddressSanitizer/UndefinedBehaviorSanitizer builds pass all seven CTest suites. The new formatter suite exercises C, C++, Python, JavaScript, TypeScript, JSX, TSX, Rust, Zig, Nix, Bash and Lua against the actual executables. Fixtures verify idempotence, isolation from ambient configuration, malformed-input rejection by parser-based formatters, and unchanged source/sibling files. Tested versions: Biome 2.6.5, rustfmt 1.10.0, clang-format 21.1.8, Zig 0.17.1, nixfmt 1.5.0, shfmt 3.14.1, StyLua 2.6.0 and Ruff 0.17.4. A clean headless build passes all five core suites. Real Ruff/clang-format/clangd integration checks also pass.
+
+`tests/page_format_test.cpp` covers repeated mixed-language blocks, unknown/unlabelled blocks, failures, mid-page cancellation, empty/invalid output, fence-closing output, nested containers, CRLF preservation, Unicode selection mapping and bounded alignment. Storage tests verify that files with every supported extension remain discoverable after creation.
+
+`tests/formatting_smoke.py` passes with both release and sanitizer binaries on a private Umbriel compositor; the sanitizer GUI log reports no sanitizer errors. [Recorded observations](measurements/formatting.json) cover F6 from prose, all three mixed-language blocks changing together, one-step undo, automatic partial success, selection preservation (including selection changes while a formatter is running), stale-job rejection, no undo/reformat loop, preference persistence after restart, and main/scratch sharing one formatted document.
+
+```sh
+NOTAKER_TEST_REAL_FORMATTERS=1 ctest --test-dir build-release --output-on-failure
+python3 tests/formatting_smoke.py --binary build-release/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-formatting
+```
+
+The default Nix package now declares the formatter bundle, and its development environment was fetched and used for real-tool validation. The installable package rebuild was interrupted before completion; `result` still points to the previous package. The verified current executable is `build-release/notaker`; run it through `nix develop --command ./build-release/notaker` to expose the formatter tools.
+
 ## Notebook controls and scratch destinations
 
 The updated [notebook toolbar](screenshots/notebook-toolbar.png) uses native icons with hover labels and accessible names. Notebook tabs overlap, drag to reorder, and retain their order after restart. New notebook sits to the left; New note sits at the right. The obsolete tab arrows are removed; wheel/trackpad scrolling and Ctrl+Tab reveal overflow. Theme and Keyboard shortcuts are available through the settings gear.
@@ -18,7 +37,7 @@ python3 tests/chrome_smoke.py --binary build/notaker \
 
 ## Feature and durability checks
 
-Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all five CTest suites. A clean `NOTAKER_GUI=OFF` build also passes its three core suites without the platform/editor targets. Real Ruff, clang-format and clangd checks pass. The native GUI feature scenario also passes under both builds with leak detection disabled. The following workflows are exercised through the application:
+Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all seven CTest suites. A clean `NOTAKER_GUI=OFF` build also passes its five core suites without the platform/editor targets. Real Ruff, clang-format and clangd checks pass. The native GUI feature scenario also passes under both builds with leak detection disabled. The following workflows are exercised through the application:
 
 | Check | Observed result |
 | --- | --- |

@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 find_package(nlohmann_json 3.11 REQUIRED)
-add_library(notaker_tools process.cpp tools.cpp lsp.cpp)
+add_library(notaker_tools process.cpp tools.cpp language.cpp lsp.cpp page_format.cpp)
 target_include_directories(notaker_tools PUBLIC include)
-target_link_libraries(notaker_tools PRIVATE Threads::Threads nlohmann_json::nlohmann_json)
+target_link_libraries(notaker_tools PRIVATE notaker_markdown notaker_document Threads::Threads nlohmann_json::nlohmann_json)
 target_compile_features(notaker_tools PUBLIC cxx_std_20)

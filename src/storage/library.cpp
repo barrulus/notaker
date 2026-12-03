@@ -412,10 +412,11 @@ std::string relocate_links(const Note& note, const fs::path& destination,
 
 bool is_note(const fs::path& path) {
     const auto extension = path.extension().string();
-    static const std::array extensions{".md",   ".markdown", ".txt",  ".cpp", ".c",   ".h",
-                                       ".hpp",  ".py",       ".rs",   ".zig", ".js",  ".json",
-                                       ".yaml", ".yml",      ".toml", ".sh",  ".nix", ".css",
-                                       ".html", ".sql",      ".go"};
+    static const std::array extensions{
+        ".md",   ".markdown", ".txt", ".cpp",  ".C",    ".H",    ".c",    ".h",   ".hpp", ".py",
+        ".rs",   ".zig",      ".js",  ".json", ".yaml", ".yml",  ".toml", ".sh",  ".nix", ".css",
+        ".html", ".sql",      ".go",  ".ts",   ".tsx",  ".jsx",  ".mjs",  ".cjs", ".mts", ".cts",
+        ".cc",   ".cxx",      ".hh",  ".hxx",  ".lua",  ".bash", ".pyi"};
     return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
 }
 }  // namespace

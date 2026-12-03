@@ -219,6 +219,19 @@ int main() {
                   "create source preserves syntax and extension");
             check(library.load(created_code.path).id == created_code.id,
                   "created source identity survives load");
+            const auto languages_before = library.list_notes("Work").size();
+            const std::vector<std::string> source_extensions{
+                ".js",  ".jsx", ".mjs", ".cjs",  ".ts",  ".tsx", ".mts", ".cts",
+                ".rs",  ".c",   ".C",   ".H",    ".cc",  ".cxx", ".hh",  ".hxx",
+                ".zig", ".nix", ".sh",  ".bash", ".lua", ".py",  ".pyi"};
+            for (const auto& extension : source_extensions) {
+                const auto code = library.create_source("Work", "language" + extension, "source\n");
+                check(read(code.path) == "source\n", "language source bytes remain intact");
+                check(library.load(code.path).id == code.id,
+                      "language source identity survives load");
+            }
+            check(library.list_notes("Work").size() == languages_before + source_extensions.size(),
+                  "all formatter source extensions remain discoverable after creation");
             const auto limited = library.create_source("Work", "write-limit.txt", "tiny\n");
             const auto child = ::fork();
             check(child >= 0, "fork for write failure test");

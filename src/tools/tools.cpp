@@ -1,24 +1,42 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <notaker/tools.hpp>
+#include <stdexcept>
 
 namespace notaker {
 namespace {
-std::string normalized(std::string_view language) {
-    std::string s(language);
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
+struct IsolatedConfig {
+    std::filesystem::path directory;
 
-bool python(std::string_view s) { return s == "python" || s == "py" || s == "python3"; }
+    IsolatedConfig() {
+        auto pattern =
+            (std::filesystem::temp_directory_path() / "notaker-formatter-XXXXXX").string();
+        const auto created = ::mkdtemp(pattern.data());
+        if (!created)
+            throw std::runtime_error("Cannot create isolated formatter configuration");
+        directory = created;
+    }
 
-bool cpp(std::string_view s) {
-    return s == "c" || s == "cpp" || s == "c++" || s == "cc" || s == "cxx" || s == "h" ||
-           s == "hpp";
-}
+    ~IsolatedConfig() {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    }
+
+    std::string write(std::string_view filename, std::string_view contents) {
+        const auto path = directory / filename;
+        std::ofstream file(path, std::ios::binary);
+        file << contents;
+        file.close();
+        if (!file)
+            throw std::runtime_error("Cannot write isolated formatter configuration");
+        return path.string();
+    }
+};
 
 bool valid_utf8(std::string_view text) {
     for (std::size_t at = 0; at < text.size();) {
@@ -104,18 +122,72 @@ ToolResult format_code(std::string_view language, std::string_view source,
     request.input = source;
     request.timeout = options.timeout;
     request.working_directory = options.working_directory;
-    const auto lang = normalized(language);
-    if (python(lang)) {
-        result.tool = "Ruff";
-        request.argv = {options.ruff,       "format",     "--isolated",
-                        "--stdin-filename", "snippet.py", "-"};
-    } else if (cpp(lang)) {
-        result.tool = "clang-format";
-        request.argv = {
-            options.clang_format, "--style=LLVM",
-            "--assume-filename=" + std::string(lang == "c" ? "snippet.c" : "snippet.cpp")};
-    } else {
-        result.message = "No formatter configured for " + std::string(language);
+    const auto lang = canonical_language(language);
+    if (!valid_utf8(source)) {
+        result.message = "Source is not valid UTF-8";
+        return result;
+    }
+    std::unique_ptr<IsolatedConfig> isolated;
+    auto config = [&](std::string_view name, std::string_view content) {
+        if (!isolated)
+            isolated = std::make_unique<IsolatedConfig>();
+        return isolated->write(name, content);
+    };
+    try {
+        if (const auto custom = options.formatters.find(lang); custom != options.formatters.end()) {
+            request.argv = custom->second;
+            result.tool = request.argv.empty() ? "Custom formatter" : request.argv.front();
+        } else if (lang == "python") {
+            result.tool = "Ruff";
+            request.argv = {options.ruff,       "format",     "--isolated",
+                            "--stdin-filename", "snippet.py", "-"};
+        } else if (lang == "c" || lang == "cpp") {
+            result.tool = "clang-format";
+            request.argv = {options.clang_format, "--style=LLVM",
+                            "--assume-filename=snippet" + language_extension(lang)};
+        } else if (lang == "javascript" || lang == "typescript" || lang == "jsx" || lang == "tsx") {
+            result.tool = "Biome";
+            request.argv = {options.biome, "format",
+                            "--config-path=" + config("biome.json", "{\"root\":true}"),
+                            "--stdin-file-path=snippet" + language_extension(lang)};
+        } else if (lang == "rust") {
+            result.tool = "rustfmt";
+            request.argv = {options.rustfmt,
+                            "--emit",
+                            "stdout",
+                            "--edition",
+                            "2024",
+                            "--config-path",
+                            config("rustfmt.toml", ""),
+                            "--config",
+                            "skip_children=true"};
+        } else if (lang == "zig") {
+            result.tool = "zig fmt";
+            request.argv = {options.zig, "fmt", "--stdin"};
+        } else if (lang == "nix") {
+            result.tool = "nixfmt";
+            request.argv = {options.nixfmt};
+        } else if (lang == "bash") {
+            result.tool = "shfmt";
+            // Explicit parser/printer options disable implicit EditorConfig discovery.
+            request.argv = {options.shfmt, "-ln", "bash", "-i", "2"};
+        } else if (lang == "lua") {
+            result.tool = "StyLua";
+            request.argv = {options.stylua,      "--config-path", config("stylua.toml", ""),
+                            "--no-editorconfig", "--verify",      "-"};
+        } else {
+            result.message = "No formatter configured for " + std::string(language);
+            return result;
+        }
+    } catch (const std::exception& error) {
+        result.message = error.what();
+        return result;
+    }
+    if (request.argv.empty() || request.argv.size() > 32 ||
+        !std::all_of(request.argv.begin(), request.argv.end(), [](const auto& arg) {
+            return !arg.empty() && arg.size() <= 8192 && arg.find('\0') == std::string::npos;
+        })) {
+        result.message = "Invalid formatter command: expected 1–32 nonempty arguments";
         return result;
     }
     auto process = run_process(request, stop);
@@ -137,11 +209,12 @@ ToolResult format_code(std::string_view language, std::string_view source,
 ToolResult check_code(std::string_view language, std::string_view source,
                       const ToolOptions& options, std::stop_token stop) {
     ToolResult result;
-    const auto lang = normalized(language);
-    if (!python(lang)) {
-        result.message = cpp(lang) ? "C/C++ semantic checks require project context and a language "
-                                     "server; formatting is available now."
-                                   : "No checker configured for " + std::string(language);
+    const auto lang = canonical_language(language);
+    if (lang != "python") {
+        result.message = (lang == "c" || lang == "cpp")
+                             ? "C/C++ semantic checks require project context and a language "
+                               "server; formatting is available now."
+                             : "No checker configured for " + std::string(language);
         return result;
     }
     result.tool = "Ruff";

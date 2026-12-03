@@ -1,0 +1,17 @@
+{
+  "whole_page_mixed_languages": true,
+  "prose_preserved": true,
+  "manual_single_undo": true,
+  "automatic_opt_in_persisted": true,
+  "malformed_block_preserved": true,
+  "selection_preserved": true,
+  "stale_results_rejected": true,
+  "undo_without_format_loop": true,
+  "shared_scratch_session": true,
+  "release_ctest_suites": 7,
+  "sanitizer_ctest_suites": 7,
+  "release_gui_passed": true,
+  "sanitizer_gui_passed": true,
+  "real_formatter_dialects": 12,
+  "package_rebuild": "interrupted; result remains previous package"
+}

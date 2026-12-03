@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -42,7 +43,21 @@ struct ToolOptions {
     std::string ruff{"ruff"};
     std::filesystem::path working_directory;
     std::chrono::milliseconds timeout{10000};
+    std::string biome{"biome"}, rustfmt{"rustfmt"}, zig{"zig"}, nixfmt{"nixfmt"};
+    std::string shfmt{"shfmt"}, stylua{"stylua"};
+    // Canonical language => executable and arguments. Source is stdin, result is stdout.
+    std::map<std::string, std::vector<std::string>> formatters;
 };
+
+// Unknown labels are lowercased and retained so custom formatter languages work.
+std::string canonical_language(std::string_view label);
+std::string language_for_path(const std::filesystem::path& path);
+// Includes the leading dot; unknown languages return an empty string.
+std::string language_extension(std::string_view language);
+bool supported_formatter(std::string_view language);
+// Missing configuration uses defaults. Invalid/oversized configuration throws.
+ToolOptions load_tool_options(const std::filesystem::path& config_path,
+                              const std::filesystem::path& library_root);
 
 struct ToolResult {
     bool success{};

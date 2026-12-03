@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <notaker/library.hpp>
 #include <notaker/markdown.hpp>
+#include <notaker/page_format.hpp>
 #include <notaker/tools.hpp>
 #include <png.h>
 #include <poll.h>
@@ -124,17 +125,6 @@ bool markdown_path(const fs::path& path) {
     return path.empty() || extension == ".md" || extension == ".markdown";
 }
 
-std::string language_for(const fs::path& path) {
-    auto e = path.extension().string();
-    if (e == ".py")
-        return "python";
-    if (e == ".c")
-        return "c";
-    if (e == ".cpp" || e == ".cc" || e == ".hpp" || e == ".h")
-        return "cpp";
-    return {};
-}
-
 fs::path scratch_location(const fs::path& root, const std::string& stored) {
     if (stored.empty())
         return {};
@@ -211,7 +201,10 @@ struct Session {
     std::uint64_t recovery_version{~std::uint64_t{0}};
     std::string pending_reason;
     std::optional<std::string> pending_destination;
-    EventLoop::SourceId autosave_timer{}, checkpoint_timer{};
+    EventLoop::SourceId autosave_timer{}, checkpoint_timer{}, format_timer{};
+    std::stop_source format_cancel;
+    std::uint64_t format_generation{};
+    bool suppress_format{}, format_deferred{};
     Clock::time_point edited = Clock::now(), first_dirty = Clock::now();
     std::string status = "Saved";
     std::vector<Diagnostic> diagnostics;
@@ -508,7 +501,7 @@ class Application {
     nlohmann::json theme_overrides_;
     std::uint64_t image_use_{};
     Palette palette_;
-    bool light_{};
+    bool light_{}, format_as_you_type_{};
     bool refreshing_{};
     std::string scratch_path_;
     int main_width_{1180}, main_height_{780}, scratch_width_{480}, scratch_height_{400};
@@ -536,6 +529,7 @@ public:
             auto config =
                 nlohmann::json::parse(read_file(library_.root() / ".notaker" / "ui.json"));
             light_ = config.value("light", false);
+            format_as_you_type_ = config.value("format_as_you_type", false);
             if (config.contains("notebook_order") && config["notebook_order"].is_array())
                 for (const auto& book : config["notebook_order"])
                     if (book.is_string())
@@ -665,8 +659,10 @@ public:
 
     ~Application() {
         discovery_stop_.request_stop();
-        for (const auto& [key, session] : sessions_)
+        for (const auto& [key, session] : sessions_) {
             session->import_cancel.request_stop();
+            cancel_format(session);
+        }
         for (auto& v : views_)
             v->tool_cancel.request_stop();
         if (theme_watch_ >= 0)
@@ -1008,6 +1004,7 @@ private:
                 ? std::string{}
                 : fs::path(scratch_path_).lexically_relative(library_.root()).generic_string();
         nlohmann::json j{{"light", light_},
+                         {"format_as_you_type", format_as_you_type_},
                          {"notebook_order", notebook_order_},
                          {"scratch", relative_scratch},
                          {"main_width", main_width_},
@@ -1106,7 +1103,7 @@ private:
         }
         v.selected_sessions[v.session->note.notebook] = v.session;
         v.editor = std::make_unique<Editor>(v.session->document);
-        const auto language = language_for(v.session->note.path);
+        const auto language = language_for_path(v.session->note.path);
         v.editor->language = language.empty() ? "markdown" : language;
         const auto weak = std::weak_ptr(v.session);
         auto* ptr = &v;
@@ -1248,6 +1245,9 @@ private:
     }
 
     void edited(const std::shared_ptr<Session>& s) {
+        cancel_format(s);
+        if (!s->suppress_format)
+            schedule_format(s);
         if (!s->dirty())
             return;
         const auto now = Clock::now();
@@ -2188,14 +2188,241 @@ private:
                 return;
             ptr->diagnostics_timer = 0;
             if (ptr->continuous && s->document->version() == version &&
-                (!language_for(s->note.path).empty() ||
+                (!language_for_path(s->note.path).empty() ||
                  (markdown_path(s->note.path) &&
                   code_fence_at(s->document->text(), ptr->editor->cursor))))
                 tool(*ptr, false, true);
         });
     }
 
+    void cancel_format(const std::shared_ptr<Session>& s) {
+        if (!s)
+            return;
+        if (s->format_timer)
+            loop_.remove(s->format_timer);
+        s->format_timer = 0;
+        s->format_deferred = false;
+        s->format_cancel.request_stop();
+        ++s->format_generation;
+    }
+
+    bool format_ready(const std::shared_ptr<Session>& s) const {
+        if (!s || s->operation || s->deleted || s->conflict || s->importing)
+            return false;
+        bool attached = false;
+        for (const auto& v : views_)
+            if (v->session == s && !v->closing) {
+                attached = true;
+                if (v->editor->composing() || v->editor->dragging())
+                    return false;
+            }
+        return attached;
+    }
+
+    void schedule_format(const std::shared_ptr<Session>& s) {
+        if (!format_as_you_type_ || s->suppress_format)
+            return;
+        if (s->format_timer)
+            loop_.remove(s->format_timer);
+        s->format_deferred = false;
+        s->format_timer = loop_.add_timer(1000ms, 0ms, [this, s] {
+            s->format_timer = 0;
+            if (format_as_you_type_) {
+                if (format_ready(s))
+                    format_document(s, nullptr);
+                else
+                    s->format_deferred = true;
+            }
+        });
+    }
+
+    void apply_format(const std::shared_ptr<Session>& s, const std::string& source,
+                      const FormatPageResult& result, bool automatic) {
+        if (result.formatted == source)
+            return;
+        // Store a single minimal replacement, so all blocks undo together without
+        // recording another full copy of an otherwise unchanged journal page.
+        std::size_t begin = 0, old_end = source.size(), new_end = result.formatted.size();
+        while (begin < old_end && begin < new_end && source[begin] == result.formatted[begin])
+            ++begin;
+        while (begin && begin < source.size() &&
+               (static_cast<unsigned char>(source[begin]) & 0xc0) == 0x80)
+            --begin;
+        while (old_end > begin && new_end > begin &&
+               source[old_end - 1] == result.formatted[new_end - 1]) {
+            --old_end;
+            --new_end;
+        }
+        while (old_end < source.size() &&
+               (static_cast<unsigned char>(source[old_end]) & 0xc0) == 0x80) {
+            ++old_end;
+            ++new_end;
+        }
+        for (auto& v : views_) {
+            if (auto it = v->positions.find(s.get()); it != v->positions.end()) {
+                it->second.cursor = mapped_offset(source, result.replacements, it->second.cursor);
+                it->second.anchor = mapped_offset(source, result.replacements, it->second.anchor);
+            }
+            if (v->session == s) {
+                v->editor->cursor = mapped_offset(source, result.replacements, v->editor->cursor);
+                v->editor->anchor = mapped_offset(source, result.replacements, v->editor->anchor);
+            }
+        }
+        s->document->break_undo_group();
+        s->document->replace(begin, old_end - begin,
+                             result.formatted.substr(begin, new_end - begin), false);
+        s->document->break_undo_group();
+        s->suppress_format = true;
+        edited(s);
+        s->suppress_format = false;
+        for (auto& v : views_)
+            if (v->session == s) {
+                v->editor->normalize_selection();
+                v->editor->ensure_visible();
+            }
+        trace_event({{"event", "format_applied"},
+                     {"automatic", automatic},
+                     {"changed_blocks", result.changed_blocks}});
+        save(s, automatic ? "autoformat" : "format");
+        seat_.update_text_input();
+        redraw();
+    }
+
+    // A null requesting view denotes an automatic, session-wide job. Main and
+    // scratch windows share the same debounce, cancellation and version checks.
+    void format_document(const std::shared_ptr<Session>& s, View* requester) {
+        const bool automatic = requester == nullptr;
+        if (!format_ready(s)) {
+            if (requester) {
+                requester->status =
+                    "Finish the current edit or document operation before formatting";
+                redraw();
+            }
+            return;
+        }
+        cancel_format(s);
+        s->format_cancel = std::stop_source{};
+        const auto stop = s->format_cancel.get_token();
+        const auto generation = s->format_generation;
+        const auto version = s->document->version();
+        const auto source = s->document->text();
+        const auto path = s->note.path;
+        const auto root = library_.root();
+        std::uint64_t view_generation = 0;
+        if (requester) {
+            requester->tool_cancel.request_stop();
+            view_generation = ++requester->tool_generation;
+            requester->status = "Formatting code blocks…";
+            requester->panel_title = "Format page";
+            requester->panel_lines.clear();
+            requester->panel_actions.clear();
+            requester->apply_pending = {};
+            requester->pending_preview.clear();
+            requester->panel_scroll = 0;
+            redraw();
+        }
+        tool_worker_.post([this, s, requester, automatic, stop, generation, version, source, path,
+                           root, view_generation] {
+            FormatPageResult result;
+            try {
+                if (stop.stop_requested())
+                    return;
+                const auto adapters = load_tool_options(root / ".notaker" / "tools.json", root);
+                result = format_page(source, language_for_path(path), markdown_path(path), adapters,
+                                     stop);
+            } catch (const std::exception& error) {
+                result.formatted = source;
+                result.issues.push_back({{}, error.what(), 1});
+            }
+            loop_.post([this, s, requester, automatic, stop, generation, version, source,
+                        view_generation, result = std::move(result)] {
+                if (stop.stop_requested() || result.cancelled ||
+                    s->format_generation != generation || s->document->version() != version ||
+                    !format_ready(s) || (automatic && !format_as_you_type_) ||
+                    (requester && (!live(requester) || requester->session != s ||
+                                   requester->tool_generation != view_generation))) {
+                    if (automatic && format_as_you_type_ && !stop.stop_requested() &&
+                        s->format_generation == generation && s->document->version() == version)
+                        s->format_deferred = true;
+                    trace_event({{"event", "format_stale"}, {"automatic", automatic}});
+                    return;
+                }
+                const auto summary =
+                    std::to_string(result.changed_blocks) + " code block(s) changed" +
+                    (result.issues.empty()
+                         ? std::string{}
+                         : "; " + std::to_string(result.issues.size()) + " skipped or failed");
+                if (automatic) {
+                    apply_format(s, source, result, true);
+                    for (auto& v : views_)
+                        if (v->session == s)
+                            v->status = result.issues.empty() ? "Autoformat: " + summary
+                                                              : "Autoformat: " + summary + " — " +
+                                                                    result.issues.front().message;
+                    redraw();
+                    return;
+                }
+                requester->status = summary;
+                for (const auto& issue : result.issues)
+                    requester->panel_lines.push_back(
+                        "Line " + std::to_string(issue.line) +
+                        (issue.language.empty() ? "" : " (" + issue.language + ")") + ": " +
+                        issue.message);
+                if (result.replacements.empty())
+                    requester->panel_lines.push_back(result.formatted_blocks
+                                                         ? "Already formatted. No changes."
+                                                         : "No supported code to format. Use a "
+                                                           "labelled code fence or a source file.");
+                else {
+                    // Preview only changed blocks, with a bounded display for large notes.
+                    constexpr std::size_t preview_limit = 2000;
+                    auto preview = [&](const std::string& text, const char* prefix) {
+                        std::istringstream lines(text);
+                        std::string line;
+                        while (requester->panel_lines.size() < preview_limit &&
+                               std::getline(lines, line))
+                            requester->panel_lines.push_back(prefix + line);
+                    };
+                    for (const auto& edit : result.replacements) {
+                        preview(source.substr(edit.begin, edit.end - edit.begin), "− ");
+                        preview(edit.text, "+ ");
+                    }
+                    if (requester->panel_lines.size() >= preview_limit)
+                        requester->panel_lines.push_back(
+                            "Preview truncated; Apply formats all changed blocks.");
+                    requester->apply_pending = [this, s, requester, version, generation,
+                                                view_generation, source, result] {
+                        if (!live(requester) || requester->session != s)
+                            return;
+                        if (!format_ready(s) || s->document->version() != version ||
+                            s->format_generation != generation ||
+                            requester->tool_generation != view_generation) {
+                            requester->status = "Document changed; run Format again";
+                            requester->apply_pending = {};
+                            redraw();
+                            return;
+                        }
+                        apply_format(s, source, result, false);
+                        requester->apply_pending = {};
+                        requester->panel_lines.clear();
+                        requester->pending_preview.clear();
+                        redraw();
+                    };
+                }
+                trace_event({{"event", "format_preview"},
+                             {"automatic", false},
+                             {"changed_blocks", result.changed_blocks},
+                             {"skipped_blocks", result.skipped_blocks}});
+                redraw();
+            });
+        });
+    }
+
     void tool(View& v, bool format, bool lsp = false) {
+        if (format && !lsp) {
+            format_document(v.session, &v);
+            return;
+        }
         if (v.session && v.session->operation) {
             v.status = "Finishing document operation…";
             redraw();
@@ -2205,7 +2432,7 @@ private:
         auto s = v.session;
         auto source = s->document->text();
         auto version = s->document->version();
-        std::string language = language_for(s->note.path), code = source;
+        std::string language = language_for_path(s->note.path), code = source;
         auto fence = markdown_path(s->note.path) ? code_fence_at(source, v.editor->cursor)
                                                  : std::optional<CodeFence>{};
         if (fence) {
@@ -2237,18 +2464,14 @@ private:
                            generation, config_path, note_path, library_root, server_state] {
             ToolResult result;
             try {
-                ToolOptions adapters;
+                auto adapters = load_tool_options(config_path, library_root);
                 LspOptions server;
-                const auto server_language =
-                    (language == "py" || language == "python3") ? "python"
-                    : (language == "c++" || language == "cc" || language == "cxx" ||
-                       language == "hpp" || language == "h")
-                        ? "cpp"
-                        : language;
+                server.timeout = adapters.timeout;
+                const auto server_language = canonical_language(language);
                 bool server_configured = server_language == "cpp" || server_language == "c" ||
                                          server_language == "python";
                 server.argv = (server_language == "python")
-                                  ? std::vector<std::string>{"ruff", "server"}
+                                  ? std::vector<std::string>{adapters.ruff, "server"}
                                   : std::vector<std::string>{"clangd"};
                 server.working_directory = fence ? library_root : note_path.parent_path();
                 if (!fence)
@@ -2256,27 +2479,17 @@ private:
                 else
                     server.document_path = server.working_directory /
                                            ("notaker-snippet-" + std::to_string(fence->open_begin) +
-                                            (language == "python" || language == "py" ? ".py"
-                                             : language == "c"                        ? ".c"
-                                                                                      : ".cpp"));
+                                            language_extension(server_language));
                 if (fs::exists(config_path)) {
                     if (fs::file_size(config_path) > 64 * 1024)
                         throw std::runtime_error("tools.json exceeds 64 KiB");
                     auto config = nlohmann::json::parse(read_file(config_path));
                     if (!config.is_object())
                         throw std::runtime_error("tools.json must contain an object");
-                    adapters.ruff = config.value("ruff", adapters.ruff);
-                    adapters.clang_format = config.value("clang_format", adapters.clang_format);
                     auto valid_arg = [](const std::string& arg) {
                         return !arg.empty() && arg.size() <= 8192 &&
                                arg.find('\0') == std::string::npos;
                     };
-                    if (!valid_arg(adapters.ruff) || !valid_arg(adapters.clang_format))
-                        throw std::runtime_error("Invalid tool executable in tools.json");
-                    auto timeout = config.value("timeout_ms", 10000);
-                    if (timeout < 100 || timeout > 120000)
-                        throw std::runtime_error("timeout_ms must be between 100 and 120000");
-                    adapters.timeout = server.timeout = std::chrono::milliseconds(timeout);
                     auto servers = config.value("servers", nlohmann::json::object());
                     auto name = server_language == "c" ? "cpp" : server_language;
                     if (servers.contains(name)) {
@@ -2298,7 +2511,6 @@ private:
                                 server.working_directory / server.document_path.filename();
                     }
                 }
-                adapters.working_directory = server.working_directory;
                 if (stop.stop_requested())
                     return;
                 if (lsp) {
@@ -2496,7 +2708,7 @@ private:
             return;
         }
         if (v.menu != View::Menu::none) {
-            const auto count = v.menu == View::Menu::settings ? 2 : notebooks_.size();
+            const auto count = v.menu == View::Menu::settings ? 3 : notebooks_.size();
             if (e.keysym == XKB_KEY_Escape)
                 close_menu(v);
             else if (count && (e.keysym == XKB_KEY_Up || e.keysym == XKB_KEY_Down ||
@@ -2575,6 +2787,7 @@ private:
             return;
         }
         if (sym == XKB_KEY_Escape) {
+            cancel_format(v.session);
             v.tool_cancel.request_stop();
             ++v.tool_generation;
             v.help = false;
@@ -2752,9 +2965,23 @@ private:
                 v.pending_anchor.reset();
                 redraw();
             }
-        } else if (v.editor->key(e)) {
-            seat_.update_text_input();
-            redraw();
+        } else {
+            const bool undo = ctrl && (sym == XKB_KEY_z || sym == XKB_KEY_Z || sym == XKB_KEY_y ||
+                                       sym == XKB_KEY_Y);
+            const bool composing = v.editor->composing();
+            if (undo || (e.input_edit && !e.input_edit->preedit.empty()))
+                cancel_format(v.session);
+            v.session->suppress_format = undo;
+            const bool handled = v.editor->key(e);
+            v.session->suppress_format = false;
+            if (e.input_edit && v.editor->composing())
+                cancel_format(v.session);
+            else if (composing && !v.editor->composing() && !undo)
+                schedule_format(v.session);
+            if (handled) {
+                seat_.update_text_input();
+                redraw();
+            }
         }
     }
 
@@ -2793,7 +3020,7 @@ private:
                 const float delta = e.scroll_y != 0 ? e.scroll_y : e.scroll_x;
                 if (delta == 0)
                     return;
-                const auto count = v.menu == View::Menu::settings ? 2 : notebooks_.size();
+                const auto count = v.menu == View::Menu::settings ? 3 : notebooks_.size();
                 if (count)
                     v.menu_index = static_cast<std::size_t>(
                         std::clamp(static_cast<int>(v.menu_index) + (delta > 0 ? 1 : -1), 0,
@@ -2911,6 +3138,8 @@ private:
             (e.kind == ui::PointerEvent::Kind::motion ||
              e.kind == ui::PointerEvent::Kind::release)) {
             v.editor->pointer(e);
+            if (!v.editor->dragging() && v.session->format_deferred)
+                schedule_format(v.session);
             schedule_autoscroll(v);
             seat_.update_text_input();
             redraw();
@@ -2966,9 +3195,17 @@ private:
                 light_ = !light_;
                 apply_palette();
                 config();
-            } else {
+            } else if (index == 1) {
                 close_menu(v);
                 v.help = true;
+            } else if (index == 2) {
+                format_as_you_type_ = !format_as_you_type_;
+                for (const auto& [key, session] : sessions_)
+                    cancel_format(session);
+                v.status = format_as_you_type_
+                               ? "Format as you type on — applies after a typing pause"
+                               : "Format as you type off";
+                config();
             }
         } else if (v.menu == View::Menu::scratch_notebooks && index < notebooks_.size()) {
             const auto book = notebooks_[index];
@@ -3038,7 +3275,7 @@ private:
         if (v.menu == View::Menu::none)
             return;
         const bool settings = v.menu == View::Menu::settings;
-        const std::size_t count = settings ? 2 : notebooks_.size();
+        const std::size_t count = settings ? 3 : notebooks_.size();
         if (!count) {
             close_menu(v);
             return;
@@ -3064,8 +3301,10 @@ private:
         v.menu_first_button = v.buttons.size();
         for (std::size_t row = 0; row < visible; ++row) {
             const auto index = v.menu_scroll + row;
-            const auto label =
-                settings ? (index == 0 ? "Theme" : "Keyboard shortcuts") : notebooks_[index];
+            const auto label = settings ? (index == 0   ? "Theme"
+                                           : index == 1 ? "Keyboard shortcuts"
+                                                        : "Format as you type")
+                                        : notebooks_[index];
             ui::Rect rect{v.menu_rect.x + 8, top + 8 + static_cast<float>(row) * 34,
                           menu_width - 16, 30};
             button(
@@ -3074,6 +3313,9 @@ private:
             if (settings && index == 0)
                 r.draw_text(light_ ? "Light" : "Dark", rect.right() - 56, rect.y + 7, 12,
                             palette_.muted, 48);
+            else if (settings && index == 2)
+                r.draw_text(format_as_you_type_ ? "On" : "Off", rect.right() - 32, rect.y + 7, 12,
+                            palette_.muted, 28);
             else if (!settings && notebooks_[index] == v.notebook)
                 draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check, palette_.accent);
         }
@@ -3631,7 +3873,8 @@ private:
                 v.preview ? Icon::source : Icon::preview, [ptr] { ptr->preview = !ptr->preview; },
                 v.preview);
             toolbutton("Check code · F5", Icon::check, [this, ptr] { tool(*ptr, false); });
-            toolbutton("Format code · F6", Icon::format, [this, ptr] { tool(*ptr, true); });
+            toolbutton("Format all code blocks · F6", Icon::format,
+                       [this, ptr] { tool(*ptr, true); });
             toolbutton("Revision history · Ctrl+H", Icon::history, [this, ptr] { history(*ptr); });
             toolbutton("Rename · F2", Icon::rename, [this, ptr] { rename(*ptr); });
             toolbutton("Move to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
@@ -3733,7 +3976,7 @@ private:
                 "Ctrl+P  Preview/source     Ctrl+T  Light/dark theme",
                 "Ctrl+F  Search notes       Ctrl+Shift+F  Find in note",
                 "Ctrl+Shift+V  Paste code with a language",
-                "F5  Check code    F6  Format    F2  Rename",
+                "F5  Check code    F6  Format page    F2  Rename",
                 "Ctrl+F7  Automatic language-server diagnostics",
                 "Ctrl+H  History     Ctrl+R  Reload from disk",
                 "Ctrl+C / X / V  Copy / cut / paste",

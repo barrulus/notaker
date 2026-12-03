@@ -23,19 +23,19 @@ Run a specific library or open scratch:
 
 The default library is `~/Documents/NoTaker`. Launches for the same library share one process, while main and scratch windows remain independent. `notaker --help` lists command-line options. The application needs a Wayland compositor and OpenGL ES 3.0; core tests can build without a display using `-DNOTAKER_GUI=OFF`.
 
-`nix build` builds the installable package; `./result/bin/notaker` starts it. CMake installation also installs separate main and scratch desktop entries and an icon:
+`nix build` builds the installable package with the supported formatter executables; `./result/bin/notaker` starts it. Formatters launch only when needed. `nix build .#minimal` omits them and uses tools installed on your PATH or configured explicitly. CMake installation also installs separate main and scratch desktop entries and an icon:
 
 ```sh
 cmake --install build --prefix ~/.local
 ```
 
-For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C (including its md4c-html development library), nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. Ruff, clang-format and language servers are optional external tools.
+For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C (including its md4c-html development library), nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. For code formatting, install the relevant tools from the [formatter table](src/tools/README.md). Language servers are optional external tools.
 
 ## Using the application
 
 Drag the overlapping notebook tabs to reorder them; the library remembers their order. The notebook-plus button to the left creates a notebook. The page-plus button at the right creates a note in the current notebook. When tabs overflow, scroll over the strip or use Ctrl+Tab / Ctrl+Shift+Tab to select and reveal a notebook.
 
-The note toolbar uses icons with hover labels and accessible names. The settings gear contains Theme and Keyboard shortcuts; Ctrl+T and F1 still work directly.
+The note toolbar uses icons with hover labels and accessible names. The settings gear contains Theme, Keyboard shortcuts and Format as you type; Ctrl+T and F1 still work directly.
 
 | Action | Shortcut |
 | --- | --- |
@@ -50,7 +50,7 @@ The note toolbar uses icons with hover labels and accessible names. The settings
 | Replace all in current note | Ctrl+Shift+H |
 | Close window / quit application | Ctrl+W / Ctrl+Q |
 | Rename title | F2 |
-| Check / format code | F5 / F6 |
+| Check current block / format all code blocks | F5 / F6 |
 | Apply the displayed formatting or restore preview | Ctrl+Enter |
 | Copy current code block without fences | Ctrl+Alt+C |
 | Language-server check / format | Ctrl+F5 / Ctrl+F6 |
@@ -67,7 +67,9 @@ The editor supports selection, drag autoscroll, copy/cut/paste, grouped undo/red
 
 Preview follows heading fragments within a note and across local notes, including percent-encoded Unicode headings. Repeated headings receive numeric suffixes. Home/End, Page Up/Down and arrow keys scroll preview.
 
-Formatting opens a change preview. Apply accepts it as one undoable edit. Checks and formatting also work inside fenced blocks nested in lists and quotes, preserving the surrounding Markdown. Diagnostics jump to their source positions and show details on hover. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
+F6 formats every labelled code fence on the page, using each block’s language, and opens a change preview. It also formats standalone source files. Apply accepts all changes as one undoable edit. Supported languages are JavaScript/TypeScript (including JSX/TSX), Rust, C/C++, Zig, Nix, Bash, Lua and Python. Unlabelled or unsupported blocks, and blocks whose formatter fails, remain unchanged with an explanation; other blocks can still format. Checks and formatting also work inside fenced blocks nested in lists and quotes, preserving the surrounding Markdown. Diagnostics jump to their source positions and show details on hover. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
+
+Enable **Settings → Format as you type** to apply formatting automatically after a one-second typing pause. It is off by default and remembered per library. The main and scratch windows share one formatting job for a shared note. Newer edits discard stale results, caret and selection positions are remapped, and undo/redo does not immediately trigger formatting again. Input-method composition and mouse selection defer formatting. Ctrl+F6 remains the explicit language-server action for the block at the cursor.
 
 Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The Save to selector changes the current capture's notebook, saving and moving an existing entry while preserving its identity and relative links. New starts another entry in the selected notebook. Journal remains the default destination. Scratch preferences use a library-relative path, so moving the complete library preserves the last entry; older absolute-path preferences migrate automatically. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. See [storage and recovery](docs/storage.md).
 
