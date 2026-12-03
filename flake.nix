@@ -30,7 +30,8 @@
           nativeCheckInputs = formatters pkgs;
           NOTAKER_TEST_REAL_FORMATTERS = "1";
           postInstall = (old.postInstall or "") + ''
-            wrapProgram "$out/bin/notaker" --suffix PATH : ${pkgs.lib.makeBinPath (formatters pkgs)}
+            # clang-tools' wrapper invokes basename from coreutils.
+            wrapProgram "$out/bin/notaker" --suffix PATH : ${pkgs.lib.makeBinPath (formatters pkgs ++ [ pkgs.coreutils ])}
           '';
         });
       });

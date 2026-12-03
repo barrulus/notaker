@@ -1,0 +1,41 @@
+{
+  "whole_page_mixed_languages": true,
+  "prose_preserved": true,
+  "manual_single_undo": true,
+  "automatic_opt_in_persisted": true,
+  "malformed_block_preserved": true,
+  "selection_preserved": true,
+  "stale_results_rejected": true,
+  "undo_without_format_loop": true,
+  "shared_scratch_session": true,
+  "package": "/nix/store/q2p7199g5qb46qj7mjlycrlmf7gxwral-notaker-0.1.0",
+  "package_ctest_suites": 7,
+  "empty_caller_path": true,
+  "wrapper_launches_verified": 2,
+  "package_nar_bytes": 2701208,
+  "closure_nar_bytes": 4633994752,
+  "real_formatter_languages": [
+    "c",
+    "cpp",
+    "python",
+    "javascript",
+    "typescript",
+    "jsx",
+    "tsx",
+    "rust",
+    "zig",
+    "nix",
+    "bash",
+    "lua"
+  ],
+  "bundled_executables": {
+    "biome": "/nix/store/39cnsxr9mixmqcm2lr1yw2rvghvv3gr8-biome-2.6.5/bin/biome",
+    "rustfmt": "/nix/store/3kr36w0awz5q8yia6nwcriaj3f0065qw-rustfmt-1.99.1/bin/rustfmt",
+    "zig": "/nix/store/m096jak4mrmdhah085l79rzfypviyhfw-zig-0.17.1/bin/zig",
+    "nixfmt": "/nix/store/fmkxsrlqfa84c3dqc872g19nf24b8yly-nixfmt-1.5.0/bin/nixfmt",
+    "shfmt": "/nix/store/valvkanfm3vdwzgmskdj1336kd2sa19i-shfmt-3.14.1/bin/shfmt",
+    "stylua": "/nix/store/4hszjibpc8cidx7ylbzqaqi3r4gr2mp4-stylua-2.6.0/bin/stylua",
+    "ruff": "/nix/store/ga0q41kp03fjjq06b488jrln4bfjrfd0-ruff-0.17.4/bin/ruff",
+    "clang-format": "/nix/store/k2jxjvfh80wzdw0r11rybb7vcmiccwyy-clang-tools-21.1.8/bin/clang-format"
+  }
+}

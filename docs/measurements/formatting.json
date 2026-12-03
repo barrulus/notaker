@@ -13,5 +13,5 @@
   "release_gui_passed": true,
   "sanitizer_gui_passed": true,
   "real_formatter_dialects": 12,
-  "package_rebuild": "interrupted; result remains previous package"
+  "package_rebuild": "passed; see packaged-formatting.json"
 }

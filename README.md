@@ -23,7 +23,7 @@ Run a specific library or open scratch:
 
 The default library is `~/Documents/NoTaker`. Launches for the same library share one process, while main and scratch windows remain independent. `notaker --help` lists command-line options. The application needs a Wayland compositor and OpenGL ES 3.0; core tests can build without a display using `-DNOTAKER_GUI=OFF`.
 
-`nix build` builds the installable package with the supported formatter executables; `./result/bin/notaker` starts it. Formatters launch only when needed. `nix build .#minimal` omits them and uses tools installed on your PATH or configured explicitly. CMake installation also installs separate main and scratch desktop entries and an icon:
+`nix build` builds the installable package with the supported formatter executables; `./result/bin/notaker` starts it. Formatters launch only when needed. `nix build .#minimal` omits them and uses tools installed on your PATH or configured explicitly. The complete formatter bundle has a measured dependency footprint of about 4.3 GiB, with dependencies shared by Nix; see [package validation](docs/validation.md#mixed-language-formatting). CMake installation also installs separate main and scratch desktop entries and an icon:
 
 ```sh
 cmake --install build --prefix ~/.local

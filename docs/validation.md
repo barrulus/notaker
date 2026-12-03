@@ -19,7 +19,18 @@ python3 tests/formatting_smoke.py --binary build-release/notaker \
   --artifacts /tmp/notaker-formatting
 ```
 
-The default Nix package now declares the formatter bundle, and its development environment was fetched and used for real-tool validation. The installable package rebuild was interrupted before completion; `result` still points to the previous package. The verified current executable is `build-release/notaker`; run it through `nix develop --command ./build-release/notaker` to expose the formatter tools.
+The default Nix package builds successfully with `nix build --cores 4 --max-jobs 1`; all seven suites pass inside the package build, including the actual formatter executables. `result` points to the verified installed build. Launch it directly with `./result/bin/notaker`.
+
+`tests/packaged_formatting_smoke.py` launches that package with an empty caller `PATH`, verifies all eight bundled formatter executables on initial launch and restart, and runs all 12 real formatter fixtures under the effective packaged environment. It also passes the complete GUI formatting workflow. This exposed a dependency in the clang-tools shell wrapper: its bare `basename` command requires coreutils. The package now supplies coreutils on its runtime `PATH`. [Packaged observations](measurements/packaged-formatting.json) record the successful run and resolved executable paths.
+
+```sh
+python3 tests/packaged_formatting_smoke.py --binary result/bin/notaker \
+  --formatter-test build-release/notaker_formatter_test \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-packaged-formatting
+```
+
+The verified package occupies 2,701,208 bytes in NAR form; its complete runtime dependency closure is 4,633,994,752 bytes (4.32 GiB), largely due to the formatter toolchains. Nix shares already-installed dependencies, so that total is not necessarily an additional download or new disk allocation. Formatter processes start on demand. `nix build .#minimal` omits the formatter bundle and uses installed/configured executables. These are package-size measurements, not memory measurements.
 
 ## Notebook controls and scratch destinations
 
@@ -53,11 +64,13 @@ Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all seven CTes
 
 [The niri screenshot](screenshots/niri-fractional.png) shows the complete toolbar at the minimum window width. The niri test nests stock niri inside a private Weston compositor; it does not require a patched niri binary or the user's active session. At scale 1.5, a 760 × 501 logical window receives a 1140 × 752 buffer. At scale 1.25, the tested Umbriel window uses 1004 × 556 logical pixels and a 1255 × 695 buffer.
 
-The five CTest suites cover:
+The seven CTest suites cover:
 
 - Document/storage: randomized edits, grapheme boundaries, undo, UTF-8 validation, source preservation, revision recovery, external conflicts, duplicate identities, attachment bytes, move recovery and short writes.
 - Storage faults: permission failure, retained file permissions, cancellation between copy chunks, partial attachment writes, a killed writer during a temporary-file write, relocation, and malformed/unsupported format manifests rejected before filesystem changes. File-size limits provide a deterministic EFBIG/short-write surrogate, not a hardware or full-disk simulation.
 - Tools/Markdown: nested fence source mapping, line endings and indentation, coordinate conversions, subprocess limits/cancellation, formatter failures, LSP framing, encoding negotiation, persistent sessions, restart and stale results. Real-tool mode exercises Ruff, clang-format and clangd.
+- Formatters: language aliases, custom commands, malformed configuration, cancellation, isolated configuration and real formatter fixtures.
+- Page formatting: mixed-language fences, per-block failures, cancellation, exact prose/line-ending preservation and caret mapping.
 - Platform text: shaping and bidirectional text.
 - Editor: cursor/selection, input-method edit handling, word movement, diagnostic hit testing, wrapping navigation and shared documents. A separate offscreen render check exercises hover and drag autoscroll with laid-out text.
 
