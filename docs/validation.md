@@ -6,7 +6,7 @@ Recorded on 2026-12-03, x86_64 Linux, Intel Core Ultra 9 275HX and the pinned Ni
 
 The [format-as-you-type setting](screenshots/format-as-you-type.png) is off by default and persists per library. F6 previews changes to every labelled fence; automatic formatting applies them after a one-second pause. A [mixed page with a malformed Python block](screenshots/mixed-page-formatting.png) demonstrates valid Python/C++ blocks formatting while prose, the failing block, and the selected prose range remain intact.
 
-Release and AddressSanitizer/UndefinedBehaviorSanitizer builds pass all seven CTest suites. The new formatter suite exercises C, C++, Python, JavaScript, TypeScript, JSX, TSX, Rust, Zig, Nix, Bash and Lua against the actual executables. Fixtures verify idempotence, isolation from ambient configuration, malformed-input rejection by parser-based formatters, and unchanged source/sibling files. Tested versions: Biome 2.6.5, rustfmt 1.10.0, clang-format 21.1.8, Zig 0.17.1, nixfmt 1.5.0, shfmt 3.14.1, StyLua 2.6.0 and Ruff 0.17.4. A clean headless build passes all five core suites. Real Ruff/clang-format/clangd integration checks also pass.
+Release and AddressSanitizer/UndefinedBehaviorSanitizer builds pass all eight CTest suites. The new formatter suite exercises C, C++, Python, JavaScript, TypeScript, JSX, TSX, Rust, Zig, Nix, Bash and Lua against the actual executables. Fixtures verify idempotence, isolation from ambient configuration, malformed-input rejection by parser-based formatters, and unchanged source/sibling files. Tested versions: Biome 2.6.5, rustfmt 1.10.0, clang-format 21.1.8, Zig 0.17.1, nixfmt 1.5.0, shfmt 3.14.1, StyLua 2.6.0 and Ruff 0.17.4. Earlier headless validation passed five core suites before the Git suite was added. Real Ruff/clang-format/clangd integration checks also pass.
 
 `tests/page_format_test.cpp` covers repeated mixed-language blocks, unknown/unlabelled blocks, failures, mid-page cancellation, empty/invalid output, fence-closing output, nested containers, CRLF preservation, Unicode selection mapping and bounded alignment. Storage tests verify that files with every supported extension remain discoverable after creation.
 
@@ -19,18 +19,29 @@ python3 tests/formatting_smoke.py --binary build-release/notaker \
   --artifacts /tmp/notaker-formatting
 ```
 
-The default Nix package builds successfully with `nix build --cores 4 --max-jobs 1`; all seven suites pass inside the package build, including the actual formatter executables. `result` points to the verified installed build. Launch it directly with `./result/bin/notaker`.
+The default Nix package includes no code formatter or Git runtime dependency and does not wrap or modify `PATH`. Markdown parsing, preview and highlighting remain built in. It builds successfully with `nix build --cores 4 --max-jobs 1`; all eight suites pass inside the package build. Git is a test-only input for the real-repository integration suite. `result` points to the verified installed build; launch it with `./result/bin/notaker`.
 
-`tests/packaged_formatting_smoke.py` launches that package with an empty caller `PATH`, verifies all eight bundled formatter executables on initial launch and restart, and runs all 12 real formatter fixtures under the effective packaged environment. It also passes the complete GUI formatting workflow. This exposed a dependency in the clang-tools shell wrapper: its bare `basename` command requires coreutils. The package now supplies coreutils on its runtime `PATH`. [Packaged observations](measurements/packaged-formatting.json) record the successful run and resolved executable paths.
+`tests/packaged_formatting_smoke.py` first launches the package with an empty caller `PATH`. Built-in Markdown preview, editing and native history work; [missing formatters](screenshots/system-formatters-unavailable.png) produce explicit errors and leave source unchanged. It then supplies externally installed formatters through the caller's `PATH`, verifies the app preserves that path, runs all 12 real formatter fixtures, and passes the full GUI formatting workflow. [System-only observations](measurements/system-formatters.json) retain the results.
 
 ```sh
-python3 tests/packaged_formatting_smoke.py --binary result/bin/notaker \
-  --formatter-test build-release/notaker_formatter_test \
+nix develop .#formatter-validation --command python3 tests/packaged_formatting_smoke.py \
+  --binary result/bin/notaker --formatter-test build-release/notaker_formatter_test \
   --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
-  --artifacts /tmp/notaker-packaged-formatting
+  --artifacts /tmp/notaker-system-formatters
 ```
 
-The verified package occupies 2,701,208 bytes in NAR form; its complete runtime dependency closure is 4,633,994,752 bytes (4.32 GiB), largely due to the formatter toolchains. Nix shares already-installed dependencies, so that total is not necessarily an additional download or new disk allocation. Formatter processes start on demand. `nix build .#minimal` omits the formatter bundle and uses installed/configured executables. These are package-size measurements, not memory measurements.
+The verified package occupies 2,713,328 bytes in NAR form (2.59 MiB); its complete runtime dependency closure is 115,058,960 bytes (109.73 MiB). Nix shares already-installed dependencies. These are package-size measurements, not memory measurements. The earlier 4.32 GiB formatter-bundling experiment is retained only as [historical measurements](measurements/packaged-formatting.json); it is no longer the packaging policy. `.#minimal` is now an alias for the default package.
+
+## Git-compatible native history
+
+The `git_history` CTest uses real temporary repositories to verify commit/clone/checkout, unchanged Git internals, clean clone reopening, identity-only source replacement, conflicting stale saves, merged snapshot histories, byte preservation under Git text/encoding conversions, preserved user Git rules, and replaced writer locks. It runs in release, sanitizer and Nix package checks. [Storage documentation](storage.md#git-repositories) explains tracked files and the completed-checkout boundary; NoTaker does not run Git or create Git commits.
+
+`tests/git_history_smoke.py` passes with both release and sanitizer binaries. With the app open, it checks out a commit replacing only the sidecar ID, leaving note bytes, path and title identical. The metadata watcher reloads the new identity and discards old undo/redo. Subsequent saves write only the replacement identity's metadata/history and leave the previous history intact. [Recorded observations](measurements/git-history.json) and [the history panel](screenshots/git-identity-history.png) retain this check.
+
+```sh
+python3 tests/git_history_smoke.py --binary build-release/notaker \
+  --artifacts /tmp/notaker-git-history
+```
 
 ## Notebook controls and scratch destinations
 
@@ -48,7 +59,7 @@ python3 tests/chrome_smoke.py --binary build/notaker \
 
 ## Feature and durability checks
 
-Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all seven CTest suites. A clean `NOTAKER_GUI=OFF` build also passes its five core suites without the platform/editor targets. Real Ruff, clang-format and clangd checks pass. The native GUI feature scenario also passes under both builds with leak detection disabled. The following workflows are exercised through the application:
+Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all eight CTest suites. Earlier `NOTAKER_GUI=OFF` validation passed five core suites before the Git suite was added. Real Ruff, clang-format and clangd checks pass. The native GUI feature scenario also passes under both builds with leak detection disabled. The following workflows are exercised through the application:
 
 | Check | Observed result |
 | --- | --- |
@@ -64,9 +75,10 @@ Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all seven CTes
 
 [The niri screenshot](screenshots/niri-fractional.png) shows the complete toolbar at the minimum window width. The niri test nests stock niri inside a private Weston compositor; it does not require a patched niri binary or the user's active session. At scale 1.5, a 760 × 501 logical window receives a 1140 × 752 buffer. At scale 1.25, the tested Umbriel window uses 1004 × 556 logical pixels and a 1255 × 695 buffer.
 
-The seven CTest suites cover:
+The eight CTest suites cover:
 
 - Document/storage: randomized edits, grapheme boundaries, undo, UTF-8 validation, source preservation, revision recovery, external conflicts, duplicate identities, attachment bytes, move recovery and short writes.
+- Git history: real commits, clones, completed checkouts, merged revisions, preserved bytes and stale-identity/lock guards.
 - Storage faults: permission failure, retained file permissions, cancellation between copy chunks, partial attachment writes, a killed writer during a temporary-file write, relocation, and malformed/unsupported format manifests rejected before filesystem changes. File-size limits provide a deterministic EFBIG/short-write surrogate, not a hardware or full-disk simulation.
 - Tools/Markdown: nested fence source mapping, line endings and indentation, coordinate conversions, subprocess limits/cancellation, formatter failures, LSP framing, encoding negotiation, persistent sessions, restart and stale results. Real-tool mode exercises Ruff, clang-format and clangd.
 - Formatters: language aliases, custom commands, malformed configuration, cancellation, isolated configuration and real formatter fixtures.

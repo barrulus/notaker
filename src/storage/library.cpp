@@ -31,6 +31,36 @@ namespace {
     throw std::system_error(errno, std::generic_category(), what);
 }
 
+std::array<std::uint64_t, 6> directory_stamp(const fs::path& path) {
+    struct stat info{};
+    if (::stat(path.c_str(), &info) < 0)
+        io_error("Inspect metadata directory");
+    return {static_cast<std::uint64_t>(info.st_dev),
+            static_cast<std::uint64_t>(info.st_ino),
+            static_cast<std::uint64_t>(info.st_mtim.tv_sec),
+            static_cast<std::uint64_t>(info.st_mtim.tv_nsec),
+            static_cast<std::uint64_t>(info.st_ctim.tv_sec),
+            static_cast<std::uint64_t>(info.st_ctim.tv_nsec)};
+}
+
+void index_identity_maps(std::map<std::string, std::string>& paths,
+                         std::map<std::string, std::string>& ids, const std::string& id,
+                         const std::string& relative) {
+    if (const auto old = ids.find(id); old != ids.end() && old->second != relative) {
+        const auto path = paths.find(old->second);
+        if (path != paths.end() && path->second == id)
+            paths.erase(path);
+    }
+    if (const auto previous = paths.find(relative);
+        previous != paths.end() && previous->second != id) {
+        const auto old = ids.find(previous->second);
+        if (old != ids.end() && old->second == relative)
+            ids.erase(old);
+    }
+    paths[relative] = id;
+    ids[id] = relative;
+}
+
 std::string read_file(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in)
@@ -117,11 +147,13 @@ void atomic_write(const fs::path& path, std::string_view bytes, bool create_only
 
 void copy_attachment(const fs::path& path, std::uint64_t total, std::stop_token stop,
                      const ImportProgress& progress,
-                     const std::function<std::size_t(char*, std::size_t)>& read_chunk) {
+                     const std::function<std::size_t(char*, std::size_t)>& read_chunk,
+                     const std::function<void()>& verify_writer) {
     auto cancelled = [&] {
         if (stop.stop_requested())
             throw CancelledError();
     };
+    verify_writer();
     cancelled();
     const auto temp = path.parent_path() / ".importing";
     int fd = -1;
@@ -168,6 +200,7 @@ void copy_attachment(const fs::path& path, std::uint64_t total, std::stop_token 
         cancelled();
         // Publication is the commit boundary: a cancellation after this point may
         // finish successfully, and no reader can observe a partial attachment.
+        verify_writer();
         if (::link(temp.c_str(), path.c_str()) < 0)
             io_error("Publish imported attachment");
         published = true;
@@ -485,6 +518,22 @@ Library::Library(fs::path root, bool acquire_lock) {
                 state_ / "library.json",
                 Json{{"format_version", 1}, {"id", new_id()}, {"created", timestamp()}}.dump(2) +
                     '\n');
+        // These rules belong to the library, never to its enclosing repository.
+        // Existing user rules are authoritative and must not be overwritten.
+        for (const auto& [relative, bytes] :
+             std::initializer_list<std::pair<fs::path, std::string_view>>{
+                 {".notaker/.gitignore",
+                  "# Local process and recovery state\n/lock\n/ui.json\n/recovery/\n.*.tmp-*\n"},
+                 {".notaker/history/.gitattributes",
+                  "# Snapshot checksums require exact bytes\n* -text -filter -ident "
+                  "-working-tree-encoding\n"},
+                 {"attachments/.gitattributes",
+                  "# Imported files retain their original bytes\n* -text -filter -ident "
+                  "-working-tree-encoding\n"}}) {
+            const auto path = checked(root_ / relative);
+            if (!fs::exists(path))
+                atomic_write(path, bytes, true);
+        }
         recover_moves();
     } catch (...) {
         if (lock_fd_ >= 0)
@@ -497,6 +546,16 @@ Library::Library(fs::path root, bool acquire_lock) {
 Library::~Library() {
     if (lock_fd_ >= 0)
         ::close(lock_fd_);
+}
+
+void Library::verify_writer_lock() const {
+    if (lock_fd_ < 0)
+        return;  // Explicit acquire_lock=false is reserved for coordinated callers/tests.
+    struct stat held{}, current{};
+    if (::fstat(lock_fd_, &held) < 0 || ::lstat((state_ / "lock").c_str(), &current) < 0 ||
+        !S_ISREG(current.st_mode) || held.st_dev != current.st_dev || held.st_ino != current.st_ino)
+        throw std::runtime_error(
+            "Library lock changed externally; close and reopen NoTaker before saving");
 }
 
 fs::path Library::checked(const fs::path& input) const {
@@ -528,6 +587,7 @@ std::vector<std::string> Library::notebooks() const {
 
 void Library::create_notebook(const std::string& name) {
     std::lock_guard lock(mutex_);
+    verify_writer_lock();
     notebook_name(name);
     if (name == "Journal")
         return;
@@ -536,38 +596,42 @@ void Library::create_notebook(const std::string& name) {
 }
 
 void Library::ensure_metadata() {
-    if (metadata_loaded_)
+    const auto stamp = directory_stamp(state_ / "metadata");
+    if (metadata_loaded_ && stamp == metadata_stamp_)
         return;
+    std::map<std::string, std::string> paths, ids;
     for (const auto& entry : fs::directory_iterator(state_ / "metadata")) {
         if (!entry.is_regular_file() || entry.is_symlink() || entry.path().extension() != ".json")
             continue;
         const auto data = Json::parse(read_file(entry.path()));
         const auto id = data.value("id", "");
         if (valid_id(id))
-            index_identity(id, data.value("path", ""));
+            index_identity_maps(paths, ids, id, data.value("path", ""));
     }
+    if (directory_stamp(state_ / "metadata") != stamp)
+        throw std::runtime_error("Document metadata changed during discovery; retry loading");
+    path_ids_ = std::move(paths);
+    id_paths_ = std::move(ids);
+    metadata_stamp_ = stamp;
     metadata_loaded_ = true;
+}
+
+bool Library::disk_matches(const Note& note) {
+    ensure_metadata();
+    const auto known = path_ids_.find(note.path.lexically_relative(root_).generic_string());
+    return (known == path_ids_.end() || known->second == note.id) && fs::exists(note.path) &&
+           read_file(note.path) == note.disk_content;
 }
 
 void Library::index_identity(const std::string& id, const std::string& relative) {
     // A moved document has one former path, so updating its identity is logarithmic,
     // rather than walking every note for every file encountered during discovery.
-    if (const auto old = id_paths_.find(id); old != id_paths_.end() && old->second != relative) {
-        const auto path = path_ids_.find(old->second);
-        if (path != path_ids_.end() && path->second == id)
-            path_ids_.erase(path);
-    }
-    if (const auto previous = path_ids_.find(relative);
-        previous != path_ids_.end() && previous->second != id) {
-        const auto old = id_paths_.find(previous->second);
-        if (old != id_paths_.end() && old->second == relative)
-            id_paths_.erase(old);
-    }
-    path_ids_[relative] = id;
-    id_paths_[id] = relative;
+    index_identity_maps(path_ids_, id_paths_, id, relative);
 }
 
 void Library::metadata(const Note& note) {
+    verify_writer_lock();
+    ensure_metadata();
     if (!valid_id(note.id))
         throw std::invalid_argument("Invalid document identity");
     const auto relative = checked(note.path).lexically_relative(root_).generic_string();
@@ -580,9 +644,11 @@ void Library::metadata(const Note& note) {
               {"managed_front_matter", note.managed_front_matter}};
     const auto meta_path = checked(state_ / "metadata" / (note.id + ".json"));
     const auto encoded = data.dump(2) + '\n';
-    if (!fs::exists(meta_path) || read_file(meta_path) != encoded)
+    // Git may convert JSON line endings. Equivalent sidecars need no rewrite.
+    if (!fs::exists(meta_path) || Json::parse(read_file(meta_path)) != data)
         atomic_write(meta_path, encoded);
     index_identity(note.id, relative);
+    metadata_stamp_ = directory_stamp(state_ / "metadata");
 }
 
 Note Library::load(const fs::path& input) {
@@ -798,6 +864,7 @@ Note Library::create_source(const std::string& notebook, const std::string& name
 }
 
 void Library::snapshot(const Note& note, const std::string& bytes, const std::string& reason) {
+    verify_writer_lock();
     const auto revisions = history(note);
     if (!revisions.empty() && revisions.front().content_hash == hash(bytes))
         return;
@@ -823,10 +890,11 @@ void Library::snapshot(const Note& note, const std::string& bytes, const std::st
 
 void Library::save(Note& note, const std::string& body, const std::string& reason) {
     std::lock_guard lock(mutex_);
+    verify_writer_lock();
     note.path = checked(note.path);
     if (!Document::valid_utf8(body) || body.find('\0') != std::string::npos)
         throw std::invalid_argument("Note body must be UTF-8 text without NUL bytes");
-    if (!fs::exists(note.path) || read_file(note.path) != note.disk_content) {
+    if (!disk_matches(note)) {
         const auto path =
             checked(state_ / "recovery" /
                     (note.id + "-conflict-" + new_id() + note.path.extension().string()));
@@ -857,6 +925,10 @@ void Library::save(Note& note, const std::string& body, const std::string& reaso
 
 void Library::checkpoint(const Note& note, const std::string& reason) {
     std::lock_guard lock(mutex_);
+    verify_writer_lock();
+    if (!disk_matches(note))
+        throw std::runtime_error(
+            "Note identity or content changed externally; reload before checkpointing");
     snapshot(note, note.disk_content, reason);
 }
 
@@ -914,8 +986,9 @@ void Library::restore(Note& note, const Revision& revision) {
 
 fs::path Library::trash(const Note& note) {
     std::lock_guard lock(mutex_);
+    verify_writer_lock();
     const auto path = checked(note.path);
-    if (!fs::exists(path) || read_file(path) != note.disk_content)
+    if (!disk_matches(note))
         throw std::runtime_error("Note changed externally; reload before deleting");
     snapshot(note, note.disk_content, "before trash");
     const auto dir = checked(state_ / "trash" / (note.id + "-" + new_id()));
@@ -950,16 +1023,18 @@ std::string Library::import_attachment(const Note& note, const fs::path& file, s
             throw std::invalid_argument("Attachment must be a regular file");
         const auto path =
             checked(root_ / "attachments" / new_id() / filename(file.filename().string()));
-        copy_attachment(path, static_cast<std::uint64_t>(info.st_size), stop, progress,
-                        [&](char* data, std::size_t size) {
-                            ssize_t count;
-                            do {
-                                count = ::read(source, data, size);
-                            } while (count < 0 && errno == EINTR);
-                            if (count < 0)
-                                io_error("Read attachment source");
-                            return static_cast<std::size_t>(count);
-                        });
+        copy_attachment(
+            path, static_cast<std::uint64_t>(info.st_size), stop, progress,
+            [&](char* data, std::size_t size) {
+                ssize_t count;
+                do {
+                    count = ::read(source, data, size);
+                } while (count < 0 && errno == EINTR);
+                if (count < 0)
+                    io_error("Read attachment source");
+                return static_cast<std::size_t>(count);
+            },
+            [this] { verify_writer_lock(); });
         const auto relative = url_path(path.lexically_relative(parent));
         ::close(source);
         source = -1;
@@ -978,18 +1053,22 @@ std::string Library::import_bytes(const Note& note, const std::string& name, std
     const auto parent = checked(note.path).parent_path();
     const auto path = checked(root_ / "attachments" / new_id() / filename(name));
     std::size_t offset = 0;
-    copy_attachment(path, bytes.size(), stop, progress, [&](char* data, std::size_t size) {
-        const auto count = std::min(size, bytes.size() - offset);
-        if (count)
-            std::memcpy(data, bytes.data() + offset, count);
-        offset += count;
-        return count;
-    });
+    copy_attachment(
+        path, bytes.size(), stop, progress,
+        [&](char* data, std::size_t size) {
+            const auto count = std::min(size, bytes.size() - offset);
+            if (count)
+                std::memcpy(data, bytes.data() + offset, count);
+            offset += count;
+            return count;
+        },
+        [this] { verify_writer_lock(); });
     return url_path(path.lexically_relative(parent));
 }
 
 fs::path Library::preserve_recovery(const Note& note, const std::string& body) {
     std::lock_guard lock(mutex_);
+    verify_writer_lock();
     if (!Document::valid_utf8(body))
         throw std::invalid_argument("Recovery body is not UTF-8");
     const auto path = checked(state_ / "recovery" /
@@ -1024,6 +1103,7 @@ void Library::rename(Note& note, const std::string& title) {
 }
 
 void Library::recover_moves() {
+    verify_writer_lock();
     const auto recovery = checked(state_ / "recovery");
     for (const auto& entry : fs::directory_iterator(recovery)) {
         if (!entry.is_directory() || entry.is_symlink() ||
@@ -1107,11 +1187,12 @@ void Library::recover_moves() {
 
 void Library::move(Note& note, const std::string& notebook) {
     std::lock_guard lock(mutex_);
+    verify_writer_lock();
     if (note.notebook == notebook)
         return;
     create_notebook(notebook);
     const auto source = checked(note.path);
-    if (!fs::exists(source) || read_file(source) != note.disk_content)
+    if (!disk_matches(note))
         throw std::runtime_error("Note changed externally; reload before moving");
     const auto date = note.created.size() >= 7 ? note.created : timestamp();
     auto destination = notebook == "Journal" ? root_ / "Journal" / date.substr(0, 4) /

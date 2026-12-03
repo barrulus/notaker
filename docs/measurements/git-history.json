@@ -1,0 +1,22 @@
+{
+  "old_commit": "9ec4a101064e7cf096a346fe2ad10fa2aeedb086",
+  "new_commit": "ffcf26f20c1d8ccf4216bc4bc04ec82411873844",
+  "old_id": "11111111-1111-4111-8111-111111111111",
+  "new_id": "22222222-2222-4222-8222-222222222222",
+  "identical_note_bytes_across_commits": true,
+  "identity_only_checkout_observed": {
+    "event": "external_note_updated",
+    "id": "22222222-2222-4222-8222-222222222222",
+    "identity_changed": true,
+    "monotonic_ns": 30125940180507
+  },
+  "old_undo_discarded": true,
+  "old_redo_discarded": true,
+  "new_sidecar_only": true,
+  "old_history_unchanged": true,
+  "new_history_scoped": true,
+  "old_history_files": 6,
+  "new_revisions": 2,
+  "sanitizer_gui_passed": true,
+  "real_git_storage_suite_passed": true
+}

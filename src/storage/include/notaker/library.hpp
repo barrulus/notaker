@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -89,12 +90,15 @@ private:
     int lock_fd_{-1};
     mutable std::recursive_mutex mutex_;
     bool metadata_loaded_{};
+    std::array<std::uint64_t, 6> metadata_stamp_{};
     std::map<std::string, std::string> path_ids_;
     std::map<std::string, std::string> id_paths_;
     void index_identity(const std::string& id, const std::string& relative);
     std::filesystem::path checked(const std::filesystem::path& path) const;
     void metadata(const Note& note);
     void ensure_metadata();
+    void verify_writer_lock() const;
+    bool disk_matches(const Note& note);
     std::string serialize(const Note& note, const std::string& body) const;
     void snapshot(const Note& note, const std::string& bytes, const std::string& reason);
     void recover_moves();

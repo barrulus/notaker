@@ -724,8 +724,9 @@ private:
                 view->status = "File watching unavailable; Ctrl+R reloads from disk";
             return;
         }
-        sync_library_watches(
-            {library_.root(), library_.root() / "Journal", library_.root() / "Notebooks"});
+        sync_library_watches({library_.root(), library_.root() / "Journal",
+                              library_.root() / "Notebooks", library_.root() / ".notaker",
+                              library_.root() / ".notaker" / "metadata"});
         loop_.add_fd(library_watch_, POLLIN, [this](short) {
             alignas(inotify_event) char events[16384];
             bool changed = false;
@@ -742,7 +743,13 @@ private:
                               IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW)) {
                         const std::string_view name =
                             event->len ? std::string_view(event->name) : std::string_view{};
-                        if (name.empty() || (!name.starts_with('.') && name != "attachments"))
+                        const auto watched = library_watch_paths_.find(event->wd);
+                        const bool state_directory =
+                            watched != library_watch_paths_.end() &&
+                            watched->second == library_.root() / ".notaker";
+                        if (name.empty() ||
+                            (state_directory ? name == "metadata"
+                                             : !name.starts_with('.') && name != "attachments"))
                             changed = true;
                     }
                     offset += sizeof(inotify_event) + event->len;
@@ -869,7 +876,8 @@ private:
                 index->reserve(notes.size());
                 for (const auto& note : notes)
                     index->emplace_back(note.path.string(), lower(note.title + "\n" + note.body));
-                std::vector<fs::path> directories{library_.root()};
+                std::vector<fs::path> directories{library_.root(), library_.root() / ".notaker",
+                                                  library_.root() / ".notaker" / "metadata"};
                 for (const auto& name : {"Journal", "Notebooks"}) {
                     const auto base = library_.root() / name;
                     if (!fs::exists(base))
@@ -910,15 +918,18 @@ private:
                             continue;
                         }
                         if (found->disk_content == s->note.disk_content &&
-                            found->path == s->note.path && found->title == s->note.title)
+                            found->path == s->note.path && found->title == s->note.title &&
+                            found->id == s->note.id)
                             continue;
                         if (s->dirty() || s->conflict) {
                             external_conflict(s, false);
                             continue;
                         }
                         const bool moved = found->path != s->note.path;
+                        const bool changed_identity = found->id != s->note.id;
+                        cancel_format(s);
                         s->note = *found;
-                        if (s->document->text() != found->body)
+                        if (changed_identity || s->document->text() != found->body)
                             s->document->reset(found->body);
                         s->saved = s->document->version();
                         s->status = "Updated from disk";
@@ -927,11 +938,19 @@ private:
                             remember_session(s);
                         for (auto& view : views_)
                             if (view->session == s) {
+                                release_language_server(*view);
+                                const auto language = language_for_path(s->note.path);
+                                view->editor->language = language.empty() ? "markdown" : language;
                                 view->editor->cursor = view->editor->anchor = 0;
                                 view->editor->diagnostics.clear();
                                 view->preview_version = ~std::uint64_t{0};
                                 view->apply_pending = {};
+                                view->panel_lines.clear();
+                                view->panel_actions.clear();
                             }
+                        trace_event({{"event", "external_note_updated"},
+                                     {"id", s->note.id},
+                                     {"identity_changed", changed_identity}});
                     }
                     notes_ = std::move(notes);
                     search_index_ = index;
@@ -2369,10 +2388,12 @@ private:
                         (issue.language.empty() ? "" : " (" + issue.language + ")") + ": " +
                         issue.message);
                 if (result.replacements.empty())
-                    requester->panel_lines.push_back(result.formatted_blocks
-                                                         ? "Already formatted. No changes."
-                                                         : "No supported code to format. Use a "
-                                                           "labelled code fence or a source file.");
+                    requester->panel_lines.push_back(
+                        result.formatted_blocks ? "Already formatted. No changes."
+                        : !result.issues.empty()
+                            ? "No formatting changes available; see errors above."
+                            : "No code blocks to format. Use a labelled code fence or a source "
+                              "file.");
                 else {
                     // Preview only changed blocks, with a bounded display for large notes.
                     constexpr std::size_t preview_limit = 2000;

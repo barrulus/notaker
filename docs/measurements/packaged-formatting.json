@@ -37,5 +37,6 @@
     "stylua": "/nix/store/4hszjibpc8cidx7ylbzqaqi3r4gr2mp4-stylua-2.6.0/bin/stylua",
     "ruff": "/nix/store/ga0q41kp03fjjq06b488jrln4bfjrfd0-ruff-0.17.4/bin/ruff",
     "clang-format": "/nix/store/k2jxjvfh80wzdw0r11rybb7vcmiccwyy-clang-tools-21.1.8/bin/clang-format"
-  }
+  },
+  "packaging_mode": "historical bundled-formatters experiment; superseded by system-formatters.json"
 }

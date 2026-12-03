@@ -12,10 +12,11 @@
       formatters = pkgs: with pkgs; [ biome rustfmt zig nixfmt shfmt stylua ruff clang-tools ];
     in {
       packages = each (system: let pkgs = nixpkgs.legacyPackages.${system}; in rec {
-        minimal = pkgs.stdenv.mkDerivation {
+        default = pkgs.stdenv.mkDerivation {
           pname = "notaker"; version = "0.1.0"; src = self;
           nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
           buildInputs = dependencies pkgs;
+          nativeCheckInputs = [ pkgs.git ];
           FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
           doCheck = true;
           preCheck = ''
@@ -25,19 +26,11 @@
           checkPhase = "ctest --output-on-failure";
           meta = { description = "Native notebook and journal"; mainProgram = "notaker"; platforms = pkgs.lib.platforms.linux; };
         };
-        default = minimal.overrideAttrs (old: {
-          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.makeWrapper ];
-          nativeCheckInputs = formatters pkgs;
-          NOTAKER_TEST_REAL_FORMATTERS = "1";
-          postInstall = (old.postInstall or "") + ''
-            # clang-tools' wrapper invokes basename from coreutils.
-            wrapProgram "$out/bin/notaker" --suffix PATH : ${pkgs.lib.makeBinPath (formatters pkgs ++ [ pkgs.coreutils ])}
-          '';
-        });
+        minimal = default;
       });
       devShells = each (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cmake ninja pkg-config gcc gdb python3 weston grim wtype wl-clipboard ] ++ formatters pkgs;
+          packages = with pkgs; [ cmake ninja pkg-config gcc gdb python3 weston grim wtype wl-clipboard ];
           buildInputs = dependencies pkgs;
           dontUseCmakeConfigure = true;
           FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts-cjk-sans ]; };
@@ -46,8 +39,13 @@
             export LIBGL_DRIVERS_PATH="${pkgs.mesa}/lib/dri"
           '';
         };
-        desktop-validation = pkgs.mkShell {
+        formatter-validation = pkgs.mkShell {
           inputsFrom = [ self.devShells.${system}.default ];
+          packages = formatters pkgs;
+          dontUseCmakeConfigure = true;
+        };
+        desktop-validation = pkgs.mkShell {
+          inputsFrom = [ self.devShells.${system}.formatter-validation ];
           packages = with pkgs; [
             dbus at-spi2-core orca foot niri
             (ibus-with-plugins.override { plugins = [ ibus-engines.libpinyin ]; })

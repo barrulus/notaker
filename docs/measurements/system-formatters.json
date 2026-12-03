@@ -1,0 +1,50 @@
+{
+  "package": "/nix/store/mwb26ziggqky6kq86il6vn1cdpk1vwp0-notaker-0.1.0",
+  "packaging_mode": "system-provided formatters; built-in Markdown",
+  "package_nar_bytes": 2713328,
+  "closure_nar_bytes": 115058960,
+  "release_ctest_suites": 8,
+  "sanitizer_ctest_suites": 8,
+  "package_ctest_suites": 8,
+  "without_formatters": {
+    "caller_path": "/tmp/notaker-system-package-final/without-formatters/empty-caller-path",
+    "effective_path": "/tmp/notaker-system-package-final/without-formatters/empty-caller-path",
+    "no_external_formatters": true,
+    "built_in_markdown_preview": true,
+    "missing_formatters_preserved_source": true,
+    "native_edit_saved": true,
+    "native_revisions_saved": true,
+    "formatter_preview": {
+      "automatic": false,
+      "changed_blocks": 0,
+      "event": "format_preview",
+      "monotonic_ns": 30597139399182,
+      "skipped_blocks": 2
+    }
+  },
+  "system_formatters": {
+    "whole_page_mixed_languages": true,
+    "prose_preserved": true,
+    "manual_single_undo": true,
+    "automatic_opt_in_persisted": true,
+    "malformed_block_preserved": true,
+    "selection_preserved": true,
+    "stale_results_rejected": true,
+    "undo_without_format_loop": true,
+    "shared_scratch_session": true
+  },
+  "real_formatter_languages": [
+    "c",
+    "cpp",
+    "python",
+    "javascript",
+    "typescript",
+    "jsx",
+    "tsx",
+    "rust",
+    "zig",
+    "nix",
+    "bash",
+    "lua"
+  ]
+}
