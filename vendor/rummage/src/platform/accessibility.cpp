@@ -1,7 +1,9 @@
 #include "rummage/platform/accessibility.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <sdbus-c++/sdbus-c++.h>
 #include <set>
@@ -136,7 +138,7 @@ struct Accessibility::Impl {
 
     core::EventLoop& loop;
     std::unique_ptr<sdbus::IConnection> session, connection;
-    std::unique_ptr<sdbus::IProxy> discovery, registry;
+    std::unique_ptr<sdbus::IProxy> discovery, registry, keyboard;
     std::unique_ptr<BusLoop> session_loop, bus;
     std::map<std::string, std::unique_ptr<Held>> nodes;
     std::unique_ptr<sdbus::IObject> cache;
@@ -152,6 +154,95 @@ struct Accessibility::Impl {
     std::function<void()> ready_handler;
     std::shared_ptr<int> lifetime{std::make_shared<int>(0)};
 
+    struct PendingKey {
+        ui::KeyEvent event;
+        std::function<void()> next;
+        bool notify{true};
+    };
+
+    std::deque<PendingKey> keys;
+    bool key_pending{};
+    std::uint64_t key_generation{};
+    std::chrono::steady_clock::time_point keys_resume{};
+
+    void pump_keys() {
+        if (key_pending)
+            return;
+        while (!keys.empty()) {
+            const auto& e = keys.front().event;
+            if (!keys.front().notify || !ready || !keyboard || e.input_edit ||
+                std::chrono::steady_clock::now() < keys_resume) {
+                auto next = std::move(keys.front().next);
+                keys.pop_front();
+                key_pending = true;  // Nested actions append; they cannot interrupt this action.
+                next();
+                key_pending = false;
+                continue;
+            }
+            std::array<char, 128> name{};
+            xkb_keysym_get_name(e.keysym, name.data(), name.size());
+            const std::uint32_t mods = (e.modifiers.shift ? 1U : 0U) |
+                                       (e.modifiers.ctrl ? 4U : 0U) | (e.modifiers.alt ? 8U : 0U) |
+                                       (e.modifiers.super ? 64U : 0U);
+            // Registry implementations accept signed 32-bit hardware/modifier
+            // fields (uiiiisb), despite older published XML showing uint32.
+            using DeviceEvent = sdbus::Struct<std::uint32_t, std::int32_t, std::int32_t,
+                                              std::int32_t, std::int32_t, std::string, bool>;
+            const DeviceEvent event{e.pressed ? 0U : 1U,
+                                    static_cast<std::int32_t>(e.keysym),
+                                    static_cast<std::int32_t>(e.keycode),
+                                    static_cast<std::int32_t>(mods),
+                                    static_cast<std::int32_t>(e.time_ms),
+                                    e.text.empty() ? std::string{name.data()} : e.text,
+                                    !e.text.empty()};
+            key_pending = true;
+            const auto generation = ++key_generation;
+            try {
+                keyboard->callMethodAsync("NotifyListenersSync")
+                    .onInterface("org.a11y.atspi.DeviceEventController")
+                    .withTimeout(std::chrono::milliseconds{100})
+                    .withArguments(event)
+                    .uponReplyInvoke([this, generation, alive = std::weak_ptr{lifetime}](
+                                         std::optional<sdbus::Error> error, bool consumed) {
+                        if (alive.expired() || generation != key_generation)
+                            return;  // An overloaded queue was already drained exactly once.
+                        auto next = std::move(keys.front().next);
+                        keys.pop_front();
+                        // A stalled screen reader must not stall typing indefinitely. One
+                        // failed request opens the circuit; queued keys then drain in order.
+                        if (error) {
+                            log::debug("accessibility keyboard forwarding: {}",
+                                       error->getMessage());
+                            keys_resume =
+                                std::chrono::steady_clock::now() + std::chrono::seconds{5};
+                        }
+                        if (error || !consumed)
+                            next();
+                        key_pending = false;
+                        pump_keys();
+                    });
+                bus->pump();
+            } catch (const sdbus::Error&) {
+                key_pending = false;
+                keys_resume = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+                continue;
+            }
+            return;
+        }
+    }
+
+    void enqueue(PendingKey input) {
+        keys.push_back(std::move(input));
+        // At normal repeat rates the 100ms timeout bounds backlog to a handful
+        // of keys. Stop forwarding to an overloaded listener for the next burst.
+        if (keys.size() >= 256) {
+            keys_resume = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            ++key_generation;
+            key_pending = false;
+        }
+        pump_keys();
+    }
+
     explicit Impl(core::EventLoop& value) : loop{value} {
         const char* disabled = std::getenv("NO_AT_BRIDGE");  // NOLINT(concurrency-mt-unsafe)
         if (disabled && std::string_view{disabled} == "1")
@@ -163,7 +254,11 @@ struct Accessibility::Impl {
         discover();
     }
 
-    ~Impl() { loop.remove(retry); }
+    ~Impl() {
+        lifetime.reset();
+        keyboard.reset();  // Cancel callbacks before destroying their queued continuations.
+        loop.remove(retry);
+    }
 
     void discover() {
         discovery.reset();
@@ -236,8 +331,8 @@ struct Accessibility::Impl {
              h->node.role != Role::list_item))
             return false;
         const auto id = h->node.id;
-        loop.post([this, bridge = std::weak_ptr{lifetime}, target = std::weak_ptr{h->lifetime}, id,
-                   edit = std::move(edit)] {
+        auto action = [this, bridge = std::weak_ptr{lifetime}, target = std::weak_ptr{h->lifetime},
+                       id, edit = std::move(edit)] {
             const auto bridge_alive = bridge.lock(), target_alive = target.lock();
             if (!bridge_alive || !target_alive)
                 return;
@@ -249,6 +344,11 @@ struct Accessibility::Impl {
             // replay a queued click into a replacement modal or a newly scrolled item.
             auto callback = found->second->node.perform;
             callback(edit);
+        };
+        // Return the D-Bus method before UI actions can invalidate its object.
+        loop.post([this, bridge = std::weak_ptr{lifetime}, action = std::move(action)]() mutable {
+            if (!bridge.expired())
+                enqueue({{}, std::move(action), false});
         });
         return true;
     }
@@ -636,6 +736,9 @@ struct Accessibility::Impl {
             .forInterface("org.a11y.atspi.Cache");
         registry = sdbus::createProxy(*connection, sdbus::ServiceName{"org.a11y.atspi.Registry"},
                                       sdbus::ObjectPath{kRoot});
+        keyboard =
+            sdbus::createProxy(*connection, sdbus::ServiceName{"org.a11y.atspi.Registry"},
+                               sdbus::ObjectPath{"/org/a11y/atspi/registry/deviceeventcontroller"});
         registry->callMethodAsync("Embed")
             .onInterface("org.a11y.atspi.Socket")
             .withArguments(ref("root"))
@@ -731,11 +834,16 @@ struct Accessibility::Impl {
             if (old.name != h.node.name)
                 signal(h, "PropertyChange", "accessible-name", 0, 0, sdbus::Variant{h.node.name});
             if (old.text != h.node.text) {
-                if (!old.text.empty())
-                    signal(h, "TextChanged", "delete", 0, count(old), sdbus::Variant{old.text});
-                if (!h.node.text.empty())
-                    signal(h, "TextChanged", "insert", 0, count(h.node),
-                           sdbus::Variant{h.node.text});
+                const auto change = core::text_change(old.text, h.node.text);
+                const auto offset = core::text_character_offset(old.text, change.byte_offset);
+                if (!change.removed.empty())
+                    signal(h, "TextChanged", "delete", offset,
+                           core::text_character_offset(change.removed, change.removed.size()),
+                           sdbus::Variant{std::string{change.removed}});
+                if (!change.inserted.empty())
+                    signal(h, "TextChanged", "insert", offset,
+                           core::text_character_offset(change.inserted, change.inserted.size()),
+                           sdbus::Variant{std::string{change.inserted}});
             }
             if (old.caret != h.node.caret)
                 signal(h, "TextCaretMoved", "", h.node.caret);
@@ -810,6 +918,14 @@ void Accessibility::set_ready_handler(std::function<void()> handler) {
 }
 
 bool Accessibility::active() const { return impl_->ready; }
+
+void Accessibility::dispatch_key(const ui::KeyEvent& event, std::function<void()> continuation) {
+    impl_->enqueue({event, std::move(continuation), true});
+}
+
+void Accessibility::dispatch_action(std::function<void()> action) {
+    impl_->enqueue({{}, std::move(action), false});
+}
 
 void Accessibility::update_window(std::string id, std::string title, std::vector<Node> nodes,
                                   bool focused) {

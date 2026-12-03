@@ -1,0 +1,14 @@
+{
+  "process_running": true,
+  "mentions_notaker": true,
+  "mentions_editor": true,
+  "navigation_events_processed": true,
+  "speech_text_generated": true,
+  "updated_braille_text_generated": true,
+  "keyboard_navigation_speech": true,
+  "modal_key_consumed": true,
+  "initiating_shortcut_consumed": false,
+  "stopped_listener_fallback_without_duplicates": true,
+  "new_note_then_queued_typing": true,
+  "speech_audited_by_human": false
+}

@@ -2,6 +2,8 @@
 
 #include <GLES3/gl3.h>
 #include <algorithm>
+#include <cstdlib>
+#include <ctime>
 #include <format>
 #include <span>
 #include <stdexcept>
@@ -62,6 +64,8 @@ Window::Window(Display& display, EglContext& egl, FontSystem& fonts, const Windo
       title_{options.title},
       background_{options.background},
       background_opacity_{options.background_opacity} {
+    if (const char* trace = std::getenv("NOTAKER_TRACE_PRESENTATION"); trace && *trace)
+        presentation_trace_.open(trace, std::ios::app);
     surface_.reset(wl_compositor_create_surface(display_.compositor()));
 
     static constexpr xdg_surface_listener kSurfaceListener{
@@ -157,6 +161,7 @@ Window::Window(Display& display, EglContext& egl, FontSystem& fonts, const Windo
 }
 
 Window::~Window() {
+    presentation_samples_.clear();
     drop_drag_icon();
     // GL objects must be deleted with their context current.
     eglMakeCurrent(egl_.display(), egl_surface_, egl_surface_, egl_.context());
@@ -204,10 +209,62 @@ void Window::draw() {
                                        static_cast<float>(height_) / zoom_});
     }
     renderer_->end_frame();
+    trace_frame();
     if (eglSwapBuffers(egl_.display(), egl_surface_) != EGL_TRUE) {
         log::error("eglSwapBuffers failed (0x{:04x})", eglGetError());
     }
     log::trace("frame {}x{} logical, {}x{} buffer", width_, height_, buffer_width_, buffer_height_);
+}
+
+void Window::trace_input() {
+    if (!presentation_trace_ || display_.presentation_clock() < 0 || !display_.presentation())
+        return;
+    timespec now{};
+    if (clock_gettime(display_.presentation_clock(), &now) == 0 && pending_inputs_.size() < 256)
+        pending_inputs_.emplace_back(
+            ++input_sequence_,
+            static_cast<std::uint64_t>(now.tv_sec) * 1000000000ULL + now.tv_nsec);
+}
+
+void Window::trace_frame() {
+    if (pending_inputs_.empty() || !display_.presentation())
+        return;
+    auto sample = std::make_unique<PresentationSample>();
+    sample->owner = this;
+    sample->inputs = std::move(pending_inputs_);
+    pending_inputs_.clear();
+    sample->feedback.reset(wp_presentation_feedback(display_.presentation(), surface_.get()));
+    static constexpr wp_presentation_feedback_listener listener{
+        .sync_output = [](void*, struct wp_presentation_feedback*, wl_output*) {},
+        .presented =
+            [](void* data, struct wp_presentation_feedback*, std::uint32_t hi, std::uint32_t lo,
+               std::uint32_t ns, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t flags) {
+                auto& sample = *static_cast<PresentationSample*>(data);
+                const auto stamp =
+                    ((static_cast<std::uint64_t>(hi) << 32) | lo) * 1000000000ULL + ns;
+                sample.owner->finish_presentation(sample, stamp, flags);
+            },
+        .discarded =
+            [](void* data, struct wp_presentation_feedback*) {
+                auto& sample = *static_cast<PresentationSample*>(data);
+                sample.owner->finish_presentation(sample, 0, 0);
+            },
+    };
+    auto* feedback = sample->feedback.get();
+    wp_presentation_feedback_add_listener(feedback, &listener, sample.get());
+    presentation_samples_.emplace(feedback, std::move(sample));
+}
+
+void Window::finish_presentation(PresentationSample& sample, std::uint64_t presented_ns,
+                                 std::uint32_t flags) {
+    for (const auto& [sequence, input] : sample.inputs) {
+        presentation_trace_ << "{\"event\":\"presentation\",\"sequence\":" << sequence
+                            << ",\"input_ns\":" << input << ",\"presented_ns\":" << presented_ns
+                            << ",\"discarded\":" << (presented_ns ? "false" : "true")
+                            << ",\"flags\":" << flags << ",\"scale\":" << scale() << "}\n";
+    }
+    presentation_trace_.flush();
+    presentation_samples_.erase(sample.feedback.get());
 }
 
 wl_surface* Window::make_drag_icon(std::int32_t width, std::int32_t height,

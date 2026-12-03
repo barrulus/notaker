@@ -1,26 +1,60 @@
 # Validation
 
-The initial build is tested on x86_64 Linux with the pinned Nix environment. The GUI tests use isolated headless compositors and temporary libraries, never the user's running compositor or notes.
+Recorded on 2026-12-03, x86_64 Linux, Intel Core Ultra 9 275HX and the pinned Nix environment. Desktop tests use private compositors, buses, configuration directories and temporary libraries; they do not modify the user's running desktop or notes. Rendering uses Mesa llvmpipe.
 
-## Recorded results — 2026-12-03
+## Feature and durability checks
 
-Release and AddressSanitizer/UndefinedBehaviorSanitizer CTest runs pass all four suites. Real Ruff, clang-format and clangd tests pass. The small-library GUI workflow also passes under AddressSanitizer/UndefinedBehaviorSanitizer with leak detection disabled. The installable Nix derivation builds and runs its checks. Both the small-library GUI workflow and the workflow during a 10,000-note import pass; the small run also visibly verifies a clangd diagnostic and restores the valid source. [Code diagnostics](screenshots/code-diagnostics.png) and [scratch preview](screenshots/scratch-preview.png) show the native interface.
+Release and AddressSanitizer/UndefinedBehaviorSanitizer runs pass all five CTest suites. A clean `NOTAKER_GUI=OFF` build also passes its three core suites without the platform/editor targets. Real Ruff, clang-format and clangd checks pass. The native GUI feature scenario also passes under both builds with leak detection disabled. The following workflows are exercised through the application:
 
-On an Intel Core Ultra 9 275HX using llvmpipe software rendering:
+| Check | Observed result |
+| --- | --- |
+| Journal, notebooks and scratch | Create, edit, save, switch, close/reopen and restart preserve content; scratch shares one process and uses its own stable window identity |
+| Source and tools | Visible diagnostics, formatting preview, single-step apply/undo, source highlighting, nested list/quote fences, and literal fences inside standalone source/plain-text files |
+| Heading navigation | Same-note and cross-note percent-encoded Unicode fragments scroll preview without changing source |
+| Attachments | PNG and file clipboard import; independent native Wayland drag source negotiates COPY, finishes, and preserves original file bytes |
+| Import cancellation | Escape cancels a live large-file copy, removes partial attachments, and preserves the note and source file |
+| Clipboard | Unicode text round-trips in both directions with an independent Foot terminal |
+| Scaling and workspace rules | Protocol scale and actual buffer dimensions verified at 1.25 and 1.5; hot/cold scratch routing verified in Umbriel and stock niri 26.04 |
+| Upgrade and relocation | Initial packaged build creates history and an image; current build opens the relocated library with identical existing bytes and IDs, resumes scratch, saves and reopens |
+| Editor details | Unicode word movement, diagnostic hover ranges and bounded tooltip text, zero-width markers, and timed selection autoscroll |
+
+[The niri screenshot](screenshots/niri-fractional.png) shows the complete toolbar at the minimum window width. The niri test nests stock niri inside a private Weston compositor; it does not require a patched niri binary or the user's active session. At scale 1.5, a 760 × 501 logical window receives a 1140 × 752 buffer. At scale 1.25, the tested Umbriel window uses 1004 × 556 logical pixels and a 1255 × 695 buffer.
+
+The five CTest suites cover:
+
+- Document/storage: randomized edits, grapheme boundaries, undo, UTF-8 validation, source preservation, revision recovery, external conflicts, duplicate identities, attachment bytes, move recovery and short writes.
+- Storage faults: permission failure, retained file permissions, cancellation between copy chunks, partial attachment writes, a killed writer during a temporary-file write, relocation, and malformed/unsupported format manifests rejected before filesystem changes. File-size limits provide a deterministic EFBIG/short-write surrogate, not a hardware or full-disk simulation.
+- Tools/Markdown: nested fence source mapping, line endings and indentation, coordinate conversions, subprocess limits/cancellation, formatter failures, LSP framing, encoding negotiation, persistent sessions, restart and stale results. Real-tool mode exercises Ruff, clang-format and clangd.
+- Platform text: shaping and bidirectional text.
+- Editor: cursor/selection, input-method edit handling, word movement, diagnostic hit testing, wrapping navigation and shared documents. A separate offscreen render check exercises hover and drag autoscroll with laid-out text.
+
+[Feature results](measurements/features.json), [upgrade results](measurements/upgrade.json), [Umbriel scaling](measurements/umbriel-fractional.json) and [niri scaling](measurements/niri-fractional.json) retain the observations. [Nested formatting](screenshots/nested-formatting.png), [code diagnostics](screenshots/code-diagnostics.png) and [scratch preview](screenshots/scratch-preview.png) show the native interface.
+
+## Performance
+
+The fully loaded stress run waits for durable adoption of all 10,000 imported notes, closes the application, then reopens the library with an additional 1 MiB journal entry before measuring idle behavior and 100 saved edits.
 
 | Observation | Result |
 | --- | --- |
-| Small-library first main window observed | 655 ms |
-| Small-library hot scratch window observed | 113 ms |
-| Small-library application RSS | 112–116 MiB |
-| Small-library CPU usage over two settled 2-second samples | 0 measured CPU ticks |
-| First save observed during 10,000-note adoption | 436 ms |
-| Cold scratch window / content observed during adoption | 87 ms / 527 ms |
-| 1 MiB editor edit/draw CPU submission, median / p95 | 9.0 ms / 10.6 ms |
-| Separate 10,000-file storage benchmark: durable adoption | 43.7 seconds |
-| Separate storage benchmark: warm / reopened read-only scan | 0.70 / 0.88 seconds |
+| First durable adoption of 10,000 notes | 40.91 seconds |
+| Reopened library fully discovered | 388 ms |
+| Fully loaded application RSS, including the 1 MiB editor | 160.7 MiB |
+| CPU during five settled seconds | 0 measured CPU ticks |
+| Input delivery to compositor presentation, median / p95 / maximum | 16.35 / 17.52 / 24.50 ms |
+| Presented input samples / discarded samples | 100 / 0 |
+| Search of the loaded library, returning 10,000 matches | 6.44 ms |
 
-[Small-library measurements](measurements/small-library.json) and [import-in-progress measurements](measurements/importing-10000-notes.json) retain the raw observations. The 10,000-note GUI run exercises editing and saves while metadata adoption continues, then cancels discovery on exit; it does not measure a fully loaded library's idle memory/CPU. First adoption still performs durable sidecar writes, but it no longer holds up the save queue. The full storage benchmark separately completes adoption and verifies subsequent scans do not rewrite metadata.
+[Complete-library measurements](measurements/fully-loaded-10000-notes.json) retain the raw summary. [Input/presentation samples](measurements/presentation.jsonl) preserve every recorded timestamp. It uses the compositor's `wp_presentation` clock, rather than interpreting a frame callback or draw submission as presentation. Virtual-output presentation flags are zero: these numbers measure application input delivery to compositor presentation, not physical keyboard-to-display latency or hardware-vsync guarantees.
+
+Earlier small-library measurements remain useful for comparison: first main window observed at 655 ms; hot scratch at 113 ms; application RSS 112–116 MiB; zero measured CPU ticks over two settled two-second samples. [Small-library observations](measurements/small-library.json) and [editing during initial adoption](measurements/importing-10000-notes.json) preserve those runs. The latter exits during discovery; it is not the fully loaded memory test above. The ordinary-session 150 MiB target is met by the small library; the larger stress case is reported separately.
+
+## Input methods and accessibility
+
+The independent accessibility harness uses a real private AT-SPI bus and registry. libatspi discovers the application and editor, reads and edits Unicode text, moves the caret, and invokes the Theme action. With Orca 51.1 and at-spi2-core 2.62.1, forwarded press/release events produce character-navigation and typing speech, editor text, and updated braille output in Orca's debug stream. Unicode edit notifications report the changed scalar range rather than replacing the entire accessible document. A new-note shortcut followed immediately by queued typing reaches the new journal without changing the previous note. Pointer and accessible UI actions share the key dispatch queue. A stopped Orca process triggers the bridge's 100 ms fallback; typing and saving continue, without duplicate insertion after Orca resumes. [Recorded accessibility observations](measurements/accessibility.json) retain these results. Audible output and human screen-reader acceptance remain separate.
+
+One upstream legacy-keyboard limitation remains reproducible: Insert+h activates Orca's learn mode, but the initiating `h` also enters the note. Subsequent keys are correctly consumed while learn mode holds its keyboard grab. Orca's keysym-only grab definitions do not match the legacy libatspi backend's hardware-keycode matching, so the registry returns “not consumed” for the initiating shortcut. Both ordinary physical US keycodes and remapped virtual keys reproduce this. NoTaker honors the registry response and does not guess or suppress arbitrary screen-reader shortcuts. The accessibility harness fails this initiating-shortcut check by default; `--allow-legacy-shortcut-leak` records it explicitly while exercising the remaining workflows. This is an outstanding desktop interoperability limitation, not full screen-reader acceptance.
+
+Real IBus 1.5.34 with libpinyin 1.16.6 runs through its Wayland input-method-v2 bridge into NoTaker's text-input-v3 integration. Chinese composition stays outside saved document content; selecting the candidate commits and saves `你好`. The same check follows focus into scratch, and switching back to the US engine restores ordinary typing. [IME observations](measurements/ime.json) record both windows and a one-second preedit hold spanning the autosave interval; [the screenshot](screenshots/pinyin-preedit.png) shows composition before commit. The harness uses a stable standard US keymap before starting IBus: this bridge caches its first keymap, so continually remapped virtual test keys are unsuitable for this check.
 
 ## Repeatable checks
 
@@ -31,23 +65,39 @@ cmake --build build -j 4
 ctest --test-dir build --output-on-failure
 NOTAKER_TEST_REAL_TOOLS=1 ./build/notaker_tools_test
 python3 tests/gui_smoke.py --binary build/notaker --artifacts /tmp/notaker-gui
+
+cmake -S tests/desktop_helpers -B /tmp/notaker-desktop-helpers -G Ninja
+cmake --build /tmp/notaker-desktop-helpers
+python3 tests/feature_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-features
+python3 tests/performance_smoke.py --binary build/notaker \
+  --artifacts /tmp/notaker-performance
+python3 tests/upgrade_smoke.py --binary build/notaker --baseline /path/to/previous/notaker \
+  --artifacts /tmp/notaker-upgrade
 ```
 
-Use a fresh artifacts directory for each GUI run. This harness additionally requires Umbriel in PATH; the Nix shell supplies wtype, grim and wl-clipboard. It launches a private headless compositor, creates its own configuration/runtime directories, and cleans up its child processes. It records screenshots, logs, metrics and a plain-file test library. `src/platform/tests/wayland_smoke.py` provides a smaller Weston test of both native window identities.
+Use a fresh artifacts directory for every run. The GUI harnesses require Umbriel in PATH (or `--umbriel /path/to/umbriel`); the development shell supplies Weston, wtype, grim and wl-clipboard. The independent pointer and drag-source helpers build from this repository, without requiring the sibling Umbriel source tree. Each harness cleans up its child processes and records screenshots, logs and a plain-file test library. `src/platform/tests/wayland_smoke.py` provides a smaller Weston check of both window identities.
 
-The four CTest suites cover:
+The optional validation shell supplies independent desktop clients. GTK-based test clients such as Orca and IBus are not linked into or required by NoTaker:
 
-- Document/storage: randomized edits, grapheme boundaries, grouped undo, UTF-8 validation, source preservation, revision recovery, external conflicts, duplicate identities, attachment byte preservation, move recovery and short-write faults.
-- Tools/Markdown: source-aware fences, coordinate conversions, bounded subprocess output, cancellation/timeouts, fake formatter failures, LSP framing/negotiation, persistent incremental sessions, cancellation/restart and stale results. The optional real-tool run exercises Ruff, clang-format and clangd.
-- Platform text: shaping and bidirectional text.
-- Editor: cursor/selection, input-method edit handling, wrapping-related navigation and shared-document behavior.
+```sh
+nix develop .#desktop-validation
+python3 tests/desktop_smoke.py --binary build/notaker --scale 1.25 \
+  --drag-source /tmp/notaker-desktop-helpers/notaker-transfer-source \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --foot "$(command -v foot)" --artifacts /tmp/notaker-desktop
+python3 tests/desktop_smoke.py --binary build/notaker --backend niri --scale 1.5 \
+  --artifacts /tmp/notaker-niri
+python3 tests/accessibility_smoke.py --binary build/notaker \
+  --atspi "$NOTAKER_TEST_ATSPI" --orca "$(command -v orca)" \
+  --artifacts /tmp/notaker-accessibility
+python3 tests/ime_smoke.py --binary build/notaker --ibus "$NOTAKER_TEST_IBUS" \
+  --artifacts /tmp/notaker-ime
+```
 
-The GUI scenario verifies ordinary journal saves, notebook/source creation, notebook switching, hot/cold scratch identity and workspace rules, shared process ownership, copy/paste, PNG/file-URI import, preview, theme persistence, save/close/reopen/restart and timestamped scratch revisions. Formatting is applied through the visible preview, then undone and redone as one edit.
+An AddressSanitizer/UndefinedBehaviorSanitizer build uses `-DNOTAKER_SANITIZERS=ON`. In restricted environments LeakSanitizer may be unavailable; `ASAN_OPTIONS=detect_leaks=0` does not establish absence of leaks. Build the installable package with `nix build`; its derivation runs CTest and installs both desktop launchers.
 
 ## Scope of the evidence
 
-Headless rendering uses software graphics and is not representative of hardware GPU latency or RSS. Window-discovery timing includes compositor IPC polling; it is not input-to-present timing. Offscreen 1 MiB editor measurements are CPU submission times, not end-to-end latency. Performance targets in PLAN.md remain targets until measured on a recorded reference desktop.
-
-An AddressSanitizer/UndefinedBehaviorSanitizer build is supported with `-DNOTAKER_SANITIZERS=ON`. In restricted environments LeakSanitizer may be unavailable; runs with `ASAN_OPTIONS=detect_leaks=0` do not establish absence of leaks.
-
-Real screen-reader navigation, live CJK input-method interoperability, fractional-scale displays, clipboard exchange with a wider range of desktop apps, niri routing and other operating-system backends remain separate validation work. The AT-SPI bridge and text-input-v3 integration are present; synthetic tests alone do not certify accessibility or every input method. File drag/drop is implemented but the automated GUI scenario currently exercises file-URI clipboard paste instead.
+Headless software rendering is not representative of hardware GPU latency, physical output behavior or every desktop configuration. Window discovery includes compositor IPC polling. Human IME usability, audible screen-reader behavior and physical mixed-DPI monitor movement still merit daily-use acceptance. These checks establish specific tested workflows, not universal accessibility or input-method certification. Linux/Wayland is the implemented backend; Windows, macOS and X11 remain outside this version's scope. Formatted rich editing remains a future product choice; the current model is source editing plus preview.

@@ -25,6 +25,9 @@ struct Palette {
     static Palette light();
 };
 
+// Bounded UTF-8 display text; the original Diagnostic retains its full message.
+std::string diagnostic_tooltip_text(const Diagnostic& diagnostic);
+
 class Editor {
 public:
     explicit Editor(std::shared_ptr<Document> document);
@@ -47,6 +50,10 @@ public:
     bool pointer(const ui::PointerEvent&);
 
     [[nodiscard]] bool dragging() const { return dragging_; }
+
+    [[nodiscard]] bool needs_autoscroll() const;
+    bool autoscroll(float elapsed_seconds);
+    std::vector<Diagnostic> diagnostics_at(float x, float y);
 
     void insert(std::string text);
     std::string selected() const;
@@ -88,6 +95,7 @@ private:
     float width_{}, scale_{1}, cached_font_{};
     bool dragging_{}, reveal_caret_{true};
     std::optional<float> preferred_x_, affinity_x_;
+    std::optional<std::pair<float, float>> pointer_position_;
     std::optional<std::size_t> affinity_row_;
     std::int32_t preedit_begin_{}, preedit_end_{};
 

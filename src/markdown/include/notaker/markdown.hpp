@@ -30,6 +30,12 @@ struct MarkdownBlock {
     std::string text;
     std::vector<MarkdownRun> runs;
     std::string language;
+    std::string id;  // Heading fragment identifier; empty for other blocks.
+};
+
+struct CodeSourceRange {
+    std::size_t begin{}, end{}, source_begin{};
+    bool linear{true};
 };
 
 struct CodeFence {
@@ -37,6 +43,13 @@ struct CodeFence {
     std::size_t open_begin{}, content_begin{}, content_end{}, close_end{};
     unsigned indent{};
     bool closed{};
+    // Empty unlabelled blocks may have no parser-backed source location. They can
+    // be displayed, but changing their payload is refused rather than guessing.
+    bool source_verified{};
+    // Parser-derived payload and byte mapping, including nested container prefixes.
+    std::string text, original_content, continuation_prefix, newline{"\n"};
+    std::vector<CodeSourceRange> source_ranges;
+    std::vector<std::string> line_prefixes;
 };
 
 struct MarkdownDocument {
@@ -46,13 +59,18 @@ struct MarkdownDocument {
 
 // CommonMark plus tables, task lists, strikethrough and autolinks. No HTML execution.
 MarkdownDocument parse_markdown(std::string_view source);
-// Tool editing is deliberately limited to top-level fenced blocks (up to 3 spaces).
+// All CommonMark fenced blocks, including nested lists and quotes.
 std::vector<CodeFence> code_fences(std::string_view source);
 std::optional<CodeFence> code_fence_at(std::string_view source, std::size_t byte);
 std::string fence_text(std::string_view source, const CodeFence& fence);
 std::size_t fence_source_offset(std::string_view source, const CodeFence& fence,
                                 std::size_t normalized_offset);
 std::string fence_replacement(const CodeFence& fence, std::string_view formatted);
+// Stable heading IDs preserve Unicode letters/numbers and lowercase Unicode.
+std::string heading_anchor(std::string_view text);
+// Fragment may include a leading # and URI percent escapes. Returns a block index.
+std::optional<std::size_t> find_heading(const MarkdownDocument& document,
+                                        std::string_view fragment);
 // Paste arbitrary code without allowing an embedded backtick fence to terminate it.
 std::string fenced_code(std::string_view code, std::string_view language);
 }  // namespace notaker

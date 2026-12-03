@@ -3,6 +3,7 @@
 
 #include "rummage/core/accessibility.hpp"
 #include "rummage/core/event_loop.hpp"
+#include "rummage/ui/seat.hpp"
 
 namespace rummage::platform {
 // Native AT-SPI bridge. Bus discovery and registration are asynchronous. All methods and
@@ -18,6 +19,12 @@ public:
     void update_window(std::string id, std::string title, std::vector<core::AccessibleNode> nodes,
                        bool focused = false);
     void remove_window(const std::string& id);
+    // Preserves key/IME order while letting AT-SPI listeners consume shortcuts.
+    // Calls continuation on the UI loop unless a listener consumed this key.
+    void dispatch_key(const ui::KeyEvent& event, std::function<void()> continuation);
+    // Put pointer/accessibility UI actions in the same order as pending keys.
+    // With no pending key this runs immediately; actions never notify key listeners.
+    void dispatch_action(std::function<void()> action);
 
 private:
     struct Impl;

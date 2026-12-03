@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -33,6 +34,13 @@ public:
     std::filesystem::path recovery_path;
 };
 
+class CancelledError : public std::runtime_error {
+public:
+    CancelledError() : std::runtime_error("Attachment import cancelled") {}
+};
+
+using ImportProgress = std::function<void(std::uint64_t copied, std::uint64_t total)>;
+
 class Library {
 public:
     explicit Library(std::filesystem::path root, bool acquire_lock = true);
@@ -63,10 +71,12 @@ public:
     void move(Note& note, const std::string& notebook);
     [[nodiscard]] std::filesystem::path trash(const Note& note);
     // Returned path is percent-encoded, relative to the note, ready for Markdown links.
-    [[nodiscard]] std::string import_attachment(const Note& note,
-                                                const std::filesystem::path& file);
+    [[nodiscard]] std::string import_attachment(const Note& note, const std::filesystem::path& file,
+                                                std::stop_token stop = {},
+                                                ImportProgress progress = {});
     [[nodiscard]] std::string import_bytes(const Note& note, const std::string& name,
-                                           std::string_view bytes);
+                                           std::string_view bytes, std::stop_token stop = {},
+                                           ImportProgress progress = {});
     [[nodiscard]] std::vector<std::filesystem::path> recovery_files() const;
     [[nodiscard]] std::filesystem::path preserve_recovery(const Note& note,
                                                           const std::string& body);

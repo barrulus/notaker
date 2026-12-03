@@ -1,11 +1,13 @@
 #pragma once
-
 #include <EGL/egl.h>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
@@ -96,6 +98,9 @@ public:
 
     // Schedules a frame: drawn now if none is in flight, otherwise on the next frame callback.
     void request_redraw();
+    // Opt-in profiling: measure input delivery to compositor presentation, never note content.
+    // No timing callbacks or file writes occur unless NOTAKER_TRACE_PRESENTATION is set.
+    void trace_input();
 
     // Non-modal relationship to another window on this Display; nullptr detaches it.
     void set_parent(const Window* parent);
@@ -114,8 +119,7 @@ public:
     // Called when the user asks to close the window (title-bar button, compositor keybinding).
     void set_close_handler(std::function<void()> handler) { close_handler_ = std::move(handler); }
 
-    // Called when the compositor is done with a frame (its frame callback): the frame was shown.
-    // Used to time the start (ROADMAP 7.6).
+    // Called at the compositor's frame callback. This is pacing, not presentation evidence.
     void set_frame_shown_handler(std::function<void()> handler) {
         frame_shown_handler_ = std::move(handler);
     }
@@ -207,6 +211,20 @@ private:
     DrawHandler draw_handler_;
     std::function<void()> close_handler_;
     std::function<void()> frame_shown_handler_;
+
+    struct PresentationSample {
+        Window* owner;
+        WlPtr<struct wp_presentation_feedback> feedback;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> inputs;
+    };
+
+    std::ofstream presentation_trace_;
+    std::uint64_t input_sequence_{};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pending_inputs_;
+    std::map<struct wp_presentation_feedback*, std::unique_ptr<PresentationSample>>
+        presentation_samples_;
+    void trace_frame();
+    void finish_presentation(PresentationSample&, std::uint64_t presented_ns, std::uint32_t flags);
     std::unique_ptr<Renderer> renderer_;      // needs the context current: see ~Window
     EGLSurface egl_surface_{EGL_NO_SURFACE};  // destroyed first, in ~Window
 

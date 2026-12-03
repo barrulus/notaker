@@ -46,6 +46,10 @@ public:
     // Optional: nullptr on a compositor without input devices.
     [[nodiscard]] wl_seat* seat() const noexcept { return seat_.get(); }
 
+    [[nodiscard]] wp_presentation* presentation() const noexcept { return presentation_.get(); }
+
+    [[nodiscard]] int presentation_clock() const noexcept { return presentation_clock_; }
+
     // Optional: without it the pointer keeps whatever cursor the compositor shows.
     [[nodiscard]] wp_cursor_shape_manager_v1* cursor_shape_manager() const noexcept {
         return cursor_shape_manager_.get();
@@ -99,6 +103,8 @@ private:
     WlPtr<zwp_text_input_manager_v3> text_input_manager_;
     WlPtr<zxdg_importer_v2> importer_;
     WlPtr<xdg_wm_dialog_v1> dialog_manager_;
+    WlPtr<wp_presentation> presentation_;
+    int presentation_clock_{-1};
 };
 
 }  // namespace rummage::ui

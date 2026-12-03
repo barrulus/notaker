@@ -115,6 +115,79 @@ void atomic_write(const fs::path& path, std::string_view bytes, bool create_only
     }
 }
 
+void copy_attachment(const fs::path& path, std::uint64_t total, std::stop_token stop,
+                     const ImportProgress& progress,
+                     const std::function<std::size_t(char*, std::size_t)>& read_chunk) {
+    auto cancelled = [&] {
+        if (stop.stop_requested())
+            throw CancelledError();
+    };
+    cancelled();
+    const auto temp = path.parent_path() / ".importing";
+    int fd = -1;
+    bool temporary_created = false, published = false;
+    try {
+        durable_directories(path.parent_path());
+        fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0)
+            io_error("Create imported attachment");
+        temporary_created = true;
+        if (progress)
+            progress(0, total);
+        std::array<char, 64 * 1024> buffer;
+        std::uint64_t copied = 0;
+        for (;;) {
+            cancelled();
+            const auto count = read_chunk(buffer.data(), buffer.size());
+            if (count == 0)
+                break;
+            std::size_t offset = 0;
+            while (offset < count) {
+                cancelled();
+                const auto written = ::write(fd, buffer.data() + offset, count - offset);
+                if (written < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    io_error("Write imported attachment");
+                }
+                if (written == 0)
+                    throw std::runtime_error("Short attachment write");
+                offset += static_cast<std::size_t>(written);
+            }
+            copied += count;
+            if (progress)
+                progress(copied, total);
+        }
+        cancelled();
+        if (::fsync(fd) < 0)
+            io_error("Flush imported attachment");
+        const auto closed = ::close(fd);
+        fd = -1;
+        if (closed < 0)
+            io_error("Close imported attachment");
+        cancelled();
+        // Publication is the commit boundary: a cancellation after this point may
+        // finish successfully, and no reader can observe a partial attachment.
+        if (::link(temp.c_str(), path.c_str()) < 0)
+            io_error("Publish imported attachment");
+        published = true;
+        if (::unlink(temp.c_str()) < 0)
+            io_error("Remove imported temporary file");
+        sync_directory(path.parent_path());
+    } catch (...) {
+        if (fd >= 0)
+            ::close(fd);
+        std::error_code ignored;
+        if (temporary_created)
+            fs::remove(temp, ignored);
+        if (!published) {
+            fs::remove(path.parent_path(), ignored);
+            // Directory cleanup is best effort if the storage device has failed.
+        }
+        throw;
+    }
+}
+
 std::string hash(std::string_view bytes) {
     std::uint64_t value = 14695981039346656037ULL;
     for (unsigned char c : bytes) {
@@ -207,6 +280,10 @@ std::string filename(std::string_view title) {
         while (!Document::valid_utf8(name))
             name.pop_back();
     }
+    // A long Linux filename can consist entirely of non-UTF-8 bytes. Trimming
+    // must never turn its destination into the UUID directory itself.
+    if (name.empty())
+        name = "Untitled";
     return name;
 }
 
@@ -377,6 +454,15 @@ Library::Library(fs::path root, bool acquire_lock) {
     fs::create_directories(root);
     root_ = fs::canonical(root);
     state_ = checked(root_ / ".notaker");
+    // Validate before creating locks/layout or replaying recovery transactions. A
+    // newer writer may use incompatible recovery and metadata representations.
+    const auto manifest = checked(state_ / "library.json");
+    if (fs::exists(manifest)) {
+        const auto data = Json::parse(read_file(manifest));
+        if (!data.is_object() || !data.contains("format_version") ||
+            !data["format_version"].is_number_integer() || data["format_version"] != 1)
+            throw std::runtime_error("Unsupported NoTaker library format version");
+    }
     durable_directories(state_);
     if (acquire_lock) {
         lock_fd_ =
@@ -841,42 +927,59 @@ fs::path Library::trash(const Note& note) {
     return dir / path.filename();
 }
 
-std::string Library::import_attachment(const Note& note, const fs::path& file) {
-    std::lock_guard lock(mutex_);
-    if (!fs::is_regular_file(file))
-        throw std::invalid_argument("Attachment must be a regular file");
-    const auto path =
-        checked(root_ / "attachments" / new_id() / filename(file.filename().string()));
-    durable_directories(path.parent_path());
-    const auto temp = path.parent_path() / ".importing";
+std::string Library::import_attachment(const Note& note, const fs::path& file, std::stop_token stop,
+                                       ImportProgress progress) {
+    if (stop.stop_requested())
+        throw CancelledError();
+    const auto parent = checked(note.path).parent_path();
+    // Attachment directories are unique and do not touch the identity maps. Copying
+    // outside mutex_ lets unrelated saves/discovery progress during a large import.
+    int source = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (source < 0)
+        io_error("Open attachment source");
     try {
-        // Let the filesystem copy in bounded chunks rather than buffering the whole attachment.
-        fs::copy_file(file, temp, fs::copy_options::none);
-        const int fd = ::open(temp.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-        if (fd < 0)
-            io_error("Open imported attachment");
-        const int mode = ::fchmod(fd, 0600), synced = ::fsync(fd), saved = errno;
-        ::close(fd);
-        if (mode < 0 || synced < 0) {
-            errno = saved;
-            io_error("Flush imported attachment");
-        }
-        fs::rename(temp, path);
-        sync_directory(path.parent_path());
+        struct stat info{};
+        if (::fstat(source, &info) < 0)
+            io_error("Inspect attachment source");
+        if (!S_ISREG(info.st_mode))
+            throw std::invalid_argument("Attachment must be a regular file");
+        const auto path =
+            checked(root_ / "attachments" / new_id() / filename(file.filename().string()));
+        copy_attachment(path, static_cast<std::uint64_t>(info.st_size), stop, progress,
+                        [&](char* data, std::size_t size) {
+                            ssize_t count;
+                            do {
+                                count = ::read(source, data, size);
+                            } while (count < 0 && errno == EINTR);
+                            if (count < 0)
+                                io_error("Read attachment source");
+                            return static_cast<std::size_t>(count);
+                        });
+        const auto relative = url_path(path.lexically_relative(parent));
+        ::close(source);
+        source = -1;
+        return relative;
     } catch (...) {
-        std::error_code ignored;
-        fs::remove(temp, ignored);
+        if (source >= 0)
+            ::close(source);
         throw;
     }
-    return url_path(path.lexically_relative(checked(note.path).parent_path()));
 }
 
-std::string Library::import_bytes(const Note& note, const std::string& name,
-                                  std::string_view bytes) {
-    std::lock_guard lock(mutex_);
+std::string Library::import_bytes(const Note& note, const std::string& name, std::string_view bytes,
+                                  std::stop_token stop, ImportProgress progress) {
+    if (stop.stop_requested())
+        throw CancelledError();
     const auto parent = checked(note.path).parent_path();
     const auto path = checked(root_ / "attachments" / new_id() / filename(name));
-    atomic_write(path, bytes, true);
+    std::size_t offset = 0;
+    copy_attachment(path, bytes.size(), stop, progress, [&](char* data, std::size_t size) {
+        const auto count = std::min(size, bytes.size() - offset);
+        if (count)
+            std::memcpy(data, bytes.data() + offset, count);
+        offset += count;
+        return count;
+    });
     return url_path(path.lexically_relative(parent));
 }
 

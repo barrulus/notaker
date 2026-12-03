@@ -1,0 +1,7 @@
+{
+  "anchors": true,
+  "nested_format_undo": true,
+  "standalone_literal_fence": true,
+  "plain_text_literal_fence": true,
+  "import_cancel": true
+}

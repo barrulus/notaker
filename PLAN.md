@@ -2,18 +2,18 @@
 
 NoTaker is a local-first desktop notebook and journal with a small scratch window, Markdown and code editing, visible code checks, and readable files on disk. Build it in C++20 with a custom UI derived from selected Rummage components. Deliver Linux/Wayland first, with explicit boundaries for later platform backends.
 
-The initial implementation is present. The design and acceptance criteria below remain the roadmap; implementation does not imply that every release criterion has been validated.
+The implementation and gap-completion work are present. The design and acceptance criteria below record the agreed scope; [validation notes](docs/validation.md) distinguish measured results from checks requiring a physical desktop or human acceptance.
 
 ## Implementation status — 2026-12-03
 
 - Foundation: C++20/CMake/Nix build, attributed Rummage platform subset, Wayland/EGL/GLES rendering, MD4C, utf8proc and FriBidi. No Qt/GTK runtime dependency.
 - Documents and storage: piece-table editing, grouped undo, Unicode selection, ordinary Markdown/source files, atomic saves, conflict recovery, immutable timestamped revisions, attachment import and recoverable trash.
-- Application: journal date groups, notebook tabs, background discovery/search, source editing and Markdown preview, rename/move, revision diff/restore, light/dark/custom themes and remembered window sizes.
+- Application: journal date groups, notebook tabs, background discovery/search, source editing and Markdown preview with local heading navigation, rename/move, revision diff/restore, light/dark/custom themes and remembered window sizes. Imports show progress and support cancellation; the editor supports drag autoscroll and diagnostic hover details.
 - Scratch: shared document sessions, autosave/close/reopen, launch forwarding and separate pre-map `notaker-scratch` identity. An isolated Umbriel test verifies separate workspaces on cold and hot launches.
-- Code tools: Ruff/clang-format adapters, visible diagnostics and formatting previews, persistent stdio language servers, cancellation/restart, Unicode coordinates and optional continuous diagnostics.
-- Validation: deterministic storage/document/editor/parser/process/LSP tests and native compositor workflow tests are included. See [validation notes](docs/validation.md) for commands, observed results and remaining checks.
+- Code tools: Ruff/clang-format adapters for standalone sources and nested Markdown fences, visible diagnostics and formatting previews, persistent stdio language servers, cancellation/restart, Unicode coordinates and optional continuous diagnostics.
+- Validation: release/sanitizer suites, native compositor workflows, real IBus composition and Orca navigation/typing pass the recorded checks. One upstream Orca/libatspi initiating-shortcut leak remains an explicit release limitation; physical-desktop and human accessibility acceptance remain separate. See [validation notes](docs/validation.md) for evidence and reproducible commands.
 
-The current result is a usable initial build. Milestone 6 remains a release-hardening gate: real desktop IME/screen-reader interoperability, fractional scaling, broader clipboard producers and calibrated input-to-present latency require further validation. Markdown anchor navigation, nested-fence tool editing, attachment-import cancellation and rich formatted editing are not implemented. Core logic is separated from Linux platform code; other OS backends are future work.
+Completed gap work covers Markdown heading navigation, nested-fence tool editing, attachment-import cancellation, editor hover/autoscroll and portable scratch preferences. Release checks include fault injection, upgrade and relocation from the initial package, real clipboard and drag/drop producers, fractional-scale protocol/buffer checks, stock niri routing, and a fully discovered 10,000-note library with compositor presentation feedback. See the validation record for input-method and screen-reader interoperability and the limits of isolated desktop testing. Source editing plus preview remains the selected implementation; rich formatted editing and other OS backends are future work.
 
 ## Agreed direction and proposed defaults
 
@@ -160,14 +160,14 @@ Proposed performance targets, to be calibrated against a recorded reference mach
 - 95th-percentile input-to-frame latency below 33 ms with a 1 MiB document.
 - A 10,000-note library remains interactive while discovery and search indexing run in the background.
 
-These are acceptance targets, not current measurements. Record startup, RSS, idle CPU and editor latency before expanding features. Larger documents may use a simplified preview/highlighting mode, but must never be silently truncated on save.
+These remain reference targets, with current observations in [validation notes](docs/validation.md). Small-library RSS is below 150 MiB; the fully loaded 10,001-note/1 MiB stress case uses more memory and is reported separately. Compositor presentation feedback measures input delivery to a virtual output, not physical keyboard-to-display latency. Larger documents may use a simplified preview/highlighting mode, but must never be silently truncated on save.
 
 ## Scope boundaries and remaining choices
 
 Version one excludes built-in cloud sync, collaboration, mobile clients, plugins, code execution, PDF editing and encryption management. Ordinary folders remain compatible with the user's backup and sync tools, with conflicts handled as external edits. Windows/macOS implementations and an X11 backend are later work; keeping interfaces portable does not make the first build cross-platform.
 
-The main open product choice is source editing versus formatted editing. The current sequence assumes source plus preview. A formatted editor adds source-to-display mapping, syntax hiding, image/block selection and lossless edits to the same source model; if selected, it must be included in editor milestones and acceptance checks rather than appended as superficial styling.
+The implemented editing model is source plus preview. A later product decision can add formatted editing. A formatted editor adds source-to-display mapping, syntax hiding, image/block selection and lossless edits to the same source model; if selected, it must be included in editor milestones and acceptance checks rather than appended as superficial styling.
 
 Other implementation choices have explicit decision points: Markdown and Unicode libraries in milestone 0, checkpoint timing after normal usage in milestone 3, and SQLite indexing only after search measurements. Do not introduce a general-purpose GUI framework or plugin system while building the first application.
 
-Further work should start with the outstanding release validation above and feedback from daily use. The Rummage reference checkout remains unchanged.
+Further work should start with daily-use feedback and the physical-desktop/human acceptance checks identified in the validation record. The Rummage reference checkout remains unchanged.

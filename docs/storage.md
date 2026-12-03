@@ -46,6 +46,8 @@ Autosave keeps the previous durable version at `.notaker/recovery/<id>-previous<
 
 Checksums detect accidental changes; they are not authentication. A checkpoint identical to the latest snapshot is omitted. The history panel compares the selected revision's body with current source, strips Markdown front matter for that comparison, and retains an Apply action to restore the selected body. Restore writes a new revision. No automatic history pruning is performed.
 
+A process terminated during a temporary-file write can leave an unreferenced hidden temporary sibling (or an attachment `.importing` file). It does not replace the last durable note or publish a partial attachment. These leftovers are ignored on reopening and can be removed manually after confirming no import/save is running.
+
 Data typed after the last completed save may be lost if the process or machine terminates. The autosave interval is a bounded recovery window, not a promise to persist every keystroke.
 
 ## External edits and conflicts
@@ -58,7 +60,7 @@ If a file is removed externally, its open buffer is retained. Ctrl+S saves a new
 
 ## Attachments and relative links
 
-Clipboard images are stored as image files; pasted files retain their original bytes. Each import receives a UUID directory, preventing filename collisions. File imports use filesystem copying rather than loading the entire file into application memory. The note receives a percent-encoded relative Markdown link only after the attachment is durable. Imported files are retained if a subsequent note save fails.
+Clipboard images are stored as image files; pasted files retain their original bytes. Each import receives a UUID directory, preventing filename collisions. File imports copy in 64 KiB chunks rather than loading the entire file into application memory. Clipboard byte imports use the same publication path. Both accept cancellation before and between chunks and immediately before publication; cancellation removes the temporary file and its empty import directory. The source file is never modified. After atomic publication has begun, a simultaneous cancellation may complete successfully. Completed attachments from an earlier file in a multi-file paste remain available if a later file is cancelled. Copying holds no library identity lock, so unrelated discovery and saves can continue. The note receives a percent-encoded relative Markdown link only after the attachment is durable. Imported files are retained if a subsequent note save fails.
 
 Moving a note updates incoming and outgoing Markdown link destinations using MD4C source ranges. Inline links, image links, and referenced link definitions are supported; text in code fences and remote URLs are not rewritten. Escaped or multiline destinations that MD4C cannot map back to exact source ranges, and entity-encoded local destinations, are rejected before modification. Rewrite such destinations as percent-encoded URLs before moving the note.
 
@@ -68,6 +70,10 @@ Trash moves a note into `.notaker/trash/<document-id>-<uuid>/` with a JSON manif
 
 ## Settings and backup boundaries
 
-`ui.json` records light/dark preference, window sizes and the last scratch entry path. `theme.json` contains user colour overrides. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
+`ui.json` records light/dark preference, window sizes and the last scratch entry path, relative to the library root. The app accepts older absolute scratch preferences and resolves their Journal-relative suffix after a library move; the next settings write stores the relative form. Moving the complete library preserves scratch identity, note links, attachment bytes and revision history. Cancelling an import into a new draft can leave an empty journal entry, but never inserts links to incomplete files. `theme.json` contains user colour overrides. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
 
 Do not back up only visible `.md` files if history, source-file identity, attachments, or recovery matter. A normal complete folder backup is sufficient. Built-in cloud synchronization, encryption, and multi-writer merging are outside the current implementation.
+
+## Fault and format verification
+
+The `storage_faults` test exercises deterministic mid-copy cancellation, partial attachment writes using a file-size resource limit, permission-denied note replacement, preservation of file permissions, and a writer terminated inside a temporary-file write. The resource-limit case is a short-write/EFBIG surrogate, not a claim to simulate every full-disk or hardware failure. It also relocates an entire library and verifies note identities, ordinary file content, relative attachments, revision checksums, subsequent writes, and reopening. Unsupported/malformed manifests are checked for rejection without filesystem changes; version 1 extension fields remain untouched. The `document_storage` test covers concurrent discovery/saves and interrupted move recovery.

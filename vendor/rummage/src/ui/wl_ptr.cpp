@@ -1,6 +1,11 @@
 #include "rummage/ui/wl_ptr.hpp"
 
 namespace rummage::ui {
+void destroy(wp_presentation* value) noexcept { wp_presentation_destroy(value); }
+
+void destroy(struct wp_presentation_feedback* value) noexcept {
+    wp_presentation_feedback_destroy(value);
+}
 
 void destroy(zwp_text_input_manager_v3* value) noexcept {
     zwp_text_input_manager_v3_destroy(value);

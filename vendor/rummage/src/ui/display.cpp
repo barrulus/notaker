@@ -107,7 +107,17 @@ void Display::on_global(void* data, wl_registry* registry, std::uint32_t name,
     auto& self = *static_cast<Display*>(data);
     const std::string_view iface{interface};
 
-    if (iface == wl_compositor_interface.name) {
+    if (iface == wp_presentation_interface.name) {
+        self.presentation_.reset(
+            bind<wp_presentation>(registry, name, wp_presentation_interface, version, 1));
+        static constexpr wp_presentation_listener listener{
+            .clock_id =
+                [](void* data, wp_presentation*, std::uint32_t clock) {
+                    static_cast<Display*>(data)->presentation_clock_ = static_cast<int>(clock);
+                },
+        };
+        wp_presentation_add_listener(self.presentation_.get(), &listener, &self);
+    } else if (iface == wl_compositor_interface.name) {
         self.compositor_.reset(bind<wl_compositor>(registry, name, wl_compositor_interface, version,
                                                    kCompositorVersion));
     } else if (iface == xdg_wm_base_interface.name) {

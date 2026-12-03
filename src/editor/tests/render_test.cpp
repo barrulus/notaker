@@ -54,6 +54,83 @@ int main(int argc, char** argv) {
         e.select(0, 6);
         e.key({.keysym = XKB_KEY_Right});
         require(e.cursor == 0, "RTL selection collapses to visual right");
+        e.pointer({.kind = ui::PointerEvent::Kind::release});
+        d->reset("int main() {}");
+        e.select(0, 0);
+        e.diagnostics = {{4, 8, "Function is missing documentation", "DOC001"},
+                         {d->size(), d->size(), "Expected newline at end of file", "EOF001"}};
+        draw();
+        const auto prefix =
+            fonts.layout_uncached("int", e.font_size, 1, ui::Typeface::monospace).width;
+        e.pointer({.kind = ui::PointerEvent::Kind::press,
+                   .x = 58 + prefix - 1,
+                   .y = 12,
+                   .button = ui::PointerButton::left,
+                   .click_count = 2});
+        require(e.selected() == "int",
+                "Double click selects last glyph's word, not following space");
+        e.pointer({.kind = ui::PointerEvent::Kind::release});
+        const auto token_x =
+            58 + fonts.layout_uncached("int ma", e.font_size, 1, ui::Typeface::monospace).width;
+        const auto hovered = e.diagnostics_at(token_x, 12);
+        require(hovered.size() == 1 && hovered.front().code == "DOC001",
+                "Diagnostic hover uses exact shaped token range");
+        require(e.diagnostics_at(58, 12).empty() && e.diagnostics_at(token_x, 50).empty(),
+                "Diagnostic hover excludes neighbouring tokens and rows");
+        const auto end_x =
+            58 + fonts.layout_uncached(d->text(), e.font_size, 1, ui::Typeface::monospace).width;
+        require(e.diagnostics_at(end_x, 12).size() == 1,
+                "Zero-width end-of-file diagnostic has a hover target");
+        e.pointer({.kind = ui::PointerEvent::Kind::motion, .x = token_x, .y = 12});
+        draw();  // Exercise the wrapped tooltip renderer, including a severity and code.
+        glFinish();
+        rusage hover_before{}, hover_after{};
+        getrusage(RUSAGE_SELF, &hover_before);
+        e.diagnostics.front().message.assign(1024 * 1024, 'x');
+        require(diagnostic_tooltip_text(e.diagnostics.front()).size() <= 4096,
+                "Long diagnostic input is bounded before shaping");
+        draw();
+        glFinish();
+        getrusage(RUSAGE_SELF, &hover_after);
+        require(hover_after.ru_maxrss - hover_before.ru_maxrss < 64 * 1024,
+                "Long diagnostic hover does not allocate hundreds of MiB");
+        e.pointer({.kind = ui::PointerEvent::Kind::leave});
+        e.diagnostics.clear();
+        std::string scrolling;
+        for (int i = 0; i < 200; ++i)
+            scrolling += "A selectable line\n";
+        d->reset(scrolling);
+        e.select(0, 0);
+        draw();
+        e.pointer({.kind = ui::PointerEvent::Kind::press,
+                   .x = 58,
+                   .y = 12,
+                   .button = ui::PointerButton::left});
+        e.pointer({.kind = ui::PointerEvent::Kind::motion, .x = 120, .y = 540});
+        const auto first_scroll = e.scroll;
+        const auto first_cursor = e.cursor;
+        require(e.needs_autoscroll(), "Pointer outside editor requests timed autoscroll");
+        for (int i = 0; i < 12; ++i)
+            e.autoscroll(.016F);
+        require(e.scroll > first_scroll && e.cursor > first_cursor && e.anchor == 0,
+                "Stationary outside pointer continues scrolling and extending selection");
+        e.pointer({.kind = ui::PointerEvent::Kind::release, .button = ui::PointerButton::left});
+        const auto released_scroll = e.scroll;
+        require(!e.needs_autoscroll() && !e.autoscroll(.016F) && e.scroll == released_scroll,
+                "Mouse release stops timed autoscroll");
+        e.select(d->size(), d->size());
+        draw();
+        e.pointer({.kind = ui::PointerEvent::Kind::press,
+                   .x = 120,
+                   .y = 470,
+                   .button = ui::PointerButton::left});
+        e.pointer({.kind = ui::PointerEvent::Kind::motion, .x = 120, .y = -40});
+        const auto bottom_scroll = e.scroll;
+        for (int i = 0; i < 12; ++i)
+            e.autoscroll(.016F);
+        require(e.scroll < bottom_scroll, "Stationary pointer above editor scrolls upward");
+        e.pointer({.kind = ui::PointerEvent::Kind::release, .button = ui::PointerButton::left});
+        e.scroll = 0;
         d->reset(
             "# Editor verification\n\nJournal entries stay in ordinary Markdown.\n\nMixed text: "
             "abc אבג xyz — مرحبا\nCombining: á   Emoji: 👩‍💻\n\n```cpp\nint "

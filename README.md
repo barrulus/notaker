@@ -29,7 +29,7 @@ The default library is `~/Documents/NoTaker`. Launches for the same library shar
 cmake --install build --prefix ~/.local
 ```
 
-For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C, nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. Ruff, clang-format and language servers are optional external tools.
+For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C (including its md4c-html development library), nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. Ruff, clang-format and language servers are optional external tools.
 
 ## Using the application
 
@@ -54,15 +54,18 @@ For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland
 | Revision history | Ctrl+H |
 | Reload from disk | Ctrl+R |
 | Paste as a labelled code block | Ctrl+Shift+V |
+| Cancel an attachment import | Escape |
 | Light/dark theme | Ctrl+T |
 | Text size | Ctrl+plus / Ctrl+minus |
 | Help | F1 |
 
-The editor supports selection, copy/cut/paste, grouped undo/redo, indentation, wrapping, Unicode grapheme navigation, bidirectional text and input-method composition. Source text is authoritative; preview does not reserialize the document. Image and file clipboard payloads become attachments with relative Markdown links. PNG and JPEG are displayed in preview. Dropping local files imports them without modifying the originals.
+The editor supports selection, drag autoscroll, copy/cut/paste, grouped undo/redo, indentation, wrapping, Unicode grapheme and word navigation, bidirectional text and input-method composition. Source text is authoritative; preview does not reserialize the document. Image and file clipboard payloads become attachments with relative Markdown links. PNG and JPEG are displayed in preview. Dropping local files imports them without modifying the originals. Imports show progress and can be cancelled with Escape or Cancel import; completed files remain linked and partial copies are removed.
 
-Formatting opens a change preview. Apply accepts it as one undoable edit. Diagnostics jump to their source positions. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
+Preview follows heading fragments within a note and across local notes, including percent-encoded Unicode headings. Repeated headings receive numeric suffixes. Home/End, Page Up/Down and arrow keys scroll preview.
 
-Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The New button starts another journal entry. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. See [storage and recovery](docs/storage.md).
+Formatting opens a change preview. Apply accepts it as one undoable edit. Checks and formatting also work inside fenced blocks nested in lists and quotes, preserving the surrounding Markdown. Diagnostics jump to their source positions and show details on hover. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
+
+Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The New button starts another journal entry. Scratch preferences use a library-relative path, so moving the complete library preserves the last entry; older absolute-path preferences migrate automatically. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. See [storage and recovery](docs/storage.md).
 
 ## Compositor rules
 
@@ -100,7 +103,7 @@ Omitted roles retain their baseline values. The file reloads when changed; inval
 
 [PLAN.md](PLAN.md) records the architecture, milestones and acceptance criteria. The modules isolate storage, documents and tools from the native platform. [THIRD_PARTY.md](THIRD_PARTY.md) records Rummage provenance and dependencies; vendored source retains its original license.
 
-The tests cover document operations, Unicode editing, storage/recovery/conflicts, Markdown source mapping, subprocess limits and cancellation, and language-server framing/coordinates. Native render checks and isolated compositor tests live in `src/platform/tests` and `tests`. See [validation results and screenshots](docs/validation.md) for measured behavior and remaining desktop checks.
+The tests cover document operations, Unicode editing, storage/recovery/conflicts, Markdown source mapping, subprocess limits and cancellation, and language-server framing/coordinates. Native render checks and isolated compositor tests live in `src/platform/tests` and `tests`. See [validation results and screenshots](docs/validation.md) for reproducible desktop, upgrade, fault and performance checks. The optional `nix develop .#desktop-validation` shell adds independent clipboard, compositor, input-method and accessibility clients for testing; they are not application dependencies.
 
 ```sh
 cmake -S . -B build-asan -G Ninja -DNOTAKER_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug

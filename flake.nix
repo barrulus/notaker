@@ -30,11 +30,22 @@
           packages = with pkgs; [ cmake ninja pkg-config gcc clang-tools gdb python3 weston grim wtype wl-clipboard ruff ];
           buildInputs = dependencies pkgs;
           dontUseCmakeConfigure = true;
-          FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+          FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts-cjk-sans ]; };
           shellHook = ''
             export __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json"
             export LIBGL_DRIVERS_PATH="${pkgs.mesa}/lib/dri"
           '';
+        };
+        desktop-validation = pkgs.mkShell {
+          inputsFrom = [ self.devShells.${system}.default ];
+          packages = with pkgs; [
+            dbus at-spi2-core orca foot niri
+            (ibus-with-plugins.override { plugins = [ ibus-engines.libpinyin ]; })
+          ];
+          FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts-cjk-sans ]; };
+          NOTAKER_TEST_IBUS = "${pkgs.ibus-with-plugins.override { plugins = [ pkgs.ibus-engines.libpinyin ]; }}";
+          NOTAKER_TEST_ATSPI = "${pkgs.at-spi2-core}";
+          dontUseCmakeConfigure = true;
         };
       });
     };

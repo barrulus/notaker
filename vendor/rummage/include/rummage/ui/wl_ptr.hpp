@@ -6,6 +6,7 @@
 
 #include "cursor-shape-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
@@ -21,6 +22,8 @@ namespace rummage::ui {
 // translation units would give that type internal linkage (an ODR hazard).
 void destroy(zwp_text_input_manager_v3*) noexcept;
 void destroy(zwp_text_input_v3*) noexcept;
+void destroy(wp_presentation*) noexcept;
+void destroy(struct wp_presentation_feedback*) noexcept;
 void destroy(wl_display* display) noexcept;
 void destroy(wl_registry* registry) noexcept;
 void destroy(wl_compositor* compositor) noexcept;

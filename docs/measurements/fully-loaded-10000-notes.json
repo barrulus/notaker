@@ -1,0 +1,25 @@
+{
+  "scope": "Private headless Umbriel, llvmpipe; input delivery to compositor presentation, not physical display latency",
+  "notes": 10001,
+  "editor_bytes_before": 1048576,
+  "adoption_ms": 40905.691805999595,
+  "warm_library_ready_ms": 388.07382800041523,
+  "loaded_RSS_KiB": 164556,
+  "idle_seconds": 5.000733056000172,
+  "idle_CPU_seconds": 0.0,
+  "idle_CPU_percent_one_core": 0.0,
+  "input_samples": 100,
+  "discarded": 0,
+  "input_to_present_ms_median": 16.3541935,
+  "input_to_present_ms_p95": 17.522455,
+  "input_to_present_ms_max": 24.495973,
+  "presentation_flags": [
+    0
+  ],
+  "search_ms": 6.443366,
+  "search_matches": 10000,
+  "targets": {
+    "p95_below_33ms": true,
+    "idle_CPU_below_1_percent": true
+  }
+}

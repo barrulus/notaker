@@ -9,6 +9,74 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 namespace notaker {
+namespace {
+bool space_at(std::string_view text, std::size_t at) {
+    if (at >= text.size())
+        return false;
+    auto cp = static_cast<unsigned char>(text[at++]);
+    std::uint32_t scalar = cp;
+    unsigned remaining = 0;
+    if (cp >= 0xf0) {
+        scalar = cp & 7U;
+        remaining = 3;
+    } else if (cp >= 0xe0) {
+        scalar = cp & 15U;
+        remaining = 2;
+    } else if (cp >= 0xc0) {
+        scalar = cp & 31U;
+        remaining = 1;
+    }
+    while (remaining > 0 && at < text.size()) {
+        scalar = (scalar << 6U) | (static_cast<unsigned char>(text[at++]) & 63U);
+        --remaining;
+    }
+    return (scalar >= 9 && scalar <= 13) || scalar == 0x20 || scalar == 0x85 || scalar == 0xa0 ||
+           scalar == 0x1680 || (scalar >= 0x2000 && scalar <= 0x200a) || scalar == 0x2028 ||
+           scalar == 0x2029 || scalar == 0x202f || scalar == 0x205f || scalar == 0x3000;
+}
+}  // namespace
+
+std::string diagnostic_tooltip_text(const Diagnostic& diagnostic) {
+    constexpr std::size_t maximum_bytes = 4096;
+    constexpr std::string_view omission = "\n… additional diagnostic text omitted";
+    const auto payload_limit = maximum_bytes - omission.size();
+    std::string text;
+    text.reserve(maximum_bytes);
+    bool truncated = false;
+    auto append = [&](std::string_view part) {
+        if (truncated)
+            return;
+        const auto count = std::min(part.size(), payload_limit - text.size());
+        text.append(part.substr(0, count));
+        truncated = count < part.size();
+    };
+    append(diagnostic.severity == Diagnostic::Severity::error     ? "Error"
+           : diagnostic.severity == Diagnostic::Severity::warning ? "Warning"
+                                                                  : "Information");
+    if (!diagnostic.code.empty()) {
+        append(" [");
+        append(diagnostic.code);
+        append("]");
+    }
+    append(": ");
+    append(diagnostic.message);
+    // Clipping can end inside one UTF-8 scalar. Discard at most its partial bytes,
+    // then drop the trailing grapheme so even an arbitrarily long combining/ZWJ
+    // sequence is never displayed as a partial cluster. Index only this bounded text.
+    if (truncated) {
+        for (int i = 0; i < 3 && !Document::valid_utf8(text) && !text.empty(); ++i)
+            text.pop_back();
+    }
+    if (!Document::valid_utf8(text))
+        return "Diagnostic contains invalid UTF-8 text";
+    if (truncated) {
+        const Document bounded(text);
+        text.resize(bounded.previous_grapheme(text.size()));
+        text += omission;
+    }
+    return text;
+}
+
 Palette Palette::light() {
     return {.background = ui::Color::rgb(0xf9f7f2),
             .panel = ui::Color::rgb(0xeeece5),
@@ -295,6 +363,11 @@ void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
                     r.fill_rect({text_x() + segment.left, y + font_size + 3,
                                  std::max(2.F, segment.right - segment.left), 2},
                                 p.error);
+        for (const auto& d : diagnostics)
+            if (d.begin == d.end)
+                for (const auto& stop : row.stops)
+                    if (stop.byte == d.begin)
+                        r.fill_rect({text_x() + stop.x - 2, y + font_size + 3, 5, 2}, p.error);
         if (i == row_at(cursor)) {
             const float x = text_x() + caret_x(i);
             caret_bounds_ = {x, y, 2, line_height()};
@@ -326,6 +399,64 @@ void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
     }
     r.accessible(accessible_node(), rect);
     r.pop_clip();
+    if (pointer_position_ && !dragging_) {
+        const auto [x, y] = *pointer_position_;
+        const auto matches = diagnostics_at(x, y);
+        if (!matches.empty()) {
+            const float box_width = std::min(520.F, rect.width - 16);
+            const float size = 12, step = 18;
+            std::vector<std::string> lines;
+            const auto max_lines =
+                static_cast<std::size_t>(std::max(1.F, (rect.height - 32) / step));
+            bool truncated = false;
+            for (const auto& d : matches) {
+                if (lines.size() >= max_lines) {
+                    truncated = true;
+                    break;
+                }
+                const auto message = diagnostic_tooltip_text(d);
+                Document wrapped(message);
+                std::size_t begin = 0;
+                for (std::size_t end = 0; end < message.size();) {
+                    const auto next = wrapped.next_grapheme(end);
+                    const auto candidate = std::string_view(message).substr(begin, next - begin);
+                    if (message[end] == '\n' ||
+                        (end > begin &&
+                         r.fonts().layout_uncached(candidate, size, r.scale()).width / r.scale() >
+                             box_width - 20)) {
+                        lines.push_back(message.substr(begin, end - begin));
+                        begin = message[end] == '\n' ? next : end;
+                        if (lines.size() >= max_lines) {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    end = next;
+                }
+                if (truncated)
+                    break;
+                if (begin < message.size())
+                    lines.push_back(message.substr(begin));
+            }
+            if (truncated && !lines.empty())
+                lines.back() = "… additional diagnostic text omitted";
+            if (!lines.empty() && box_width > 24) {
+                const float box_height = static_cast<float>(lines.size()) * step + 16;
+                const float left = std::clamp(x, rect.x + 8, rect.right() - box_width - 8);
+                float top = y + line_height();
+                if (top + box_height > rect.bottom() - 8)
+                    top = std::max(rect.y + 8, y - box_height - 8);
+                r.draw_box({left, top, box_width, box_height}, {.fill = p.raised,
+                                                                .radius = ui::Corners::all(5),
+                                                                .border_width = 1,
+                                                                .border = p.muted});
+                for (const auto& line : lines) {
+                    r.draw_text(line, left + 10, top + 8, size, p.text, box_width - 20);
+                    top += step;
+                }
+            }
+        }
+    }
 }
 
 rummage::core::AccessibleNode Editor::accessible_node() {
@@ -498,6 +629,11 @@ std::size_t Editor::hit(float x, float y) {
 }
 
 bool Editor::pointer(const ui::PointerEvent& e) {
+    if (e.kind == ui::PointerEvent::Kind::leave) {
+        pointer_position_.reset();
+        return true;
+    }
+    pointer_position_ = {{e.x, e.y}};
     rebuild();
     if (e.kind == ui::PointerEvent::Kind::scroll) {
         scroll = std::clamp(
@@ -515,21 +651,31 @@ bool Editor::pointer(const ui::PointerEvent& e) {
                                                    : document->size());
         } else if (e.click_count == 2) {
             const auto s = document->text();
-            auto a = cursor, b = cursor;
-            while (a > 0 && !std::isspace(static_cast<unsigned char>(s[a - 1])))
+            auto clicked = cursor;
+            // hit() returns a caret edge. Word selection needs the character under
+            // the pointer, including the right half of a word's final glyph.
+            for (const auto& segment : shape_row(row_at(cursor)).segments)
+                if (e.x >= text_x() + segment.left && e.x < text_x() + segment.right) {
+                    clicked = segment.begin;
+                    break;
+                }
+            if (clicked == s.size() && clicked > 0)
+                clicked = document->previous_grapheme(clicked);
+            auto a = clicked, b = clicked;
+            const bool whitespace = space_at(s, clicked);
+            while (a > 0 && space_at(s, document->previous_grapheme(a)) == whitespace)
                 a = document->previous_grapheme(a);
-            while (b < s.size() && !std::isspace(static_cast<unsigned char>(s[b])))
+            while (b < s.size() && space_at(s, b) == whitespace)
                 b = document->next_grapheme(b);
             select(a, b);
         }
         return true;
     }
     if (e.kind == ui::PointerEvent::Kind::motion && dragging_) {
-        if (e.y < bounds_.y)
-            scroll = std::max(0.F, scroll - line_height());
-        if (e.y > bounds_.bottom())
-            scroll += line_height();
-        move(hit(e.x, e.y), true);
+        if (needs_autoscroll())
+            autoscroll(.016F);
+        else
+            move(hit(e.x, e.y), true);
         return true;
     }
     if (e.kind == ui::PointerEvent::Kind::release) {
@@ -537,6 +683,59 @@ bool Editor::pointer(const ui::PointerEvent& e) {
         return true;
     }
     return false;
+}
+
+bool Editor::needs_autoscroll() const {
+    return dragging_ && pointer_position_ && bounds_.height > 16 &&
+           (pointer_position_->second < bounds_.y || pointer_position_->second > bounds_.bottom());
+}
+
+bool Editor::autoscroll(float elapsed_seconds) {
+    if (!needs_autoscroll() || !std::isfinite(elapsed_seconds) || elapsed_seconds <= 0)
+        return false;
+    rebuild();
+    const auto [x, y] = *pointer_position_;
+    const float outside = y < bounds_.y ? y - bounds_.y : y - bounds_.bottom();
+    const float speed = std::copysign(std::clamp(std::abs(outside) * 8, 80.F, 1200.F), outside);
+    const auto previous = scroll;
+    scroll = std::clamp(
+        scroll + speed * std::min(elapsed_seconds, .1F), 0.F,
+        std::max(0.F, static_cast<float>(rows_.size()) * line_height() - bounds_.height + 16));
+    const auto old_cursor = cursor;
+    cursor = boundary(hit(x, std::clamp(y, bounds_.y + 8, bounds_.bottom() - 8)));
+    document->break_undo_group();
+    preedit_.clear();
+    preferred_x_.reset();
+    reveal_caret_ = false;
+    return scroll != previous || cursor != old_cursor;
+}
+
+std::vector<Diagnostic> Editor::diagnostics_at(float x, float y) {
+    std::vector<Diagnostic> result;
+    if (x < text_x() - 3 || x > bounds_.right() || y < bounds_.y || y >= bounds_.bottom())
+        return result;
+    rebuild();
+    const float row_y = y - bounds_.y - 8 + scroll;
+    if (row_y < 0)
+        return result;
+    const auto row_index = static_cast<std::size_t>(row_y / line_height());
+    if (row_index >= rows_.size())
+        return result;
+    auto& row = shape_row(row_index);
+    for (const auto& diagnostic : diagnostics) {
+        bool matched = false;
+        for (const auto& segment : row.segments)
+            if (segment.begin < diagnostic.end && segment.end > diagnostic.begin &&
+                x >= text_x() + segment.left && x <= text_x() + segment.right)
+                matched = true;
+        if (diagnostic.begin == diagnostic.end && diagnostic.begin <= document->size())
+            for (const auto& stop : row.stops)
+                if (stop.byte == diagnostic.begin && std::abs(x - text_x() - stop.x) <= 4)
+                    matched = true;
+        if (matched)
+            result.push_back(diagnostic);
+    }
+    return result;
 }
 
 ui::TextInputState Editor::input_state() const {
@@ -637,14 +836,14 @@ bool Editor::key(const ui::KeyEvent& e) {
     auto word = [&](bool forward) {
         auto at = cursor;
         if (forward) {
-            while (at < s.size() && !std::isspace(static_cast<unsigned char>(s[at])))
+            while (at < s.size() && !space_at(s, at))
                 at = document->next_grapheme(at);
-            while (at < s.size() && std::isspace(static_cast<unsigned char>(s[at])))
+            while (at < s.size() && space_at(s, at))
                 at = document->next_grapheme(at);
         } else {
-            while (at > 0 && std::isspace(static_cast<unsigned char>(s[at - 1])))
+            while (at > 0 && space_at(s, document->previous_grapheme(at)))
                 at = document->previous_grapheme(at);
-            while (at > 0 && !std::isspace(static_cast<unsigned char>(s[at - 1])))
+            while (at > 0 && !space_at(s, document->previous_grapheme(at)))
                 at = document->previous_grapheme(at);
         }
         return at;

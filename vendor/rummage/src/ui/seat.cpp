@@ -163,6 +163,7 @@ Seat::Seat(Display& display)
 }
 
 Seat::~Seat() {
+    lifetime_.reset();
     xcursor_.reset();
     cursor_device_.reset();
     pointer_.reset();
@@ -430,6 +431,7 @@ void Seat::on_keyboard_enter(void* data, wl_keyboard* /*keyboard*/, std::uint32_
                              wl_surface* surface, wl_array* /*keys*/) {
     auto& self = *static_cast<Seat*>(data);
     self.keyboard_surface_ = surface;
+    ++self.focus_epoch_;
     if (self.focus_handler_)
         self.focus_handler_(surface);
 }
@@ -439,6 +441,7 @@ void Seat::on_keyboard_leave(void* data, wl_keyboard* /*keyboard*/, std::uint32_
     auto& self = *static_cast<Seat*>(data);
     self.disarm_repeat();
     self.keyboard_surface_ = nullptr;
+    ++self.focus_epoch_;
     if (self.focus_handler_)
         self.focus_handler_(nullptr);
     if (self.compose_state_) {
@@ -448,6 +451,7 @@ void Seat::on_keyboard_leave(void* data, wl_keyboard* /*keyboard*/, std::uint32_
 
 void Seat::forget_surface(wl_surface* surface) {
     if (keyboard_surface_ == surface) {
+        ++focus_epoch_;
         keyboard_surface_ = nullptr;
         disarm_repeat();
         if (compose_state_)
@@ -466,17 +470,24 @@ void Seat::forget_surface(wl_surface* surface) {
     }
 }
 
-void Seat::on_key(void* data, wl_keyboard* /*keyboard*/, std::uint32_t serial,
-                  std::uint32_t /*time*/, std::uint32_t key, std::uint32_t state) {
+void Seat::on_key(void* data, wl_keyboard* /*keyboard*/, std::uint32_t serial, std::uint32_t time,
+                  std::uint32_t key, std::uint32_t state) {
     auto& self = *static_cast<Seat*>(data);
     if (!self.state_) {
         return;
     }
     const xkb_keycode_t keycode = key + kEvdevOffset;
+    self.key_time_ = time;
     if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
         if (keycode == self.repeat_key_) {
             self.disarm_repeat();
         }
+        self.deliver_key(KeyEvent{.keysym = xkb_state_key_get_one_sym(self.state_.get(), keycode),
+                                  .text = {},
+                                  .modifiers = self.current_modifiers(),
+                                  .pressed = false,
+                                  .keycode = keycode,
+                                  .time_ms = time});
         return;
     }
     self.input_serial_ = serial;
@@ -514,7 +525,9 @@ void Seat::press(xkb_keycode_t keycode, bool repeat) {
     KeyEvent event{.keysym = xkb_state_key_get_one_sym(state_.get(), keycode),
                    .text = {},
                    .modifiers = current_modifiers(),
-                   .repeat = repeat};
+                   .repeat = repeat,
+                   .keycode = keycode,
+                   .time_ms = key_time_};
 
     if (compose_state_ && !repeat) {
         xkb_compose_state_feed(compose_state_.get(), event.keysym);
@@ -541,9 +554,26 @@ void Seat::press(xkb_keycode_t keycode, bool repeat) {
         (static_cast<unsigned char>(event.text[0]) < 0x20U || event.text[0] == '\x7f')) {
         event.text.clear();
     }
-    if (key_handler_) {
+    deliver_key(std::move(event));
+}
+
+void Seat::deliver_key(KeyEvent event) {
+    auto next = [this, alive = std::weak_ptr{lifetime_}, epoch = focus_epoch_,
+                 identity = text_state_.identity, event]() {
+        if (alive.expired() || epoch != focus_epoch_ || !event.pressed || !key_handler_)
+            return;
+        if (event.input_edit && identity != text_state_.identity)
+            return;
+        input_method_change_ = event.input_edit.has_value();
         key_handler_(event);
-    }
+        if (event.input_edit && !text_stalled_)
+            update_text_input();
+        input_method_change_ = false;
+    };
+    if (key_filter_)
+        key_filter_(event, std::move(next));
+    else
+        next();
 }
 
 void Seat::update_text_input() {
@@ -644,12 +674,7 @@ void Seat::on_text_done(void* data, zwp_text_input_v3*, std::uint32_t serial) {
     self.composing_ = !edit.preedit.empty();
     if (self.composing_)
         self.disarm_repeat();
-    self.input_method_change_ = true;
-    if (self.key_handler_)
-        self.key_handler_(KeyEvent{.text = {}, .input_edit = std::move(edit)});
-    if (!self.text_stalled_)
-        self.update_text_input();
-    self.input_method_change_ = false;
+    self.deliver_key(KeyEvent{.text = {}, .input_edit = std::move(edit)});
 }
 
 void Seat::arm_repeat(xkb_keycode_t keycode) {

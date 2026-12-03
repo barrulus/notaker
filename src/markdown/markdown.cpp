@@ -2,15 +2,68 @@
 #include <cctype>
 #include <limits>
 #include <map>
+#include <md4c-html.h>
 #include <md4c.h>
 #include <notaker/markdown.hpp>
 #include <stdexcept>
+#include <utf8proc.h>
 #include <utility>
 
 namespace notaker {
 namespace {
+// MD4C's public companion renderer supplies the complete HTML entity table.
+// Only parser-recognized entity tokens enter this helper, never document HTML;
+// its fixed paragraph wrapper is discarded and its text escapes decoded once.
+std::string entity(std::string_view token) {
+    std::string rendered;
+    const auto output = [](const char* text, MD_SIZE size, void* data) {
+        static_cast<std::string*>(data)->append(text, size);
+    };
+    if (md_html(token.data(), static_cast<MD_SIZE>(token.size()), output, &rendered, MD_FLAG_NOHTML,
+                0) != 0 ||
+        !rendered.starts_with("<p>") || !rendered.ends_with("</p>\n"))
+        return std::string(token);
+    const auto text = std::string_view(rendered).substr(3, rendered.size() - 8);
+    std::string decoded;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto remaining = text.substr(i);
+        if (remaining.starts_with("&amp;")) {
+            decoded += '&';
+            i += 5;
+        } else if (remaining.starts_with("&lt;")) {
+            decoded += '<';
+            i += 4;
+        } else if (remaining.starts_with("&gt;")) {
+            decoded += '>';
+            i += 4;
+        } else if (remaining.starts_with("&quot;")) {
+            decoded += '\"';
+            i += 6;
+        } else {
+            decoded += text[i];
+            ++i;
+        }
+    }
+    return decoded;
+}
+
 std::string attribute(const MD_ATTRIBUTE& a) {
-    return a.text ? std::string(a.text, a.size) : std::string{};
+    if (!a.text)
+        return {};
+    if (!a.substr_types || !a.substr_offsets)
+        return std::string(a.text, a.size);
+    std::string result;
+    for (std::size_t i = 0; a.substr_offsets[i] < a.size; ++i) {
+        const auto text = std::string_view(a.text + a.substr_offsets[i],
+                                           a.substr_offsets[i + 1] - a.substr_offsets[i]);
+        if (a.substr_types[i] == MD_TEXT_ENTITY)
+            result += entity(text);
+        else if (a.substr_types[i] == MD_TEXT_NULLCHAR)
+            result += "\xef\xbf\xbd";
+        else
+            result += text;
+    }
+    return result;
 }
 
 std::string language_name(std::string_view s) {
@@ -41,7 +94,7 @@ struct Parser {
     std::size_t active{std::numeric_limits<std::size_t>::max()};
 
     void block(BlockKind kind, unsigned level = 0) {
-        doc.blocks.push_back({kind, level, {}, {}, {}});
+        doc.blocks.push_back({kind, level, {}, {}, {}, {}});
         active = doc.blocks.size() - 1;
     }
 
@@ -190,6 +243,8 @@ int text_callback(MD_TEXTTYPE kind, const MD_CHAR* text, MD_SIZE size, void* use
     auto& p = *static_cast<Parser*>(user);
     if (kind == MD_TEXT_NULLCHAR)
         p.append("\xef\xbf\xbd");
+    else if (kind == MD_TEXT_ENTITY)
+        p.append(entity(std::string_view(text, size)));
     else if (kind == MD_TEXT_BR)
         p.append("\n");
     else if (kind == MD_TEXT_SOFTBR)
@@ -234,145 +289,389 @@ FenceMark fence_mark(std::string_view line) {
 }
 }  // namespace
 
+namespace {
+struct FenceCandidate {
+    std::size_t line{}, marker{};
+    FenceMark mark;
+    std::string prefix;
+    bool list_marker{};
+};
+
+// Candidate recognition is intentionally permissive. MD4C alone decides which
+// lines open blocks; this scan only locates their delimiters in the source.
+std::optional<FenceCandidate> candidate(const Line& line, std::size_t index) {
+    std::size_t i = 0;
+    std::string prefix;
+    bool list_marker = false;
+    while (i < line.text.size()) {
+        const auto c = line.text[i];
+        if (c == ' ' || c == '\t' || c == '>') {
+            prefix += c;
+            ++i;
+        } else if ((c == '-' || c == '+' || c == '*') && i + 1 < line.text.size() &&
+                   (line.text[i + 1] == ' ' || line.text[i + 1] == '\t')) {
+            list_marker = true;
+            prefix += ' ';
+            ++i;
+        } else if (c >= '0' && c <= '9') {
+            auto end = i;
+            while (end < line.text.size() && line.text[end] >= '0' && line.text[end] <= '9')
+                ++end;
+            if (end - i > 9 || end + 1 >= line.text.size() ||
+                (line.text[end] != '.' && line.text[end] != ')') ||
+                (line.text[end + 1] != ' ' && line.text[end + 1] != '\t'))
+                return {};
+            list_marker = true;
+            prefix.append(end + 1 - i, ' ');
+            i = end + 1;
+        } else {
+            break;
+        }
+    }
+    auto mark = fence_mark(line.text.substr(i));
+    if (!mark.mark)
+        return {};
+    return FenceCandidate{index, line.begin + i, mark, std::move(prefix), list_marker};
+}
+
+struct CodeChunk {
+    std::string text;
+    std::optional<std::size_t> offset;
+};
+
+struct ParsedFence {
+    char marker{};
+    std::string language;
+    bool innermost_quote{};
+    std::optional<std::size_t> info;
+    std::size_t preceding{}, lists{}, quotes{};
+    std::vector<std::vector<CodeChunk>> lines;
+    std::vector<CodeChunk> pending;
+};
+
+std::optional<std::size_t> pointer_offset(std::string_view source, const char* ptr,
+                                          std::size_t size = 0) {
+    const auto p = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto base = reinterpret_cast<std::uintptr_t>(source.data());
+    if (p < base || p >= base + source.size() || size > base + source.size() - p)
+        return {};
+    return p - base;
+}
+
+std::size_t column(std::string_view text, std::size_t end) {
+    std::size_t col = 0;
+    for (std::size_t i = 0; i < end; ++i)
+        col += text[i] == '\t' ? 4 - col % 4 : 1;
+    return col;
+}
+
+// Map expanded indentation back to the original spaces/tab. A tab can cover
+// several normalized bytes; each of those bytes maps to the original tab.
+std::size_t whitespace_start(const Line& line, std::size_t end, std::size_t width) {
+    if (!width)
+        return end;
+    auto start = end;
+    while (start > line.begin &&
+           (line.text[start - line.begin - 1] == ' ' || line.text[start - line.begin - 1] == '\t'))
+        --start;
+    const auto end_column = column(line.text, end - line.begin);
+    const auto target = end_column > width ? end_column - width : 0;
+    auto col = column(line.text, start - line.begin);
+    while (start < end) {
+        const auto next = col + (line.text[start - line.begin] == '\t' ? 4 - col % 4 : 1);
+        if (next > target)
+            break;
+        col = next;
+        ++start;
+    }
+    return start;
+}
+}  // namespace
+
 std::vector<CodeFence> code_fences(std::string_view source) {
-    struct MarkedLine {
-        Line line;
-        FenceMark mark;
+    if (source.size() > std::numeric_limits<MD_SIZE>::max())
+        return {};
+    std::vector<Line> lines;
+    std::vector<FenceCandidate> candidates;
+    for (std::size_t at = 0; at < source.size();) {
+        const auto line = line_at(source, at);
+        if (auto c = candidate(line, lines.size()))
+            candidates.push_back(std::move(*c));
+        lines.push_back(line);
+        at = line.next;
+    }
+    auto source_line = [&](std::size_t offset) {
+        const auto it = std::upper_bound(
+            lines.begin(), lines.end(), offset,
+            [](std::size_t value, const Line& line) { return value < line.begin; });
+        return it == lines.begin() ? std::size_t{0}
+                                   : static_cast<std::size_t>(it - lines.begin() - 1);
     };
 
-    std::vector<MarkedLine> marked;
-    for (std::size_t at = 0; at < source.size();) {
-        auto line = line_at(source, at);
-        at = line.next;
-        auto mark = fence_mark(line.text);
-        if (mark.mark)
-            marked.push_back({line, mark});
-    }
-    std::vector<CodeFence> result;
-    // Reverse skyline of eligible closing lengths: an earlier closer dominates
-    // later closers of equal or shorter length. This avoids rescanning the whole
-    // remaining document for every fence-like line in an unfinished code block.
-    std::map<std::size_t, std::size_t> backticks, tildes;
-    for (std::size_t n = marked.size(); n > 0; --n) {
-        const auto index = n - 1;
-        const auto& entry = marked[index];
-        const auto& mark = entry.mark;
-        auto& closers = mark.mark == '`' ? backticks : tildes;
-        if (mark.mark != '`' || mark.info.find('`') == mark.info.npos) {
-            CodeFence fence{language_name(mark.info),
-                            entry.line.begin,
-                            entry.line.next,
-                            source.size(),
-                            source.size(),
-                            static_cast<unsigned>(mark.indent),
-                            false};
-            if (auto closing = closers.lower_bound(mark.length); closing != closers.end()) {
-                const auto& line = marked[closing->second].line;
-                fence.content_end = line.begin;
-                fence.close_end = line.next;
-                fence.closed = true;
-            }
-            result.push_back(std::move(fence));
-        }
-        if (mark.info.find_first_not_of(" \t") == mark.info.npos) {
-            closers.erase(closers.begin(), closers.upper_bound(mark.length));
-            closers[mark.length] = index;
-        }
-    }
-    std::reverse(result.begin(), result.end());
-
-    // The scanner supplies exact editable ranges. MD4C decides whether these are
-    // actual top-level code blocks, excluding fence-like lines inside lists,
-    // block quotes and other code blocks.
-    struct Validation {
+    struct Collector {
         std::string_view source;
-        std::vector<CodeFence>* candidates;
-        std::vector<bool> accepted;
-        unsigned containers{};
-        bool code{};
+        std::vector<ParsedFence> fences;
+        std::optional<ParsedFence> active;
+        std::size_t cursor{}, lists{}, quotes{};
+        std::vector<MD_BLOCKTYPE> containers;
 
-        bool accept(const char* ptr, bool opening = false) {
-            const auto address = reinterpret_cast<std::uintptr_t>(ptr);
-            const auto base = reinterpret_cast<std::uintptr_t>(source.data());
-            if (address < base || address >= base + source.size())
-                return false;
-            const auto offset = address - base;
-            const auto found = std::upper_bound(
-                candidates->begin(), candidates->end(), offset,
-                [opening](std::size_t value, const CodeFence& fence) {
-                    return value < (opening ? fence.open_begin : fence.content_begin);
-                });
-            if (found == candidates->begin())
-                return true;
-            const auto candidate = std::prev(found);
-            const auto index = static_cast<std::size_t>(candidate - candidates->begin());
-            const auto& f = *candidate;
-            if (opening) {
-                if (offset >= f.open_begin && offset < f.content_begin)
-                    accepted[index] = true;
-            } else {
-                auto expected = f.content_begin;
-                while (expected < f.content_end) {
-                    const auto line = line_at(source, expected);
-                    if (line.text.find_first_not_of(" \t") != line.text.npos)
-                        break;
-                    expected = line.next;
-                }
-                std::size_t skip = 0;
-                while (skip < f.indent && expected + skip < f.content_end &&
-                       source[expected + skip] == ' ')
-                    ++skip;
-                if (offset == expected + skip)
-                    accepted[index] = true;
-            }
-            return true;
+        void seen(const char* ptr, std::size_t size) {
+            if (const auto at = pointer_offset(source, ptr, size))
+                cursor = std::max(cursor, *at + size);
         }
-    } validation{source, &result, std::vector<bool>(result.size())};
+    } collector{source, {}, {}, 0, 0, 0, {}};
 
     MD_PARSER parser{};
-    parser.flags = MD_FLAG_NOHTML;
-    parser.enter_block = [](MD_BLOCKTYPE type, void* detail, void* data) {
-        auto& v = *static_cast<Validation*>(data);
+    parser.flags = MD_FLAG_TABLES | MD_FLAG_TASKLISTS | MD_FLAG_STRIKETHROUGH |
+                   MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_NOHTML;
+    parser.enter_block = [](MD_BLOCKTYPE type, void* detail, void* user) {
+        auto& c = *static_cast<Collector*>(user);
+        if (type == MD_BLOCK_UL || type == MD_BLOCK_OL)
+            ++c.lists;
+        if (type == MD_BLOCK_QUOTE)
+            ++c.quotes;
         if (type == MD_BLOCK_UL || type == MD_BLOCK_OL || type == MD_BLOCK_QUOTE)
-            ++v.containers;
+            c.containers.push_back(type);
         if (type == MD_BLOCK_CODE) {
             const auto& d = *static_cast<MD_BLOCK_CODE_DETAIL*>(detail);
-            v.code = v.containers == 0 && d.fence_char != 0;
-            if (v.code && d.info.text && v.accept(d.info.text, true))
-                v.code = false;
+            if (d.fence_char)
+                c.active =
+                    ParsedFence{d.fence_char,
+                                language_name(attribute(d.lang)),
+                                !c.containers.empty() && c.containers.back() == MD_BLOCK_QUOTE,
+                                pointer_offset(c.source, d.info.text),
+                                c.cursor,
+                                c.lists,
+                                c.quotes,
+                                {},
+                                {}};
         }
         return 0;
     };
-    parser.leave_block = [](MD_BLOCKTYPE type, void*, void* data) {
-        auto& v = *static_cast<Validation*>(data);
+    parser.leave_block = [](MD_BLOCKTYPE type, void*, void* user) {
+        auto& c = *static_cast<Collector*>(user);
+        if (type == MD_BLOCK_CODE && c.active) {
+            if (!c.active->pending.empty())
+                c.active->lines.push_back(std::move(c.active->pending));
+            c.fences.push_back(std::move(*c.active));
+            c.active.reset();
+        }
+        if (type == MD_BLOCK_UL || type == MD_BLOCK_OL)
+            --c.lists;
+        if (type == MD_BLOCK_QUOTE)
+            --c.quotes;
         if (type == MD_BLOCK_UL || type == MD_BLOCK_OL || type == MD_BLOCK_QUOTE)
-            --v.containers;
-        if (type == MD_BLOCK_CODE)
-            v.code = false;
+            c.containers.pop_back();
         return 0;
     };
     parser.enter_span = [](MD_SPANTYPE, void*, void*) { return 0; };
     parser.leave_span = [](MD_SPANTYPE, void*, void*) { return 0; };
-    parser.text = [](MD_TEXTTYPE, const MD_CHAR* ptr, MD_SIZE, void* data) {
-        auto& v = *static_cast<Validation*>(data);
-        if (v.code && v.accept(ptr))
-            v.code = false;
+    parser.text = [](MD_TEXTTYPE type, const char* text, MD_SIZE size, void* user) {
+        auto& c = *static_cast<Collector*>(user);
+        if (c.active) {
+            std::string_view chunk(text, size);
+            if (type == MD_TEXT_NULLCHAR) {
+                c.active->pending.push_back({"\xef\xbf\xbd", pointer_offset(c.source, text)});
+            } else {
+                while (!chunk.empty()) {
+                    const auto eol = chunk.find('\n');
+                    const auto length = eol == chunk.npos ? chunk.size() : eol;
+                    if (length)
+                        c.active->pending.push_back(
+                            {std::string(chunk.substr(0, length)),
+                             pointer_offset(c.source, chunk.data(), length)});
+                    if (eol == chunk.npos)
+                        break;
+                    c.active->lines.push_back(std::move(c.active->pending));
+                    c.active->pending.clear();
+                    chunk.remove_prefix(length + 1);
+                }
+            }
+        }
+        c.seen(text, size);
         return 0;
     };
-    if (source.size() > std::numeric_limits<MD_SIZE>::max() ||
-        md_parse(source.data(), static_cast<MD_SIZE>(source.size()), &parser, &validation) != 0)
+    if (md_parse(source.data(), static_cast<MD_SIZE>(source.size()), &parser, &collector) != 0)
         return {};
-    std::vector<CodeFence> valid;
-    for (std::size_t i = 0; i < result.size(); ++i)
-        if (validation.accepted[i])
-            valid.push_back(std::move(result[i]));
-    return valid;
+
+    // Source-backed callbacks identify the opener even when the first several
+    // lines are empty. Info-less empty fences use the parser's document order.
+    std::vector<std::optional<std::size_t>> openings;
+    for (const auto& parsed : collector.fences) {
+        auto opening = parsed.info ? std::optional(source_line(*parsed.info)) : std::nullopt;
+        for (std::size_t n = 0; !opening && n < parsed.lines.size(); ++n)
+            for (const auto& chunk : parsed.lines[n])
+                if (chunk.offset) {
+                    const auto line = source_line(*chunk.offset);
+                    if (line > n)
+                        opening = line - n - 1;
+                    break;
+                }
+        openings.push_back(opening);
+    }
+    const auto quote_indentation = [](std::string_view prefix) {
+        std::vector<std::size_t> positions;
+        std::size_t indent = 0;
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            if (prefix[i] == '>') {
+                positions.push_back(indent);
+                if (i + 1 < prefix.size() && prefix[i + 1] == ' ')
+                    ++i;
+            } else
+                indent += prefix[i] == '\t' ? 4 - indent % 4 : 1;
+        }
+        return positions;
+    };
+    std::vector<CodeFence> result;
+    std::size_t cursor = 0;
+    for (std::size_t f = 0; f < collector.fences.size(); ++f) {
+        const auto& parsed = collector.fences[f];
+        auto it = candidates.end();
+        if (openings[f]) {
+            it = std::lower_bound(
+                candidates.begin(), candidates.end(), *openings[f],
+                [](const FenceCandidate& c, std::size_t line) { return c.line < line; });
+            if (it == candidates.end() || it->line != *openings[f])
+                continue;
+        } else {
+            it = std::lower_bound(candidates.begin(), candidates.end(),
+                                  std::max(cursor, parsed.preceding),
+                                  [&](const FenceCandidate& c, std::size_t offset) {
+                                      return lines[c.line].begin < offset;
+                                  });
+            while (it != candidates.end()) {
+                const auto quotes =
+                    static_cast<std::size_t>(std::count(it->prefix.begin(), it->prefix.end(), '>'));
+                const bool wrong_container =
+                    quotes != parsed.quotes || (!parsed.lists && it->list_marker) ||
+                    (!parsed.lists && !parsed.quotes && column(it->prefix, it->prefix.size()) > 3);
+                if (!wrong_container && it->mark.mark == parsed.marker &&
+                    (it->mark.mark != '`' || it->mark.info.find('`') == it->mark.info.npos))
+                    break;
+                ++it;
+            }
+            if (it == candidates.end())
+                continue;
+        }
+        const auto& opening = *it;
+        const auto& first = lines[opening.line];
+        const auto end_line = opening.line + 1 + parsed.lines.size();
+        if (end_line > lines.size())
+            continue;
+        CodeFence fence;
+        fence.language = parsed.language;
+        fence.source_verified = openings[f].has_value();
+        fence.open_begin = first.begin;
+        fence.content_begin = first.next;
+        fence.content_end = end_line < lines.size() ? lines[end_line].begin : source.size();
+        fence.close_end = fence.content_end;
+        fence.continuation_prefix = opening.prefix;
+        // After the innermost quote marker MD4C retains extra opener spaces as
+        // code indentation. New payload lines need only the quote's optional
+        // separator, not that extra indentation (especially for empty fences).
+        if (parsed.innermost_quote) {
+            const auto quote = fence.continuation_prefix.rfind('>');
+            if (quote != std::string::npos) {
+                fence.continuation_prefix.resize(quote + 1);
+                fence.continuation_prefix += ' ';
+            }
+        }
+        fence.indent = static_cast<unsigned>(opening.prefix.size());
+        if (first.end > first.begin && source[first.end - 1] == '\r')
+            fence.newline = "\r\n";
+        const auto closing = std::lower_bound(
+            candidates.begin(), candidates.end(), end_line,
+            [](const FenceCandidate& c, std::size_t line) { return c.line < line; });
+        const bool another_opening = f + 1 < openings.size() && openings[f + 1] == end_line;
+        bool matching_quotes = true;
+        if (closing != candidates.end()) {
+            const auto opened = quote_indentation(opening.prefix);
+            const auto ended = quote_indentation(closing->prefix);
+            matching_quotes = ended.size() <= opened.size();
+            for (std::size_t q = 0; matching_quotes && parsed.lists && q < ended.size(); ++q)
+                matching_quotes = ended[q] >= opened[q];
+        }
+        if (!another_opening && matching_quotes && closing != candidates.end() &&
+            closing->line == end_line && !closing->list_marker &&
+            closing->mark.mark == opening.mark.mark &&
+            closing->mark.length >= opening.mark.length &&
+            closing->mark.info.find_first_not_of(" \t") == closing->mark.info.npos) {
+            fence.closed = true;
+            fence.close_end = lines[end_line].next;
+        }
+        fence.original_content = std::string(
+            source.substr(fence.content_begin, fence.content_end - fence.content_begin));
+        for (std::size_t n = 0; n < parsed.lines.size(); ++n) {
+            const auto& raw = lines[opening.line + 1 + n];
+            const auto& chunks = parsed.lines[n];
+            std::size_t synthetic = 0, prefix_end = raw.begin;
+            for (const auto& chunk : chunks) {
+                if (chunk.offset) {
+                    prefix_end = whitespace_start(raw, *chunk.offset, synthetic);
+                    break;
+                }
+                synthetic += chunk.text.size();
+            }
+            const bool raw_text = std::any_of(chunks.begin(), chunks.end(), [](const CodeChunk& c) {
+                return c.offset.has_value();
+            });
+            std::string prefix = raw_text
+                                     ? std::string(source.substr(raw.begin, prefix_end - raw.begin))
+                                     : fence.continuation_prefix;
+            // A container boundary can split a tab. Preserve its structural
+            // columns as spaces before adding the formatter's code indentation.
+            if (raw_text && synthetic) {
+                const auto first_source =
+                    std::find_if(chunks.begin(), chunks.end(),
+                                 [](const CodeChunk& c) { return c.offset.has_value(); });
+                const auto payload_column = column(raw.text, *first_source->offset - raw.begin);
+                const auto prefix_column = column(raw.text, prefix_end - raw.begin);
+                if (payload_column >= synthetic && payload_column - synthetic > prefix_column)
+                    prefix.append(payload_column - synthetic - prefix_column, ' ');
+            }
+            fence.line_prefixes.push_back(std::move(prefix));
+            std::size_t synthetic_source = prefix_end;
+            for (const auto& chunk : chunks) {
+                const auto begin = fence.text.size();
+                fence.text += chunk.text;
+                if (chunk.offset) {
+                    const bool linear =
+                        source.substr(*chunk.offset, chunk.text.size()) == chunk.text;
+                    fence.source_ranges.push_back(
+                        {begin, fence.text.size(), *chunk.offset, linear});
+                } else {
+                    for (std::size_t j = 0; j < chunk.text.size(); ++j) {
+                        fence.source_ranges.push_back(
+                            {begin + j, begin + j + 1, synthetic_source, false});
+                        if (synthetic_source < raw.begin + raw.text.size() &&
+                            source[synthetic_source] == '\t') {
+                            const auto width =
+                                4 - column(raw.text, synthetic_source - raw.begin) % 4;
+                            const auto count = std::min(width, chunk.text.size() - j);
+                            fence.source_ranges.back().end = begin + j + count;
+                            j += count - 1;
+                        }
+                        if (synthetic_source < raw.begin + raw.text.size())
+                            ++synthetic_source;
+                    }
+                }
+            }
+            const auto newline_at = raw.begin + raw.text.size();
+            fence.source_ranges.push_back(
+                {fence.text.size(), fence.text.size() + 1, newline_at, false});
+            fence.text += '\n';
+        }
+        cursor = fence.close_end;
+        result.push_back(std::move(fence));
+    }
+    return result;
 }
 
 std::optional<CodeFence> code_fence_at(std::string_view source, std::size_t byte) {
     for (auto& fence : code_fences(source))
         if (byte >= fence.open_begin &&
-            (byte < fence.close_end || (!fence.closed && byte == fence.close_end)))
+            (byte < fence.close_end ||
+             (!fence.closed && fence.close_end == source.size() && byte == fence.close_end)))
             return fence;
     return std::nullopt;
 }
@@ -380,47 +679,105 @@ std::optional<CodeFence> code_fence_at(std::string_view source, std::size_t byte
 std::string fence_text(std::string_view source, const CodeFence& fence) {
     if (fence.content_end > source.size() || fence.content_begin > fence.content_end)
         return {};
-    std::string out;
-    for (auto at = fence.content_begin; at < fence.content_end;) {
-        auto line = line_at(source, at);
-        std::size_t skip = 0;
-        while (skip < fence.indent && skip < line.text.size() && line.text[skip] == ' ')
-            ++skip;
-        out.append(source.substr(at + skip, std::min(line.next, fence.content_end) - at - skip));
-        at = line.next;
-    }
-    return out;
+    return fence.text;
 }
 
 std::size_t fence_source_offset(std::string_view source, const CodeFence& fence,
                                 std::size_t offset) {
     if (fence.content_end > source.size() || fence.content_begin > fence.content_end)
         return source.size();
-    for (auto at = fence.content_begin; at < fence.content_end;) {
-        auto line = line_at(source, at);
-        std::size_t skip = 0;
-        while (skip < fence.indent && skip < line.text.size() && line.text[skip] == ' ')
-            ++skip;
-        const auto length = std::min(line.next, fence.content_end) - at - skip;
-        if (offset < length)
-            return at + skip + offset;
-        offset -= length;
-        at = line.next;
-    }
-    return fence.content_end;
+    const auto it = std::upper_bound(
+        fence.source_ranges.begin(), fence.source_ranges.end(), offset,
+        [](std::size_t byte, const CodeSourceRange& range) { return byte < range.end; });
+    if (it == fence.source_ranges.end())
+        return fence.content_end;
+    return std::min(source.size(), it->source_begin + (it->linear ? offset - it->begin : 0));
 }
 
 std::string fence_replacement(const CodeFence& fence, std::string_view formatted) {
+    // Preserve even unusual quote spacing, tabs, CRLF and an absent final LF
+    // when the tool reports no change.
+    if (formatted == fence.text)
+        return fence.original_content;
+    if (!fence.source_verified)
+        throw std::runtime_error(
+            "Cannot safely replace an empty unlabelled code fence; add a language label first");
     std::string out;
+    std::size_t index = 0;
     for (std::size_t at = 0; at < formatted.size();) {
-        auto line = line_at(formatted, at);
-        out.append(fence.indent, ' ');
-        out.append(formatted.substr(at, line.next - at));
+        const auto line = line_at(formatted, at);
+        out += index < fence.line_prefixes.size() ? fence.line_prefixes[index]
+                                                  : fence.continuation_prefix;
+        out += line.text;
+        out += fence.newline;
         at = line.next;
+        ++index;
     }
-    if (!out.empty() && out.back() != '\n')
-        out.push_back('\n');
     return out;
+}
+
+std::string heading_anchor(std::string_view text) {
+    std::string out;
+    bool separator = false;
+    for (std::size_t at = 0; at < text.size();) {
+        utf8proc_int32_t cp;
+        const auto length =
+            utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(text.data() + at),
+                             static_cast<utf8proc_ssize_t>(text.size() - at), &cp);
+        if (length <= 0) {
+            ++at;
+            continue;
+        }
+        at += static_cast<std::size_t>(length);
+        const auto category = utf8proc_category(cp);
+        if (category == UTF8PROC_CATEGORY_ZS || category == UTF8PROC_CATEGORY_ZL ||
+            category == UTF8PROC_CATEGORY_ZP || cp == '\t' || cp == '\n' || cp == '\r') {
+            separator = !out.empty();
+            continue;
+        }
+        const bool word = (category >= UTF8PROC_CATEGORY_LU && category <= UTF8PROC_CATEGORY_NO);
+        if (!word && cp != '-' && cp != '_')
+            continue;
+        if (separator)
+            out += '-';
+        separator = false;
+        utf8proc_uint8_t bytes[4];
+        const auto count = utf8proc_encode_char(utf8proc_tolower(cp), bytes);
+        if (count > 0)
+            out.append(reinterpret_cast<const char*>(bytes), static_cast<std::size_t>(count));
+    }
+    return out.empty() ? "section" : out;
+}
+
+std::optional<std::size_t> find_heading(const MarkdownDocument& document,
+                                        std::string_view fragment) {
+    if (fragment.starts_with('#'))
+        fragment.remove_prefix(1);
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    };
+    std::string decoded;
+    for (std::size_t i = 0; i < fragment.size(); ++i) {
+        if (fragment[i] == '%') {
+            if (i + 2 >= fragment.size() || hex(fragment[i + 1]) < 0 || hex(fragment[i + 2]) < 0)
+                return {};
+            decoded += static_cast<char>((hex(fragment[i + 1]) << 4) | hex(fragment[i + 2]));
+            i += 2;
+        } else
+            decoded += fragment[i];
+    }
+    if (decoded.empty())
+        return {};
+    for (std::size_t i = 0; i < document.blocks.size(); ++i)
+        if (document.blocks[i].kind == BlockKind::heading && document.blocks[i].id == decoded)
+            return i;
+    return {};
 }
 
 std::string fenced_code(std::string_view code, std::string_view language) {
@@ -456,6 +813,20 @@ MarkdownDocument parse_markdown(std::string_view source) {
     parser.text = text_callback;
     if (md_parse(source.data(), static_cast<MD_SIZE>(source.size()), &parser, &p) != 0)
         throw std::runtime_error("Markdown parser failed");
+    std::map<std::string, unsigned> ids;
+    for (auto& block : p.doc.blocks) {
+        if (block.kind != BlockKind::heading)
+            continue;
+        const auto base = heading_anchor(block.text);
+        const auto found = ids.find(base);
+        unsigned suffix = found == ids.end() ? 0 : found->second;
+        auto id = suffix ? base + "-" + std::to_string(suffix) : base;
+        while (ids.contains(id))
+            id = base + "-" + std::to_string(++suffix);
+        ids.emplace(id, 1);
+        ids[base] = suffix + 1;
+        block.id = std::move(id);
+    }
     p.doc.fences = code_fences(source);
     return std::move(p.doc);
 }

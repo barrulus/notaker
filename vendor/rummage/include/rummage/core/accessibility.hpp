@@ -75,4 +75,31 @@ inline int text_character_offset(std::string_view text, std::size_t bytes) {
             ++count;
     return count;
 }
+
+struct AccessibleTextChange {
+    std::size_t byte_offset{};
+    std::string_view removed, inserted;
+};
+
+// AT-SPI changes must start/end at Unicode scalar boundaries, including when
+// two different scalars share leading or trailing UTF-8 bytes.
+inline AccessibleTextChange text_change(std::string_view before, std::string_view after) {
+    const auto continuation = [](unsigned char c) { return (c & 0xc0U) == 0x80U; };
+    std::size_t first = 0;
+    while (first < before.size() && first < after.size() && before[first] == after[first])
+        ++first;
+    while (first && ((first < before.size() && continuation(before[first])) ||
+                     (first < after.size() && continuation(after[first]))))
+        --first;
+    auto old_end = before.size(), new_end = after.size();
+    while (old_end > first && new_end > first && before[old_end - 1] == after[new_end - 1]) {
+        --old_end;
+        --new_end;
+    }
+    while (old_end < before.size() && continuation(before[old_end])) {
+        ++old_end;
+        ++new_end;
+    }
+    return {first, before.substr(first, old_end - first), after.substr(first, new_end - first)};
+}
 }  // namespace rummage::core

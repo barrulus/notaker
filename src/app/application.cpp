@@ -55,6 +55,17 @@ bool inside(ui::Rect r, float x, float y) {
     return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
 }
 
+void trace_event(nlohmann::json event) {
+    const char* path = std::getenv("NOTAKER_TRACE_PRESENTATION");
+    if (!path || !*path)
+        return;
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    event["monotonic_ns"] = static_cast<std::uint64_t>(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+    std::ofstream out(path, std::ios::app);
+    out << event.dump() << '\n';
+}
+
 std::string read_file(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
     if (!f)
@@ -107,6 +118,11 @@ std::string decode_uri(std::string s) {
     return out;
 }
 
+bool markdown_path(const fs::path& path) {
+    const auto extension = lower(path.extension().string());
+    return path.empty() || extension == ".md" || extension == ".markdown";
+}
+
 std::string language_for(const fs::path& path) {
     auto e = path.extension().string();
     if (e == ".py")
@@ -115,6 +131,31 @@ std::string language_for(const fs::path& path) {
         return "c";
     if (e == ".cpp" || e == ".cc" || e == ".hpp" || e == ".h")
         return "cpp";
+    return {};
+}
+
+fs::path scratch_location(const fs::path& root, const std::string& stored) {
+    if (stored.empty())
+        return {};
+    const auto path = fs::path(stored).lexically_normal();
+    auto relative = path.is_absolute() ? path.lexically_relative(root) : path;
+    if (!relative.empty() && *relative.begin() == "Journal")
+        return (root / relative).lexically_normal();
+    // Early builds stored an absolute path. Recover its Journal-relative suffix
+    // after moving the whole library, without opening files outside this library.
+    if (path.is_absolute()) {
+        for (auto component = path.begin(); component != path.end(); ++component) {
+            if (*component != "Journal")
+                continue;
+            fs::path suffix;
+            for (auto part = component; part != path.end(); ++part)
+                suffix /= *part;
+            const auto candidate = root / suffix;
+            std::error_code error;
+            if (fs::is_regular_file(candidate, error))
+                return candidate;
+        }
+    }
     return {};
 }
 
@@ -174,6 +215,8 @@ struct Session {
     std::vector<Diagnostic> diagnostics;
     std::string recreate_source;
     bool recreate_empty{};
+    bool importing{};
+    std::stop_source import_cancel;
 
     bool dirty() const { return document->version() != saved; }
 };
@@ -233,6 +276,10 @@ struct View {
     std::uint64_t preview_requested = ~std::uint64_t{0}, preview_layout_version = ~std::uint64_t{0};
     float preview_width{}, preview_scale{}, preview_height{};
     std::vector<PreviewPiece> preview_pieces;
+    std::vector<float> preview_block_y;
+    std::optional<std::string> pending_anchor;
+    std::uint64_t navigation_generation{};
+    EventLoop::SourceId drag_timer{};
 };
 
 // A per-library Unix socket forwards launch requests; the library lock remains authoritative.
@@ -477,7 +524,7 @@ public:
             auto config =
                 nlohmann::json::parse(read_file(library_.root() / ".notaker" / "ui.json"));
             light_ = config.value("light", false);
-            scratch_path_ = config.value("scratch", "");
+            scratch_path_ = scratch_location(library_.root(), config.value("scratch", "")).string();
             main_width_ = std::clamp(config.value("main_width", 1180), 760, 4096);
             main_height_ = std::clamp(config.value("main_height", 780), 460, 2160);
             scratch_width_ = std::clamp(config.value("scratch_width", 480), 320, 1600);
@@ -538,13 +585,23 @@ public:
                 }
             });
         }
+        seat_.set_key_filter([this](const ui::KeyEvent& e, std::function<void()> next) {
+            if (e.pressed && !e.modifiers.ctrl && !e.modifiers.alt &&
+                (!e.text.empty() || e.input_edit))
+                if (auto* v = view_for(seat_.keyboard_surface()))
+                    v->window->trace_input();
+            accessibility_.dispatch_key(e, std::move(next));
+        });
         seat_.set_key_handler([this](const ui::KeyEvent& e) {
             if (auto* v = view_for(seat_.keyboard_surface()))
                 key(*v, e);
         });
         seat_.set_pointer_handler([this](const ui::PointerEvent& e) {
             if (auto* v = view_for(seat_.pointer_surface()))
-                pointer(*v, e);
+                accessibility_.dispatch_action([this, v, e] {
+                    if (live(v))
+                        pointer(*v, e);
+                });
         });
         seat_.set_text_input_provider([this] {
             if (auto* v = view_for(seat_.keyboard_surface())) {
@@ -589,6 +646,8 @@ public:
 
     ~Application() {
         discovery_stop_.request_stop();
+        for (const auto& [key, session] : sessions_)
+            session->import_cancel.request_stop();
         for (auto& v : views_)
             v->tool_cancel.request_stop();
         if (theme_watch_ >= 0)
@@ -753,16 +812,22 @@ private:
         auto* ptr = &view;
         const auto query = view.query;
         const auto index = search_index_;
-        worker_.post([this, ptr, query, index] {
+        const auto started = Clock::now();
+        worker_.post([this, ptr, query, index, started] {
             const auto needle = lower(query);
             std::set<std::string> matches;
             for (const auto& [path, text] : *index)
                 if (text.find(needle) != std::string::npos)
                     matches.insert(path);
-            loop_.post([this, ptr, query, index, matches = std::move(matches)]() mutable {
+            loop_.post([this, ptr, query, index, started, matches = std::move(matches)]() mutable {
                 if (!live(ptr) || ptr->query != query || search_index_ != index)
                     return;
                 ptr->search_matches = std::move(matches);
+                trace_event(
+                    {{"event", "search_complete"},
+                     {"matches", ptr->search_matches.size()},
+                     {"elapsed_ms",
+                      std::chrono::duration<double, std::milli>(Clock::now() - started).count()}});
                 redraw();
             });
         });
@@ -861,6 +926,9 @@ private:
                     sync_library_watches(directories);
                     refreshing_ = false;
                     library_loaded_ = true;
+                    trace_event({{"event", "library_ready"},
+                                 {"notes", notes_.size()},
+                                 {"generation", generation}});
                     for (auto& view : views_)
                         if (view->awaiting_initial) {
                             view->awaiting_initial = false;
@@ -901,8 +969,12 @@ private:
     }
 
     void config() {
+        const auto relative_scratch =
+            scratch_path_.empty()
+                ? std::string{}
+                : fs::path(scratch_path_).lexically_relative(library_.root()).generic_string();
         nlohmann::json j{{"light", light_},
-                         {"scratch", scratch_path_},
+                         {"scratch", relative_scratch},
                          {"main_width", main_width_},
                          {"main_height", main_height_},
                          {"scratch_width", scratch_width_},
@@ -981,6 +1053,8 @@ private:
     }
 
     void attach(View& v, std::shared_ptr<Session> s) {
+        ++v.navigation_generation;
+        v.pending_anchor.reset();
         release_language_server(v);
         if (v.editor && v.session)
             v.positions[v.session.get()] = {v.editor->cursor, v.editor->anchor, v.editor->scroll};
@@ -1021,6 +1095,7 @@ private:
             v.editor->scroll = it->second.scroll;
         }
         v.editor->normalize_selection();
+        trace_event({{"event", "document_loaded"}, {"bytes", v.session->document->size()}});
         v.preview_version = v.preview_requested = v.preview_layout_version = ~std::uint64_t{0};
         v.preview_scroll = 0;
         v.panel_lines.clear();
@@ -1073,6 +1148,8 @@ private:
         v->window->set_draw_handler(
             [this, raw](ui::Renderer& r, const ui::Rect& rect) { draw(*raw, r, rect); });
         v->window->set_close_handler([this, raw] {
+            if (raw->session && raw->session->importing)
+                raw->session->import_cancel.request_stop();
             if (raw->scratch) {
                 scratch_width_ = raw->window->width();
                 scratch_height_ = raw->window->height();
@@ -1316,6 +1393,9 @@ private:
                 !views_.empty() &&
                 std::all_of(views_.begin(), views_.end(), [](const auto& v) { return v->closing; });
             if (all_closing) {
+                for (const auto& [key, session] : sessions_)
+                    if (session->importing)
+                        session->import_cancel.request_stop();
                 // Include detached drafts and notes with a previous failed save.
                 const auto sessions = sessions_;
                 for (const auto& [key, s] : sessions)
@@ -1336,6 +1416,8 @@ private:
                     (!v->session || (!v->session->dirty() && !v->session->saving &&
                                      !v->session->operation && !v->session->conflict))) {
                     release_language_server(*v);
+                    if (v->drag_timer)
+                        loop_.remove(v->drag_timer);
                     accessibility_.remove_window(v->scratch ? "scratch" : "main");
                     seat_.forget_surface(v->window->surface());
                     if (views_.size() == 1)
@@ -1870,9 +1952,33 @@ private:
         v.status = "Importing attachment…";
         s->saving = true;
         s->operation = true;
-        worker_.post([this, ptr, s, note, version, body, first, last, type, bytes]() mutable {
+        s->importing = true;
+        s->import_cancel = std::stop_source{};
+        const auto stop = s->import_cancel.get_token();
+        trace_event({{"event", "attachment_started"}});
+        redraw();
+        worker_.post([this, ptr, s, note, version, body, first, last, type, bytes, stop]() mutable {
             std::string insertion, error;
+            bool cancelled = false;
+            auto last_progress = Clock::now();
+            auto progress = [this, s, stop, last_progress](std::uint64_t copied,
+                                                           std::uint64_t total) mutable {
+                if (Clock::now() - last_progress < 100ms)
+                    return;
+                last_progress = Clock::now();
+                const auto percent = total ? static_cast<unsigned>(100.L * copied / total) : 0;
+                loop_.post([this, s, stop, percent] {
+                    if (!s->importing || stop.stop_requested())
+                        return;
+                    for (auto& view : views_)
+                        if (view->session == s)
+                            view->status = "Importing attachment… " + std::to_string(percent) + "%";
+                    redraw();
+                });
+            };
             try {
+                if (stop.stop_requested())
+                    throw CancelledError{};
                 if (note.path.empty())
                     note = library_.create_note(note.notebook, note.title, body);
                 if (type == "text/uri-list") {
@@ -1886,8 +1992,11 @@ private:
                         if (!uri.starts_with("file:///"))
                             throw std::runtime_error("Only local files can be imported");
                         const fs::path path = decode_uri(uri.substr(7));
-                        const auto relative = library_.import_attachment(note, path);
+                        const auto relative =
+                            library_.import_attachment(note, path, stop, progress);
                         auto name = path.filename().string();
+                        if (!Document::valid_utf8(name))
+                            name = "Attachment";
                         for (auto& c : name)
                             if (c == '[' || c == ']' || c == '\n' || c == '\r')
                                 c = '_';
@@ -1898,15 +2007,22 @@ private:
                     }
                 } else {
                     const auto relative = library_.import_bytes(
-                        note, type == "image/png" ? "pasted-image.png" : "pasted-image.jpg", bytes);
+                        note, type == "image/png" ? "pasted-image.png" : "pasted-image.jpg", bytes,
+                        stop, progress);
                     insertion = "![Pasted image](" + relative + ")\n";
                 }
+            } catch (const CancelledError&) {
+                cancelled = true;
             } catch (const std::exception& e) {
                 error = e.what();
             }
-            loop_.post([this, ptr, s, note, version, first, last, insertion, error] {
+            loop_.post([this, ptr, s, note, version, first, last, insertion, error, cancelled] {
                 s->saving = false;
                 s->operation = false;
+                s->importing = false;
+                trace_event({{"event", cancelled       ? "attachment_cancelled"
+                                       : error.empty() ? "attachment_imported"
+                                                       : "attachment_failed"}});
                 if (s->note.path.empty() && !note.path.empty()) {
                     s->note = note;
                     s->saved = version;
@@ -1928,7 +2044,11 @@ private:
                     save(s, "autosave");
                 }
                 if (live(ptr) && ptr->session == s)
-                    ptr->status = error.empty() ? "" : "Import failed: " + error;
+                    ptr->status =
+                        cancelled       ? (insertion.empty() ? "Import cancelled"
+                                                             : "Import cancelled; completed files kept")
+                        : error.empty() ? ""
+                                        : "Import failed: " + error;
                 if (!error.empty())
                     for (auto& view : views_)
                         if (view->session == s)
@@ -1968,7 +2088,8 @@ private:
             ptr->diagnostics_timer = 0;
             if (ptr->continuous && s->document->version() == version &&
                 (!language_for(s->note.path).empty() ||
-                 code_fence_at(s->document->text(), ptr->editor->cursor)))
+                 (markdown_path(s->note.path) &&
+                  code_fence_at(s->document->text(), ptr->editor->cursor))))
                 tool(*ptr, false, true);
         });
     }
@@ -1983,8 +2104,9 @@ private:
         auto s = v.session;
         auto source = s->document->text();
         auto version = s->document->version();
-        auto fence = code_fence_at(source, v.editor->cursor);
         std::string language = language_for(s->note.path), code = source;
+        auto fence = markdown_path(s->note.path) ? code_fence_at(source, v.editor->cursor)
+                                                 : std::optional<CodeFence>{};
         if (fence) {
             language = fence->language;
             code = fence_text(source, *fence);
@@ -2266,6 +2388,12 @@ private:
     }
 
     void key(View& v, const ui::KeyEvent& e) {
+        if (v.session && v.session->importing && e.keysym == XKB_KEY_Escape) {
+            v.session->import_cancel.request_stop();
+            v.status = "Cancelling import…";
+            redraw();
+            return;
+        }
         if (v.session && v.session->operation) {
             v.status = "Finishing document operation…";
             redraw();
@@ -2455,7 +2583,8 @@ private:
         if (ctrl &&
             (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X)) {
             auto text = v.editor->selected();
-            if (e.modifiers.alt && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
+            if (e.modifiers.alt && (sym == XKB_KEY_c || sym == XKB_KEY_C) &&
+                markdown_path(v.session->note.path)) {
                 const auto source = v.session->document->text();
                 if (const auto block = code_fence_at(source, v.editor->cursor))
                     text = fence_text(source, *block);
@@ -2478,14 +2607,59 @@ private:
             redraw();
             return;
         }
-        if (!v.preview && v.editor->key(e)) {
+        if (v.preview) {
+            bool scrolled = true;
+            if (sym == XKB_KEY_Home)
+                v.preview_scroll = 0;
+            else if (sym == XKB_KEY_End)
+                v.preview_scroll = v.preview_height;
+            else if (sym == XKB_KEY_Page_Down)
+                v.preview_scroll += v.editor_rect.height * .9F;
+            else if (sym == XKB_KEY_Page_Up)
+                v.preview_scroll -= v.editor_rect.height * .9F;
+            else if (sym == XKB_KEY_Down)
+                v.preview_scroll += 40;
+            else if (sym == XKB_KEY_Up)
+                v.preview_scroll -= 40;
+            else
+                scrolled = false;
+            if (scrolled) {
+                v.pending_anchor.reset();
+                redraw();
+            }
+        } else if (v.editor->key(e)) {
             seat_.update_text_input();
             redraw();
         }
     }
 
+    void schedule_autoscroll(View& v) {
+        if (v.drag_timer || !v.editor || !v.editor->needs_autoscroll())
+            return;
+        auto* ptr = &v;
+        v.drag_timer = loop_.add_timer(16ms, 16ms, [this, ptr] {
+            if (!live(ptr))
+                return;
+            if (ptr->preview || ptr->prompt || !ptr->editor || !ptr->editor->needs_autoscroll()) {
+                loop_.remove(ptr->drag_timer);
+                ptr->drag_timer = 0;
+                return;
+            }
+            if (ptr->editor->autoscroll(.016F)) {
+                ptr->window->request_redraw();
+                seat_.update_text_input();
+            }
+        });
+    }
+
     void pointer(View& v, const ui::PointerEvent& e) {
         seat_.set_cursor_scale(v.window->scale());
+        if (v.editor && !v.editor->dragging() &&
+            (v.prompt || v.preview || !inside(v.editor_rect, e.x, e.y) ||
+             e.kind == ui::PointerEvent::Kind::leave)) {
+            if (v.editor->pointer({.kind = ui::PointerEvent::Kind::leave}))
+                v.window->request_redraw();
+        }
         if (v.prompt) {
             v.prompt->pointer(e);
             redraw();
@@ -2525,6 +2699,7 @@ private:
             (e.kind == ui::PointerEvent::Kind::motion ||
              e.kind == ui::PointerEvent::Kind::release)) {
             v.editor->pointer(e);
+            schedule_autoscroll(v);
             seat_.update_text_input();
             redraw();
             return;
@@ -2543,6 +2718,7 @@ private:
                 redraw();
             } else if (!v.preview) {
                 v.editor->pointer(e);
+                schedule_autoscroll(v);
                 seat_.update_text_input();
                 redraw();
             }
@@ -2655,6 +2831,46 @@ private:
         y += h + 16;
     }
 
+    void follow_note_link(View& view, fs::path path, std::string fragment) {
+        auto* ptr = &view;
+        const auto generation = ++view.navigation_generation;
+        view.status = "Opening note…";
+        worker_.post(
+            [this, ptr, generation, path = std::move(path), fragment = std::move(fragment)] {
+                try {
+                    auto note = library_.load(path);
+                    loop_.post([this, ptr, generation, note = std::move(note), fragment] {
+                        if (!live(ptr) || ptr->navigation_generation != generation)
+                            return;
+                        View* destination = ptr;
+                        if (ptr->scratch && note.notebook != "Journal") {
+                            open(false);
+                            for (auto& main : views_)
+                                if (!main->scratch) {
+                                    destination = main.get();
+                                    break;
+                                }
+                            ptr->status = "Opened notebook note in the main window";
+                        }
+                        destination->notebook = note.notebook;
+                        select_note(*destination, note);
+                        destination->preview = true;
+                        if (!fragment.empty())
+                            destination->pending_anchor = fragment;
+                        redraw();
+                    });
+                } catch (const std::exception& error) {
+                    const auto message = std::string(error.what());
+                    loop_.post([this, ptr, generation, message] {
+                        if (live(ptr) && ptr->navigation_generation == generation) {
+                            ptr->status = "Cannot open note: " + message;
+                            redraw();
+                        }
+                    });
+                }
+            });
+    }
+
     void preview(View& v, ui::Renderer& r, ui::Rect bounds) {
         auto session = v.session;
         const auto version = session->document->version();
@@ -2698,8 +2914,10 @@ private:
         if (v.preview_layout_version != version || v.preview_width != available ||
             v.preview_scale != r.scale()) {
             v.preview_pieces.clear();
+            v.preview_block_y.clear();
             float y = 24;
             for (const auto& block : v.parsed.blocks) {
+                v.preview_block_y.push_back(y);
                 const bool code = block.kind == BlockKind::code;
                 const float size = block.kind == BlockKind::heading
                                        ? std::max(18.F, 32.F - static_cast<float>(block.level) * 3)
@@ -2834,6 +3052,24 @@ private:
             v.preview_width = available;
             v.preview_scale = r.scale();
             v.preview_layout_version = version;
+            trace_event({{"event", "preview_ready"}, {"blocks", v.parsed.blocks.size()}});
+        }
+        if (v.pending_anchor) {
+            const bool top = *v.pending_anchor == "#";
+            const auto heading = find_heading(v.parsed, *v.pending_anchor);
+            if (top) {
+                v.preview_scroll = 0;
+                v.status.clear();
+            } else if (heading && *heading < v.preview_block_y.size()) {
+                v.preview_scroll = std::max(0.F, v.preview_block_y[*heading] - 24);
+                v.status.clear();
+            } else {
+                v.status = "Heading not found: " + *v.pending_anchor;
+            }
+            trace_event({{"event", "anchor_navigation"},
+                         {"found", top || heading.has_value()},
+                         {"scroll", v.preview_scroll}});
+            v.pending_anchor.reset();
         }
         v.preview_scroll =
             std::clamp(v.preview_scroll, 0.F, std::max(0.F, v.preview_height - bounds.height + 24));
@@ -2875,7 +3111,8 @@ private:
                                     return;
                                 }
                                 if (target.starts_with('#')) {
-                                    ptr->status = "Anchor: " + target.substr(1);
+                                    ptr->pending_anchor = target;
+                                    redraw();
                                     return;
                                 }
                                 const auto fragment = target.find('#');
@@ -2883,32 +3120,15 @@ private:
                                                     decode_uri(target.substr(0, fragment)))
                                                        .lexically_normal();
                                 const auto ext = lower(local.extension().string());
-                                if (ext == ".md" || ext == ".markdown") {
-                                    auto note = std::find_if(
-                                        notes_.begin(), notes_.end(), [&](const Note& value) {
-                                            return value.path.lexically_normal() == local;
-                                        });
-                                    if (note == notes_.end()) {
-                                        ptr->status = "Note not found in this library";
-                                        return;
-                                    }
-                                    auto selected = *note;
-                                    if (ptr->scratch && selected.notebook != "Journal") {
-                                        open(false);
-                                        for (auto& main : views_)
-                                            if (!main->scratch) {
-                                                main->notebook = selected.notebook;
-                                                select_note(*main, selected);
-                                                break;
-                                            }
-                                        ptr->status = "Opened notebook note in the main window";
-                                        return;
-                                    }
-                                    ptr->notebook = selected.notebook;
-                                    select_note(*ptr, selected);
-                                    if (fragment != std::string::npos)
-                                        ptr->status =
-                                            "Opened note; anchor navigation is not yet available";
+                                const auto relative = local.lexically_relative(library_.root());
+                                const bool library_note =
+                                    !relative.empty() && (*relative.begin() == "Journal" ||
+                                                          *relative.begin() == "Notebooks");
+                                if (library_note && (ext == ".md" || ext == ".markdown")) {
+                                    follow_note_link(*ptr, local,
+                                                     fragment == std::string::npos
+                                                         ? ""
+                                                         : target.substr(fragment));
                                     return;
                                 }
                                 url = local.string();
@@ -3066,8 +3286,10 @@ private:
             float tx = 282;
             auto toolbutton = [&](const std::string& label, float w, std::function<void()> action,
                                   bool selected = false) {
+                if (width < 830)
+                    w = r.fonts().layout(label, 12, r.scale()).width / r.scale() + 20;
                 button(v, r, {tx, 200, w, 30}, label, std::move(action), selected);
-                tx += w + 7;
+                tx += w + (width < 830 ? 4 : 7);
             };
             toolbutton(
                 v.preview ? "Source" : "Preview", 78, [ptr] { ptr->preview = !ptr->preview; },
@@ -3131,7 +3353,13 @@ private:
         std::string status =
             v.status.empty() ? (v.session ? v.session->status : "Ready") : v.status;
         r.draw_text(status, 16, height - 22, 11, palette_.muted, width - 150);
-        if (v.session)
+        if (v.session && v.session->importing)
+            button(v, r, {width - 130, height - 29, 116, 27}, "Cancel import", [this, ptr] {
+                ptr->session->import_cancel.request_stop();
+                ptr->status = "Cancelling import…";
+                redraw();
+            });
+        else if (v.session)
             r.draw_text(std::to_string(v.session->document->line_count()) + " lines", width - 110,
                         height - 22, 11, palette_.muted, 100);
         if (v.help) {
@@ -3155,7 +3383,7 @@ private:
                 "Ctrl+H  History     Ctrl+R  Reload from disk",
                 "Ctrl+C / X / V  Copy / cut / paste",
                 "Ctrl+Z / Shift+Ctrl+Z  Undo / redo",
-                "Ctrl+plus / minus  Text size     Esc  Close panel"};
+                "Ctrl+plus / minus  Text size     Esc  Cancel / close"};
             float y = box.y + 68;
             for (auto& line : help) {
                 r.draw_text(line, box.x + 24, y, 13, palette_.text, box.width - 48);

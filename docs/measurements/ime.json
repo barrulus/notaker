@@ -1,0 +1,17 @@
+{
+  "versions": {
+    "ibus": "IBus 1.5.34",
+    "libpinyin": "1.16.6"
+  },
+  "protocols": [
+    "input-method-v2",
+    "text-input-v3"
+  ],
+  "preedit_not_saved": true,
+  "preedit_hold_seconds": 1.0,
+  "main_commit": true,
+  "scratch_commit": true,
+  "committed_text": "你好",
+  "keyboard_restored": true,
+  "clean_exit": true
+}

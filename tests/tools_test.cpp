@@ -51,8 +51,8 @@ void markdown_tests() {
             "caret at EOF remains inside unfinished fenced block");
     require(notaker::code_fences("    ```py\n    x = 1\n    ```\n").empty(),
             "indented code is not fenced tool input");
-    require(notaker::code_fences("> ```py\n> x = 1\n> ```\n").empty(),
-            "nested quote code is not editable top-level block");
+    require(notaker::code_fences("> ```py\n> x = 1\n> ```\n").size() == 1,
+            "nested quote code is editable");
     std::string unfinished;
     for (int i = 0; i < 8000; ++i)
         unfinished += "```python\nx = 1\n";
@@ -63,10 +63,204 @@ void markdown_tests() {
             "fence-like code text cannot become a nested tool range");
     const auto after_list =
         notaker::code_fences("- ```python\n  x=1\n  ```\n\n```cpp\nint x;\n```\n");
-    require(after_list.size() == 1 && after_list[0].language == "cpp",
+    require(after_list.size() == 2 && after_list[0].language == "python" &&
+                after_list[1].language == "cpp",
             "top-level fence after nested list fence");
     require(notaker::fenced_code("x\n```\ny", "python").starts_with("````python\n"),
             "paste safely escapes embedded fences");
+}
+
+void nested_fence_tests() {
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"- ```python\n\té='😀'\n  ```\n", "  é='😀'\n"},
+        {"> ```python\n> é='😀'\n> print(é)\n> ```\n", "é='😀'\nprint(é)\n"},
+        {"- ```python\n  é='😀'\n  print(é)\n  ```\n", "é='😀'\nprint(é)\n"},
+        {"> - ```python\n>   é='😀'\n>\n>   print(é)\n>   ```\n", "é='😀'\n\nprint(é)\n"},
+        {"1. Item\n   > ```python\n   > é='😀'\n   > print(é)\n   > ```\n", "é='😀'\nprint(é)\n"},
+        {"- > - ```python\n  >   é='😀'\n  >   print(é)\n  >   ```\n", "é='😀'\nprint(é)\n"},
+        {"- Item\n\n    ~~~~python\n    é='😀'\n    print(é)\n    ~~~~~\n", "é='😀'\nprint(é)\n"},
+        {"> ```python\r\n> é='😀'\r\n> print(é)\r\n> ```\r\n", "é='😀'\nprint(é)\n"},
+        {"- ```python\n  \té='😀'\n  ```\n", "  é='😀'\n"},
+        {"> ```python\n> é='😀'", "é='😀'\n"},
+        {"> ```python\n> é='😀'\n\nafter\n", "é='😀'\n"},
+    };
+    for (const auto& [source, expected] : cases) {
+        const auto fences = notaker::code_fences(source);
+        require(fences.size() == 1, "nested fixture has exactly one tool block");
+        const auto& fence = fences.front();
+        const auto code = notaker::fence_text(source, fence);
+        require(code == expected,
+                "nested extraction follows CommonMark containers and indentation");
+        require(notaker::fence_source_offset(source, fence, code.find("é")) == source.find("é"),
+                "nested Unicode byte maps to source");
+        require(notaker::fence_source_offset(source, fence, code.find("😀")) == source.find("😀"),
+                "nested astral byte maps to source");
+        require(notaker::fence_replacement(fence, code) == fence.original_content,
+                "unchanged formatter preserves original prefixes, tabs, CRLF and EOF");
+        const std::string formatted = "é = '😀'\nprint(é)\nprint('more')\n";
+        auto changed = source;
+        const auto replacement = notaker::fence_replacement(fence, formatted);
+        changed.replace(fence.content_begin, fence.content_end - fence.content_begin, replacement);
+        require(changed.substr(0, fence.content_begin) == source.substr(0, fence.content_begin) &&
+                    changed.substr(fence.content_begin + replacement.size()) ==
+                        source.substr(fence.content_end),
+                "formatting preserves every byte outside targeted code content");
+        const auto updated = notaker::code_fences(changed);
+        require(updated.size() == 1 && notaker::fence_text(changed, updated.front()) == formatted,
+                "formatted new lines retain nested list/quote context");
+    }
+    const auto empty = notaker::code_fences("- - ```\n- ```\n  ```\n");
+    require(empty.size() == 2 && !empty.front().closed && empty.back().closed,
+            "empty nested fence ending at sibling list does not consume sibling opener");
+    const auto dedented_empty = notaker::code_fences("- - ```\n  ```\n  ```\n");
+    require(dedented_empty.size() == 2 && dedented_empty[0].closed && !dedented_empty[1].closed &&
+                dedented_empty[1].open_begin == 14,
+            "MD4C consumes dedented closing fence before opening the next outer-list fence");
+    const auto empty_top = notaker::code_fences("```\n```\n\n> ```\n>\n> ```\n");
+    require(empty_top.size() == 2 && empty_top[0].text.empty() && empty_top[1].text == "\n",
+            "info-less empty and blank quote fences have exact ranges");
+    const std::string boundary = "- ```python\n  x=1\n\nafter\n\n```cpp\nint y;\n```\n";
+    const auto separate = notaker::code_fences(boundary);
+    require(!notaker::code_fence_at(boundary, boundary.find("after")),
+            "caret at container boundary belongs to following prose, not unfinished fence");
+    require(separate.size() == 2 && !separate[0].closed && separate[1].closed,
+            "unclosed list fence stops at container boundary before top-level fence");
+}
+
+void fence_container_matrix_tests() {
+    const std::vector<std::pair<std::string, std::string>> containers{
+        {"", ""},         {"> ", "> "},           {"- ", "  "},
+        {"- - ", "    "}, {"> - ", ">   "},       {"- > ", "  > "},
+        {"1. ", "   "},   {"1. 10. ", "       "}, {"> - > ", ">   > "},
+        {"-\t", "\t"}};
+    const auto verify = [](const std::string& source) {
+        const auto document = notaker::parse_markdown(source);
+        std::vector<std::string> payloads;
+        for (const auto& block : document.blocks)
+            if (block.kind == notaker::BlockKind::code)
+                payloads.push_back(block.text);
+        require(document.fences.size() == payloads.size(),
+                "container matrix maps every fenced parser block");
+        for (std::size_t i = 0; i < payloads.size(); ++i) {
+            const auto& fence = document.fences[i];
+            require(fence.text == payloads[i],
+                    "container matrix payload agrees with preview parser");
+            if (!fence.source_verified) {
+                bool rejected = false;
+                try {
+                    (void)notaker::fence_replacement(fence, "y\nz\n");
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                require(
+                    rejected &&
+                        notaker::fence_replacement(fence, fence.text) == fence.original_content,
+                    "ambiguous empty unlabelled fences refuse mutation but preserve no-op bytes");
+                continue;
+            }
+            auto edited = source;
+            edited.replace(fence.content_begin, fence.content_end - fence.content_begin,
+                           notaker::fence_replacement(fence, "y\nz\n"));
+            const auto updated = notaker::parse_markdown(edited);
+            std::vector<std::string> after;
+            for (const auto& block : updated.blocks)
+                if (block.kind == notaker::BlockKind::code)
+                    after.push_back(block.text);
+            require(after.size() == payloads.size() && after[i] == "y\nz\n",
+                    "container matrix replacement changes only intended parser block");
+        }
+    };
+    for (const auto& [opening, prefix] : containers) {
+        for (const auto content : {"", "\n", "x\n", "  x\n", "\tx\n", "\n  x\n\n"}) {
+            for (const auto marker : {"```", "~~~python"}) {
+                for (bool closed : {true, false}) {
+                    auto source = opening + marker + "\n";
+                    for (std::string_view remaining = content; !remaining.empty();) {
+                        const auto newline = remaining.find('\n');
+                        source += prefix + std::string(remaining.substr(0, newline)) + "\n";
+                        remaining.remove_prefix(newline + 1);
+                    }
+                    if (closed)
+                        source += prefix + (marker[0] == '`' ? "```" : "~~~") + "\n";
+                    verify(source);
+                }
+            }
+        }
+        for (const auto& [next_opening, next_prefix] : containers)
+            for (const auto content : {"", "x\n"})
+                verify(opening + "```\n" + (*content ? prefix + content : "") + next_opening +
+                       "```\n" + next_prefix + "```\n");
+    }
+}
+
+void fence_source_safety_tests() {
+    for (const std::string source :
+         {"  >   ```python\n\t```\n```\n", "  >   ```python\n  >   x\n  >   ```\n",
+          "- >   ```python\n  >   x\n  >   ```\n"}) {
+        auto fences = notaker::code_fences(source);
+        require(!fences.empty() && fences.front().source_verified,
+                "labelled quoted opener has a verified source location");
+        auto edited = source;
+        edited.replace(fences.front().content_begin,
+                       fences.front().content_end - fences.front().content_begin,
+                       notaker::fence_replacement(fences.front(), "y\nz\n"));
+        const auto changed = notaker::code_fences(edited);
+        require(changed.size() == fences.size() && changed.front().text == "y\nz\n",
+                "quoted padding is not repeated as formatter-added code indentation");
+    }
+    const std::string ambiguous = ">   x\n    ```\n\t```\n- > ```\n";
+    const auto fences = notaker::code_fences(ambiguous);
+    require(fences.size() == 1 && !fences.front().source_verified,
+            "synthetic inline-code callbacks cannot certify empty fence source offsets");
+    bool rejected = false;
+    try {
+        (void)notaker::fence_replacement(fences.front(), "must not replace prose\n");
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "ambiguous empty fence replacement is explicitly refused");
+    const auto encoded = notaker::code_fences("```py&#116;hon\nprint(1)\n```\n");
+    require(encoded.size() == 1 && encoded.front().language == "python",
+            "tool language decodes info-string entities consistently with preview");
+}
+
+void heading_tests() {
+    const auto entities = notaker::parse_markdown(
+        "# Caf&eacute; &amp; &#x6771;&#20140; &CounterClockwiseContourIntegral;\n\n"
+        "[link](#caf&eacute;-%E6%9D%B1%E4%BA%AC) ![&lt;alt&gt;](a&amp;b.png)\n\n"
+        "`&amp;`\n\n```text\n&amp;\n```\n");
+    require(entities.blocks[0].text == "Café & 東京 ∳" && entities.blocks[0].id == "café-東京",
+            "all named and numeric entities decode before heading ID generation");
+    require(entities.blocks[1].runs[0].target == "#café-%E6%9D%B1%E4%BA%AC" &&
+                notaker::find_heading(entities, entities.blocks[1].runs[0].target) == 0,
+            "entity-containing anchor destinations resolve to rendered heading");
+    const auto image =
+        std::find_if(entities.blocks[1].runs.begin(), entities.blocks[1].runs.end(),
+                     [](const auto& run) { return run.flags & notaker::RunFlag::image; });
+    require(
+        image != entities.blocks[1].runs.end() && image->text == "<alt>" &&
+            image->target == "a&b.png",
+        "image alternate text and resource attributes decode entities without executing markup");
+    require(entities.blocks[2].text == "&amp;" && entities.blocks[3].text == "&amp;\n",
+            "code payloads keep literal entity source");
+
+    const auto doc = notaker::parse_markdown(
+        "# Hello **World**!\n\n## Hello World\n\n## Hello World-1\n\nCafé 東京\n===\n\n> # Quoted "
+        "`code`\n\n# !!!\n");
+    require(doc.blocks[0].id == "hello-world" && doc.blocks[1].id == "hello-world-1" &&
+                doc.blocks[2].id == "hello-world-1-1",
+            "heading IDs avoid duplicate and explicit suffix collisions");
+    require(notaker::find_heading(doc, "#caf%C3%A9-%E6%9D%B1%E4%BA%AC") == 3,
+            "percent-encoded Unicode fragment finds setext heading");
+    require(notaker::find_heading(doc, "quoted-code") == 4,
+            "nested heading anchors use rendered inline text");
+    require(notaker::find_heading(doc, "section") == 5,
+            "punctuation-only heading has usable fallback");
+    require(!notaker::find_heading(doc, "missing") && !notaker::find_heading(doc, "#") &&
+                !notaker::find_heading(doc, "%GG"),
+            "invalid/missing anchors fail explicitly");
+    require(notaker::heading_anchor("  ÉTÉ\t東京 — Code!  ") == "été-東京-code",
+            "Unicode headings lowercase and normalize whitespace without losing letters");
 }
 
 void highlight_tests() {
@@ -147,6 +341,21 @@ void adapter_tests(const std::string& self) {
     require(checked.success && checked.diagnostics.size() == 1, "parse checker diagnostics");
     require(checked.diagnostics[0].begin == 9 && checked.diagnostics[0].end == 10,
             "checker scalar column mapping");
+    const std::string nested = "> - ```python\n>   café😀x\n>   ```\n";
+    const auto fence = notaker::code_fences(nested).front();
+    const auto nested_check =
+        notaker::check_code("python", notaker::fence_text(nested, fence), options);
+    require(nested_check.success &&
+                notaker::fence_source_offset(
+                    nested, fence, nested_check.diagnostics.front().begin) == nested.find('x'),
+            "fake tool Unicode diagnostic maps through nested container prefixes");
+    const std::string nested_cpp = "before\n\n> - ```cpp\n>   int x=1;\n>   ```\nafter\n";
+    const auto cpp_fence = notaker::code_fences(nested_cpp).front();
+    const auto nested_format =
+        notaker::format_code("cpp", notaker::fence_text(nested_cpp, cpp_fence), options);
+    const auto nested_replacement = notaker::fence_replacement(cpp_fence, nested_format.formatted);
+    require(nested_format.success && nested_replacement == ">   int x = 1;\n",
+            "fake formatter output restores quote/list continuation prefix");
     auto formatted = notaker::format_code("cpp", "int x=1;", options);
     require(formatted.success && formatted.formatted == "int x = 1;\n", "formatter result");
     require(!notaker::format_code("cpp", "invalid-utf8", options).success,
@@ -163,6 +372,33 @@ void real_tools_tests() {
     require(unicode_check.success && unicode_check.diagnostics.size() == 1 &&
                 unicode_check.diagnostics.front().begin == unicode_source.find("missing"),
             "real Ruff Unicode column mapping");
+    const std::string nested_python =
+        "> 1. ```python\r\n>    é = '😀'; print(missing)\r\n>    ```\r\n";
+    const auto python_fence = notaker::code_fences(nested_python).front();
+    const auto nested_check =
+        notaker::check_code("python", notaker::fence_text(nested_python, python_fence));
+    require(nested_check.success && nested_check.diagnostics.size() == 1 &&
+                notaker::fence_source_offset(nested_python, python_fence,
+                                             nested_check.diagnostics.front().begin) ==
+                    nested_python.find("missing"),
+            "real Ruff diagnostic maps Unicode nested ordered-list quote with CRLF");
+    const std::string nested_cpp =
+        "lead\n\n- > ```cpp\n  > int main(){return 0;}\n  > ```\n\ntail\n";
+    const auto cpp_fence = notaker::code_fences(nested_cpp).front();
+    const auto nested_format =
+        notaker::format_code("cpp", notaker::fence_text(nested_cpp, cpp_fence));
+    auto edited = nested_cpp;
+    const auto replacement = notaker::fence_replacement(cpp_fence, nested_format.formatted);
+    edited.replace(cpp_fence.content_begin, cpp_fence.content_end - cpp_fence.content_begin,
+                   replacement);
+    const auto parsed = notaker::code_fences(edited);
+    require(nested_format.success && parsed.size() == 1 &&
+                parsed.front().text == nested_format.formatted &&
+                edited.substr(0, cpp_fence.content_begin) ==
+                    nested_cpp.substr(0, cpp_fence.content_begin) &&
+                edited.substr(cpp_fence.content_begin + replacement.size()) ==
+                    nested_cpp.substr(cpp_fence.content_end),
+            "real clang-format preserves nested fence structure and every surrounding byte");
     auto formatted = notaker::format_code("cpp", "int main(){return 0;}");
     require(formatted.success && formatted.formatted.find("return 0;") != std::string::npos,
             "real clang-format");
@@ -409,6 +645,10 @@ int main(int argc, char** argv) {
     }
     try {
         markdown_tests();
+        nested_fence_tests();
+        fence_container_matrix_tests();
+        fence_source_safety_tests();
+        heading_tests();
         highlight_tests();
         coordinate_tests();
         process_tests(std::filesystem::canonical(argv[0]).string());

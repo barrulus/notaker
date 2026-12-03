@@ -38,12 +38,31 @@ int main() {
         require(d->text() == "áz" && e.cursor == 3, "Backspace removes whole emoji grapheme");
         e.key(key(XKB_KEY_BackSpace));
         require(d->text() == "z" && e.cursor == 0, "Backspace removes combining cluster");
+        d->reset("one two three");
+        e.select(0, 0);
+        e.key(key(XKB_KEY_Right, true));
+        require(e.cursor == 5, "Ctrl+Right recognizes nonbreaking Unicode space");
+        e.key(key(XKB_KEY_Right, true, true));
+        require(e.selected() == "two ", "Word selection recognizes Unicode em space");
+        e.key(key(XKB_KEY_Left, true));
+        require(e.cursor == 5 && e.anchor == 5, "Ctrl+Left finds Unicode word boundary");
+        e.key(key(XKB_KEY_BackSpace, true));
+        require(d->text() == "two three", "Ctrl+Backspace removes word and Unicode separator");
+        e.key(key(XKB_KEY_z, true));
+        require(d->text() == "one two three", "Unicode word deletion undo restores exact bytes");
         d->reset("one\ntwo");
         e.select(0, d->size());
         e.key(key(XKB_KEY_Tab));
         require(d->text() == "    one\n    two", "Indent selected lines");
         e.key(key(XKB_KEY_Tab, false, true));
         require(d->text() == "one\ntwo", "Unindent selected lines");
+        e.select(5, 5);
+        e.key(key(XKB_KEY_Home, false, true));
+        require(e.selected() == "t", "Shift+Home selects to logical row start");
+        e.key(key(XKB_KEY_End, true, true));
+        require(e.selected() == "wo", "Ctrl+Shift+End selects to document end");
+        e.key(key(XKB_KEY_Home, true));
+        require(e.cursor == 0 && e.anchor == 0, "Ctrl+Home collapses selection at document start");
         d->reset("last");
         e.select(4, 4);
         e.key(key(XKB_KEY_Tab, false, true));
@@ -119,6 +138,23 @@ int main() {
         require(!stale.perform({.kind = Edit::Kind::set_text, .text = "lost"}) &&
                     !stale.perform({.kind = Edit::Kind::focus}) && d->text() == "日x",
                 "Retained accessibility callback is inert after editor destruction");
+        Diagnostic oversized{0, 1, std::string(1024 * 1024, 'x'), "LONG"};
+        auto tooltip = diagnostic_tooltip_text(oversized);
+        require(tooltip.size() <= 4096 && Document::valid_utf8(tooltip) &&
+                    tooltip.find("additional diagnostic text omitted") != std::string::npos &&
+                    oversized.message.size() == 1024 * 1024,
+                "Tooltip bounds displayed text while retaining full diagnostic");
+        oversized.message = "a";
+        for (int i = 0; i < 5000; ++i)
+            oversized.message += "́";
+        tooltip = diagnostic_tooltip_text(oversized);
+        require(tooltip.size() <= 4096 && Document::valid_utf8(tooltip) &&
+                    tooltip.find("á") == std::string::npos,
+                "Tooltip drops an incomplete long combining grapheme");
+        oversized.code.assign(1024 * 1024, 'c');
+        tooltip = diagnostic_tooltip_text(oversized);
+        require(tooltip.size() <= 4096 && Document::valid_utf8(tooltip),
+                "Diagnostic code is included in tooltip input budget");
         std::cout << "Editor editing tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
