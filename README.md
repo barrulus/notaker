@@ -45,7 +45,7 @@ The note toolbar uses icons with hover labels and accessible names. The settings
 | Next/previous notebook | Ctrl+Tab / Ctrl+Shift+Tab |
 | Save a revision checkpoint | Ctrl+S |
 | Open scratch | Ctrl+J |
-| New embedded task | Ctrl+Alt+T, or `::task` then Enter |
+| New embedded task | Ctrl+Alt+T, or `::task` then Space |
 | Task list / calendar | Ctrl+Shift+T / Ctrl+Shift+D |
 | Source/Markdown preview | Ctrl+P |
 | Search all notes / find in current note | Ctrl+F / Ctrl+Shift+F |
@@ -77,9 +77,9 @@ Scratch entries autosave like other notes. Closing flushes pending edits, and re
 
 ## Embedded tasks
 
-Type `::task` (or `::Task::`) and press Enter in a Markdown note to open task creation. The command is ignored inside code. Ctrl+Alt+T creates a task at the end of the current note. Give it a title, optionally select a target date and prerequisites, then choose Create task (Ctrl+Enter). T and D edit title and date in the form; Escape cancels without removing a typed command. The form scrolls in small scratch windows.
+Type `::task` (or `::Task::`) and press Space in a Markdown note to open task creation. Enter also works. The command is ignored inside code. Ctrl+Alt+T creates a task at the end of the current note. Give it a title, write Markdown in the multiline Description field, optionally set a target date, then choose Create task (Ctrl+Enter). Check Has prerequisites to reveal the task picker. T and D edit title and date when the description is not focused; Tab focuses the description and Ctrl+Tab leaves it. Escape cancels without removing a typed command. Compact dialogs scroll when needed, with icon-only controls.
 
-The **Tasks** and **Calendar** buttons open library-wide views. Tasks have a checkbox, a source-note link and an edit action. Drag the grip to reorder priority; expanded details also provide Up/Down controls and links to prerequisites. Filters show active, completed, blocked or undated tasks. Incomplete prerequisites block completion; dependency cycles and missing or duplicate IDs are reported. Deleting a source note removes its tasks from the list and can leave visible missing dependencies.
+The **Tasks** and **Calendar** buttons open library-wide views. Each task occupies one line with its checkbox, title, date and pencil action. Click the row to open its source note at the task; the checkbox toggles completion without navigating. Drag the grip to reorder priority, or use the pencil to edit the task and its optional prerequisites. Filters show active, completed, blocked or undated tasks. Incomplete prerequisites block completion; dependency cycles and missing or duplicate IDs are reported. Deleting a source note removes its tasks from the list and can leave visible missing dependencies.
 
 Priority and dates are independent. A high-priority task can be due weeks away. Selecting a calendar day shows that day's tasks in the same priority order as the main list. Dragging a task onto a day changes only its target date. Edit the date or clear it to remove the target; targets are date-only planning markers, with overdue highlighting. There are no notifications, recurring schedules or calendar service connections.
 
@@ -96,26 +96,40 @@ They are set before mapping and never depend on the note title. Both windows may
 
 ## Themes
 
-Ctrl+T switches the baseline light/dark palette. Override individual semantic colours in the library's `.notaker/theme.json`:
+Open **Settings → Theme** to choose **Dark**, **Light**, or a saved colour set. Click a colour row to edit its `#RRGGBB` value. Colour and opacity edits are previews until you press **Save** (or Ctrl+S). Saving an edited builtin asks for a name; saving an existing custom set updates it. **Save as…** saves a separate named copy. **Cancel** or Escape discards unsaved edits; choosing another set also discards the current preview. **Delete colour set** removes the selected custom set immediately and falls back to its builtin base. Dark and Light cannot be deleted. Ctrl+T switches between the builtin light/dark palettes.
+
+Use **Background opacity** to enter a percentage, adjust the slider, or use the minus/plus controls. 100% is opaque; lower values reveal the desktop through the note, header and sidebar backgrounds. Text, buttons and dialogs stay opaque for readability. Main and scratch share the selected colour set and opacity. Compositor blur is separate from this setting.
+
+Colour sets are saved in the library's `.notaker/theme.json` and can also be edited as ordinary JSON:
 
 ```json
 {
-  "background": "#151a23",
-  "panel": "#1c2330",
-  "raised": "#293447",
-  "text": "#eeeae2",
-  "muted": "#9aa8bb",
-  "accent": "#80d9bd",
-  "selection": "#355368",
-  "error": "#ffa29b",
-  "keyword": "#9ebfff",
-  "string": "#a8d9a2",
-  "number": "#e5bd84",
-  "type": "#c7adeb"
+  "version": 1,
+  "active": "Evening",
+  "sets": {
+    "Evening": {
+      "base": "dark",
+      "opacity": 0.85,
+      "colors": {
+        "background": "#151A23",
+        "panel": "#1C2330",
+        "raised": "#293447",
+        "text": "#EEEAE2",
+        "muted": "#9AA8BB",
+        "accent": "#80D9BD",
+        "selection": "#355368",
+        "error": "#FFA29B",
+        "keyword": "#9EBFFF",
+        "string": "#A8D9A2",
+        "number": "#E5BD84",
+        "type": "#C7ADEB"
+      }
+    }
+  }
 }
 ```
 
-Omitted roles retain their baseline values. The file reloads when changed; invalid updates retain the previous palette. Removing it restores the baseline. Theme files, UI preferences and tool settings are readable JSON.
+Omitted colour roles retain the set's dark/light base values. Existing flat colour files load as a Custom set; the named format is written when you save a theme setting. Files reload after external edits; invalid files leave the previous appearance active. Removing the file restores the baseline. Settings save atomically, and failures are shown in the status bar.
 
 ## Development
 

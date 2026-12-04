@@ -17,7 +17,7 @@ Completed gap work covers Markdown heading navigation, nested-fence tool editing
 
 ## Task prototype extension — 2026-12-04
 
-Embedded tasks are implemented as readable fenced blocks in Markdown notes, indexed across the library and open drafts. Inline `::task` / `::Task::` plus Enter opens creation; forms edit titles, date targets and prerequisites. The task list supports completion, manual priority ordering, source-note navigation, dependency details and filters. A month/day calendar groups by target date while retaining priority order within each day. Dates and priority are independent.
+Embedded tasks are implemented as readable fenced blocks in Markdown notes, indexed across the library and open drafts. Inline `::task` / `::Task::` followed by Space (or Enter) opens creation; forms edit titles, date targets and prerequisites. The task list supports completion, manual priority ordering, source-note navigation, dependency details and filters. A month/day calendar groups by target date while retaining priority order within each day. Dates and priority are independent.
 
 Task changes share document undo, atomic note saves, native revision history and external-edit recovery. The app rejects dependency cycles and completion with unfinished prerequisites. No notification service, recurring scheduler or calendar protocol is added. Git remains an external folder workflow; there is no repository setup, auto-commit or Git status UI. See README and storage documentation for use and data format, and validation notes for tested scope.
 

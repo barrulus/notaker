@@ -105,6 +105,25 @@ struct Harness {
         draw();
     }
 
+    void click_at(float x, float y) {
+        if (task_view_pointer(state,
+                              {.kind = ui::PointerEvent::Kind::press,
+                               .x = x,
+                               .y = y,
+                               .button = ui::PointerButton::left},
+                              emit()))
+            return;
+        for (auto it = buttons.rbegin(); it != buttons.rend(); ++it) {
+            if (!it->rect.contains(x, y))
+                continue;
+            auto action = it->action;
+            action();
+            draw();
+            return;
+        }
+        throw std::runtime_error("No control at pointer position");
+    }
+
     TaskViewState::Row row(const std::string& id) {
         auto found = std::find_if(state.rows.begin(), state.rows.end(),
                                   [&](const auto& r) { return r.id == id; });
@@ -185,22 +204,29 @@ int main(int argc, char** argv) {
             checkbox->perform({.kind = rummage::core::AccessibleEdit::Kind::activate, .text = {}}),
             "Accessible checkbox must invoke task action");
         h.expect(TaskViewActionKind::ToggleDone, "future");
-        h.click("Release plan");
+        auto first_row = h.row("future").rect;
+        require(first_row.height == 36 && h.row("second").rect.y - first_row.y == 38,
+                "Every task must occupy one 36px line, with a 2px gap");
+        for (const auto& row : h.state.rows)
+            require(row.rect.height == 36,
+                    "Blocked and ordinary tasks must have the same one-line height");
+        h.click_at(first_row.x + 90, first_row.y + 18);
         h.expect(TaskViewActionKind::SelectSource, "future", "release");
-        h.click("Edit");
+        h.click_at(first_row.right() - 50, first_row.y + 18);
+        h.expect(TaskViewActionKind::SelectSource, "future", "release");
+        h.click_at(first_row.x + 42, first_row.y + 18);
+        h.expect(TaskViewActionKind::ToggleDone, "future");
+        h.click_at(first_row.right() - 18, first_row.y + 18);
         h.expect(TaskViewActionKind::Edit, "future");
+        require(std::none_of(h.buttons.begin(), h.buttons.end(),
+                             [](const auto& button) {
+                                 return button.label == "Details" || button.label == "Clear date";
+                             }),
+                "Compact rows must not expose expanding task cards");
 
         auto destination = h.row("future").rect;
         h.drag("today", destination.x + 100, destination.y + 4);
         h.expect(TaskViewActionKind::Reorder, "today", "future");
-        h.state.expanded_id = "blocked";
-        h.draw();
-        h.click("Waiting: Prepare the release");
-        h.expect(TaskViewActionKind::SelectSource, "future", "release");
-        h.click("↑");
-        h.expect(TaskViewActionKind::Reorder, "blocked", "today");
-        h.click("Clear date");
-        h.expect(TaskViewActionKind::SetTarget, "blocked");
         h.click("Blocked");
         require(h.state.rows.size() == 1 && h.state.rows.front().id == "blocked",
                 "Blocked filter must select unfinished dependent tasks");
@@ -245,9 +271,9 @@ int main(int argc, char** argv) {
                 "Tiny scratch must scroll the toolbar and rows as one pane");
         bool reached_checkbox = false, reached_source = false;
         for (int step = 0; step < 60; ++step) {
-            for (const auto& b : h.buttons) {
-                reached_checkbox |= b.label == "□";
-                reached_source |= b.label == "Release plan";
+            for (const auto& node : h.nodes) {
+                reached_checkbox |= node.name == "Completed: Prepare the release";
+                reached_source |= node.name.starts_with("Open task: Prepare the release");
             }
             if (reached_checkbox && reached_source)
                 break;
@@ -261,13 +287,15 @@ int main(int argc, char** argv) {
         }
         require(reached_checkbox && reached_source,
                 "Checkbox and source button must become reachable in a 64px task pane");
-        h.click("Release plan");
+        const auto tiny_row = h.row("future").rect;
+        h.click_at(tiny_row.x + 90, tiny_row.y + 18);
         h.expect(TaskViewActionKind::SelectSource, "future", "release");
         if (!output.empty())
             h.snapshot(output / "tasks-tiny.ppm");
         std::cout
             << "Task view offscreen checks passed: priority, filters, checkbox accessibility, "
-               "source/dependency navigation, reorder, calendar target drag, day order, "
+               "one-line rows, source navigation, isolated checkbox/edit actions, reorder, "
+               "calendar target drag, day order, "
                "month navigation and tiny-pane scrolling.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

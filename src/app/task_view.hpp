@@ -30,7 +30,7 @@ using TaskViewButton =
 struct TaskViewState {
     bool calendar{};
     TaskViewFilter filter{TaskViewFilter::active};
-    std::string selected_date, expanded_id;
+    std::string selected_date;
     int year{}, month{};  // Zero initializes to the current local month.
     float scroll{};
 

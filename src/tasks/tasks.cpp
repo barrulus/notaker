@@ -31,7 +31,21 @@ bool single_line(std::string_view text) {
                         [](unsigned char c) { return c < 32 || c == 127; });
 }
 
-std::string scalar(std::string_view value) {
+std::string description_error(std::string_view text) {
+    if (std::any_of(text.begin(), text.end(), [](unsigned char c) {
+            return (c < 32 && c != '\n' && c != '\r' && c != '\t') || c == 127;
+        }))
+        return "Description must not contain control characters other than tabs and newlines";
+    try {
+        // JSON's strict encoder validates UTF-8 without adding a runtime dependency.
+        (void)nlohmann::json(text).dump();
+    } catch (const nlohmann::json::exception&) {
+        return "Description must contain valid UTF-8";
+    }
+    return {};
+}
+
+std::string scalar(std::string_view value, bool multiline = false) {
     value = trim(value);
     if (value.empty())
         throw std::invalid_argument("Empty value; use a JSON quoted string for an empty string");
@@ -40,7 +54,7 @@ std::string scalar(std::string_view value) {
         if (!parsed.is_string())
             throw std::invalid_argument("Expected a string");
         auto result = parsed.get<std::string>();
-        if (!single_line(result))
+        if (!multiline && !single_line(result))
             throw std::invalid_argument("Strings must be single-line");
         return result;
     }
@@ -92,6 +106,8 @@ std::string value_error(const Task& task) {
                "with a letter or digit";
     if (trim(task.title).empty() || !single_line(task.title))
         return "Task title must be nonempty and single-line";
+    if (auto error = description_error(task.description); !error.empty())
+        return error;
     if (task.target && !valid_task_date(*task.target))
         return "Target must be a valid YYYY-MM-DD calendar date";
     std::set<std::string> seen;
@@ -187,6 +203,8 @@ std::vector<Parsed> parse(std::string_view source, std::vector<TaskDiagnostic>& 
                                 task.id = scalar(value);
                             else if (key == "title")
                                 task.title = scalar(value);
+                            else if (key == "description")
+                                task.description = scalar(value, true);
                             else if (key == "done") {
                                 if (value != "true" && value != "false")
                                     throw std::invalid_argument("done must be true or false");
@@ -238,6 +256,8 @@ std::string encoded(std::string_view value) { return nlohmann::json(value).dump(
 std::map<std::string, std::optional<std::string>> values(const Task& task) {
     return {{"id", encoded(task.id)},
             {"title", encoded(task.title)},
+            {"description",
+             task.description.empty() ? std::nullopt : std::optional(encoded(task.description))},
             {"done", task.done ? "true" : "false"},
             {"target", task.target ? std::optional(encoded(*task.target)) : std::nullopt},
             {"depends_on", nlohmann::json(task.depends_on).dump()},
@@ -451,7 +471,7 @@ std::string task_block(const Task& task) {
         throw std::invalid_argument(error);
     const auto fields = values(task);
     std::string result = "```task\n";
-    for (const auto* key : {"id", "title", "done", "target", "depends_on", "order"})
+    for (const auto* key : {"id", "title", "description", "done", "target", "depends_on", "order"})
         if (fields.at(key))
             result += std::string(key) + ": " + *fields.at(key) + "\n";
     return result + "```\n";

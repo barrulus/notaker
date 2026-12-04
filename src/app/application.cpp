@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csetjmp>
 #include <cstdio>
@@ -47,7 +48,9 @@
 
 #include "editor/editor.hpp"
 #include "icons.hpp"
+#include "task_form.hpp"
 #include "task_view.hpp"
+#include "theme_view.hpp"
 
 namespace notaker {
 namespace fs = std::filesystem;
@@ -238,8 +241,8 @@ struct TaskForm {
     std::optional<TaskBlock> original;
     std::uint64_t version{};
     std::size_t begin{}, end{};
-    float scroll{};
     std::string error;
+    TaskFormFields fields{};
 };
 
 struct TaskRecord {
@@ -261,9 +264,15 @@ struct View {
     std::shared_ptr<Session> session;
     std::unique_ptr<Editor> editor;
     std::string notebook = "Journal", query, status;
-    bool showing_tasks{};
+    bool showing_tasks{}, theme_open{};
+    ThemeViewState theme_view;
+    ThemeDraft theme_draft;
+    std::uint64_t theme_base_generation{};
+    std::size_t theme_first_button{};
+    std::uint64_t theme_dialog_generation{};
     TaskViewState task_view;
     std::optional<TaskForm> task_form;
+    std::uint64_t task_form_generation{};
     std::shared_ptr<Session> task_undo_session;
     std::vector<std::vector<TaskUndoChange>> task_undo, task_redo;
     std::vector<TaskUndoChange> task_batch;
@@ -537,7 +546,11 @@ class Application {
     std::vector<std::string> notebooks_;
     std::vector<std::string> notebook_order_;
     std::map<std::string, Picture> images_;
-    nlohmann::json theme_overrides_;
+    ThemeSettings themes_;
+    float background_opacity_{1.F};
+    std::uint64_t theme_generation_{};
+    unsigned pending_theme_writes_{};
+    bool theme_write_failed_{};
     std::uint64_t image_use_{};
     Palette palette_;
     bool light_{}, format_as_you_type_{};
@@ -580,15 +593,14 @@ public:
             scratch_height_ = std::clamp(config.value("scratch_height", 400), 200, 1600);
         } catch (...) {
         }
-        apply_palette();
+        themes_ = parse_theme_settings(nlohmann::json::object(), light_);
         try {
-            theme_overrides_ =
-                nlohmann::json::parse(read_file(library_.root() / ".notaker" / "theme.json"));
-            apply_palette();
+            themes_ = parse_theme_settings(
+                nlohmann::json::parse(read_file(library_.root() / ".notaker" / "theme.json")),
+                light_);
         } catch (...) {
-            theme_overrides_ = nlohmann::json::object();
-            apply_palette();
         }
+        apply_palette();
         theme_watch_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (theme_watch_ >= 0) {
             inotify_add_watch(theme_watch_, (library_.root() / ".notaker").c_str(),
@@ -598,22 +610,30 @@ public:
                 auto count = read(theme_watch_, events, sizeof(events));
                 for (std::size_t at = 0; count > 0 && at < static_cast<std::size_t>(count);) {
                     auto* event = reinterpret_cast<inotify_event*>(events + at);
-                    if (event->len && std::string_view(event->name) == "theme.json") {
-                        worker_.post([this] {
+                    if (event->len && std::string_view(event->name) == "theme.json" &&
+                        !pending_theme_writes_) {
+                        const auto generation = theme_generation_;
+                        worker_.post([this, generation] {
                             try {
                                 nlohmann::json theme = nlohmann::json::object();
                                 auto path = library_.root() / ".notaker" / "theme.json";
                                 if (fs::exists(path))
                                     theme = nlohmann::json::parse(read_file(path));
-                                loop_.post([this, theme] {
-                                    auto old = theme_overrides_;
+                                loop_.post([this, theme, generation] {
+                                    if (generation != theme_generation_ || pending_theme_writes_)
+                                        return;
                                     try {
-                                        theme_overrides_ = theme;
+                                        auto next = parse_theme_settings(
+                                            theme, theme_appearance(themes_).light);
+                                        if (serialize_theme_settings(next) ==
+                                            serialize_theme_settings(themes_))
+                                            return;
+                                        themes_ = std::move(next);
+                                        theme_write_failed_ = false;
+                                        ++theme_generation_;
                                         apply_palette();
                                         redraw();
                                     } catch (...) {
-                                        theme_overrides_ = old;
-                                        apply_palette();
                                         for (auto& v : views_)
                                             v->status =
                                                 "Invalid theme.json; keeping previous theme";
@@ -658,6 +678,10 @@ public:
                     return ui::TextInputState{};
                 if (v->prompt)
                     return v->prompt->input_state();
+                if (v->task_form && v->task_form->fields.description_focused)
+                    return v->task_form->fields.description_editor->input_state();
+                if (v->theme_open)
+                    return ui::TextInputState{};
                 if (v->editor && !v->showing_tasks && !v->task_form)
                     return v->editor->input_state();
             }
@@ -668,7 +692,7 @@ public:
                 if (v->editor)
                     v->editor->focused = v->window->surface() == surface &&
                                          v->menu == View::Menu::none && !v->showing_tasks &&
-                                         !v->task_form;
+                                         !v->task_form && !v->theme_open;
                 v->window->request_redraw();
             }
         });
@@ -676,7 +700,7 @@ public:
             auto* v = view_for(clipboard_.drop_surface());
             if (!v)
                 return;
-            if (v->showing_tasks || v->task_form) {
+            if (v->showing_tasks || v->task_form || v->theme_open) {
                 if (e.kind == ui::DropEvent::Kind::enter)
                     clipboard_.accept_drop(std::nullopt, 0, 0);
                 return;
@@ -719,31 +743,171 @@ public:
     int run() { return loop_.run(); }
 
 private:
-    void apply_palette() {
-        auto p = light_ ? Palette::light() : Palette{};
-        auto set = [this](const char* key, ui::Color& color) {
-            if (!theme_overrides_.contains(key))
+    void apply_palette(std::optional<ThemeAppearance> preview = std::nullopt) {
+        const auto appearance = preview.value_or(theme_appearance(themes_));
+        palette_ = appearance.palette;
+        light_ = appearance.light;
+        background_opacity_ = appearance.opacity;
+        for (auto& view : views_) {
+            view->window->set_background(palette_.background);
+            view->window->set_background_opacity(background_opacity_);
+        }
+    }
+
+    void publish_theme(ThemeSettings next) {
+        const auto value = serialize_theme_settings(next).dump(2) + "\n";
+        if (!theme_write_failed_ && value == serialize_theme_settings(themes_).dump(2) + "\n")
+            return;
+        themes_ = std::move(next);
+        const auto generation = ++theme_generation_;
+        apply_palette();
+        config();
+        redraw();
+        ++pending_theme_writes_;
+        const auto path = library_.root() / ".notaker" / "theme.json";
+        worker_.post([this, path, value, generation] {
+            auto temp = path.parent_path() / (".theme-" + Library::new_id() + ".tmp");
+            std::string error;
+            try {
+                {
+                    std::ofstream file(temp, std::ios::binary);
+                    file << value;
+                    file.close();
+                    if (!file)
+                        throw std::runtime_error("Cannot write theme settings");
+                }
+                fs::rename(temp, path);
+            } catch (const std::exception& e) {
+                error = e.what();
+                std::error_code ignored;
+                fs::remove(temp, ignored);
+            }
+            loop_.post([this, generation, error] {
+                --pending_theme_writes_;
+                if (generation == theme_generation_)
+                    theme_write_failed_ = !error.empty();
+                if (!error.empty() && generation == theme_generation_) {
+                    for (auto& view : views_) {
+                        view->status = "Theme not saved: " + error;
+                        if (view->theme_open)
+                            view->theme_view.error = view->status;
+                    }
+                    redraw();
+                }
+            });
+        });
+    }
+
+    void theme_action(View& v, ThemeViewAction action) {
+        auto* ptr = &v;
+        const auto generation = theme_generation_;
+        try {
+            if (action.kind == ThemeViewActionKind::Close) {
+                v.theme_open = false;
+                v.theme_view.dragging = false;
+                apply_palette();
+                seat_.update_text_input();
+                redraw();
                 return;
-            auto value = theme_overrides_.at(key).get<std::string>();
-            if (value.size() != 7 || value[0] != '#' ||
-                value.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
-                throw std::runtime_error("Theme colours must use #RRGGBB");
-            color = ui::Color::rgb(
-                static_cast<std::uint32_t>(std::stoul(value.substr(1), nullptr, 16)));
-        };
-        set("background", p.background);
-        set("panel", p.panel);
-        set("raised", p.raised);
-        set("text", p.text);
-        set("muted", p.muted);
-        set("accent", p.accent);
-        set("selection", p.selection);
-        set("error", p.error);
-        set("keyword", p.keyword);
-        set("string", p.string);
-        set("number", p.number);
-        set("type", p.type);
-        palette_ = p;
+            }
+            if (v.theme_base_generation != theme_generation_)
+                throw std::runtime_error("Theme changed elsewhere; cancel and reopen settings.");
+            const bool needs_name =
+                action.kind == ThemeViewActionKind::SaveAs ||
+                (action.kind == ThemeViewActionKind::Save && v.theme_draft.modified &&
+                 !v.theme_draft.settings.sets.contains(v.theme_draft.settings.active));
+            if (needs_name || action.kind == ThemeViewActionKind::EditColor ||
+                action.kind == ThemeViewActionKind::EditOpacity) {
+                std::string title, initial;
+                if (needs_name)
+                    title = "Save colour set as";
+                else if (action.kind == ThemeViewActionKind::EditOpacity) {
+                    title = "Background opacity · 0–100%";
+                    initial =
+                        std::to_string(static_cast<int>(std::lround(background_opacity_ * 100)));
+                } else {
+                    for (const auto& role : theme_roles())
+                        if (action.value == role.key) {
+                            title = std::string(role.label) + " · #RRGGBB";
+                            initial = theme_color_hex(palette_.*(role.color));
+                            break;
+                        }
+                }
+                const auto dialog_generation = v.theme_dialog_generation;
+                prompt(
+                    v, title, initial,
+                    [this, ptr, generation, dialog_generation, action,
+                     needs_name](std::string value) {
+                        if (!live(ptr) || !ptr->theme_open ||
+                            ptr->theme_dialog_generation != dialog_generation)
+                            return;
+                        if (generation != theme_generation_) {
+                            ptr->status = "Theme changed; reopen this colour setting.";
+                            ptr->theme_view.error = ptr->status;
+                            return;
+                        }
+                        try {
+                            auto next = ptr->theme_draft;
+                            if (needs_name) {
+                                if (value.empty())
+                                    throw std::invalid_argument("Enter a name for the colour set");
+                                publish_theme(next.save(value));
+                                ptr->theme_base_generation = theme_generation_;
+                            } else if (action.kind == ThemeViewActionKind::EditColor)
+                                next.color(action.value, value);
+                            else {
+                                std::size_t used{};
+                                float amount{};
+                                try {
+                                    amount = std::stof(value, &used);
+                                } catch (...) {
+                                    throw std::invalid_argument(
+                                        "Opacity must be a percentage from 0 to 100");
+                                }
+                                if (!std::isfinite(amount) || amount < 0 || amount > 100 ||
+                                    value.substr(used).find_first_not_of(" %\t") !=
+                                        std::string::npos)
+                                    throw std::invalid_argument(
+                                        "Opacity must be a percentage from 0 to 100");
+                                next.opacity(amount / 100);
+                            }
+                            ptr->theme_draft = std::move(next);
+                            apply_palette(ptr->theme_draft.appearance());
+                            ptr->status.clear();
+                            ptr->theme_view.error.clear();
+                        } catch (const std::exception& e) {
+                            ptr->status = std::string("Theme: ") + e.what();
+                            ptr->theme_view.error = ptr->status;
+                        }
+                        redraw();
+                    });
+                return;
+            }
+            auto next = v.theme_draft;
+            if (action.kind == ThemeViewActionKind::Select)
+                next.select(action.value);
+            else if (action.kind == ThemeViewActionKind::SetOpacity)
+                next.opacity(action.opacity);
+            else if (action.kind == ThemeViewActionKind::Reset)
+                next.reset();
+            else if (action.kind == ThemeViewActionKind::Save) {
+                publish_theme(next.save());
+                v.theme_base_generation = theme_generation_;
+            } else if (action.kind == ThemeViewActionKind::Delete) {
+                publish_theme(next.erase());
+                v.theme_base_generation = theme_generation_;
+                v.theme_view.picking = false;
+                v.theme_view.scroll = 0;
+            }
+            v.theme_draft = std::move(next);
+            apply_palette(v.theme_draft.appearance());
+            v.status.clear();
+            v.theme_view.error.clear();
+        } catch (const std::exception& e) {
+            v.status = std::string("Theme: ") + e.what();
+            v.theme_view.error = v.status;
+        }
+        redraw();
     }
 
     View* view_for(wl_surface* surface) {
@@ -1068,7 +1232,7 @@ private:
             scratch_path_.empty()
                 ? std::string{}
                 : fs::path(scratch_path_).lexically_relative(library_.root()).generic_string();
-        nlohmann::json j{{"light", light_},
+        nlohmann::json j{{"light", theme_appearance(themes_).light},
                          {"format_as_you_type", format_as_you_type_},
                          {"notebook_order", notebook_order_},
                          {"scratch", relative_scratch},
@@ -1246,6 +1410,7 @@ private:
                               .min_width = scratch ? 320 : 760,
                               .min_height = scratch ? 200 : 460,
                               .background = palette_.background,
+                              .background_opacity = background_opacity_,
                               .parent_window = {}});
         v->window->set_draw_handler(
             [this, raw](ui::Renderer& r, const ui::Rect& rect) { draw(*raw, r, rect); });
@@ -1524,6 +1689,10 @@ private:
                 if (v->closing &&
                     (!v->session || (!v->session->dirty() && !v->session->saving &&
                                      !v->session->operation && !v->session->conflict))) {
+                    if (v->theme_open) {
+                        apply_palette();
+                        redraw();
+                    }
                     release_language_server(*v);
                     if (v->drag_timer)
                         loop_.remove(v->drag_timer);
@@ -2045,9 +2214,12 @@ private:
         }
         auto types = drop ? clipboard_.drop_types() : clipboard_.types();
         const bool into_prompt = static_cast<bool>(v.prompt);
+        const bool into_description =
+            !into_prompt && v.task_form && v.task_form->fields.description_focused;
+        const auto form_generation = v.task_form_generation;
         const auto generation = v.prompt_generation;
         auto type = preferred(types);
-        if (into_prompt) {
+        if (into_prompt || into_description) {
             type.clear();
             for (auto mime : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"})
                 if (std::find(types.begin(), types.end(), mime) != types.end()) {
@@ -2062,7 +2234,7 @@ private:
         }
         auto* ptr = &v;
         auto s = v.session;
-        auto done = [this, ptr, s, type, as_code, into_prompt,
+        auto done = [this, ptr, s, type, as_code, into_prompt, into_description, form_generation,
                      generation](std::optional<std::string> bytes) {
             if (!live(ptr) || ptr->session != s || s->operation)
                 return;
@@ -2077,7 +2249,18 @@ private:
                 redraw();
                 return;
             }
-            if (ptr->prompt)
+            if (into_description) {
+                if (!ptr->task_form || ptr->task_form_generation != form_generation || ptr->prompt)
+                    return;
+                if (bytes && Document::valid_utf8(*bytes) && bytes->find('\0') == std::string::npos)
+                    ptr->task_form->fields.description_editor->insert(*bytes);
+                else if (bytes)
+                    ptr->task_form->error = "Clipboard text must be UTF-8 without NUL bytes";
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
+            if (ptr->prompt || ptr->task_form || ptr->theme_open)
                 return;
             if (!bytes) {
                 ptr->status = "Clipboard transfer failed";
@@ -3061,11 +3244,42 @@ private:
         redraw();
     }
 
+    void initialize_task_form(View& v) {
+        auto* ptr = &v;
+        const auto generation = ++v.task_form_generation;
+        initialize_task_form_fields(v.task_form->fields, v.task_form->task);
+        auto& editor = *v.task_form->fields.description_editor;
+        editor.can_edit = [this, ptr, generation] {
+            return live(ptr) && ptr->task_form && ptr->task_form_generation == generation;
+        };
+        editor.changed = [this, ptr, generation] {
+            if (live(ptr) && ptr->task_form && ptr->task_form_generation == generation) {
+                ptr->task_form->error.clear();
+                seat_.update_text_input();
+                redraw();
+            }
+        };
+        editor.copy_text = [this](std::string text) {
+            clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
+                             seat_.input_serial());
+        };
+        editor.paste_text = [this, ptr, generation] {
+            if (live(ptr) && ptr->task_form && ptr->task_form_generation == generation) {
+                ptr->task_form->fields.description_focused = true;
+                paste(*ptr);
+            }
+        };
+    }
+
     void edit_task_field(View& v, bool date) {
         if (!v.task_form)
             return;
         auto* ptr = &v;
         const auto id = v.task_form->task.id;
+        if (v.task_form->fields.description_editor->composing())
+            v.task_form->fields.description_editor->key(
+                {.text = {}, .input_edit = ui::TextInputEdit{}});
+        v.task_form->fields.description_focused = false;
         prompt(v, date ? "Target date · YYYY-MM-DD (empty clears)" : "Task title",
                date ? v.task_form->task.target.value_or("") : v.task_form->task.title,
                [this, ptr, id, date](std::string value) {
@@ -3113,6 +3327,7 @@ private:
         form.task.order =
             last <= std::numeric_limits<std::int64_t>::max() - 1024 ? last + 1024 : last;
         v.task_form = std::move(form);
+        initialize_task_form(v);
         v.help = false;
         trace_event({{"event", "task_form_opened"}, {"new", true}});
         edit_task_field(v, false);
@@ -3122,6 +3337,11 @@ private:
         if (!v.task_form)
             return;
         auto& form = *v.task_form;
+        if (form.fields.description_editor->composing()) {
+            form.error = "Finish composing text before saving the task.";
+            return;
+        }
+        form.task.description = form.fields.description->text();
         if (form.task.title.find_first_not_of(" \t\r\n") == std::string::npos) {
             form.error = "Give the task a title.";
             return;
@@ -3220,7 +3440,8 @@ private:
             auto s = task_session(record);
             if (!task_writable(v, s))
                 return;
-            v.task_form = TaskForm{task, s, record.block, s->document->version(), 0, 0, 0, {}};
+            v.task_form = TaskForm{task, s, record.block, s->document->version(), 0, 0, {}, {}};
+            initialize_task_form(v);
             trace_event({{"event", "task_form_opened"}, {"new", false}, {"id", task.id}});
         } else if (action.kind == TaskViewActionKind::ToggleDone) {
             std::vector<Task> tasks;
@@ -3294,93 +3515,42 @@ private:
         if (!v.task_form)
             return;
         auto* ptr = &v;
+        const auto generation = v.task_form_generation;
         auto& form = *v.task_form;
         index_tasks();
         v.task_form_first_button = v.buttons.size();
-        const float bw = std::min(600.F, width - 24), bh = std::min(460.F, height - 32);
-        ui::Rect box{(width - bw) / 2, (height - bh) / 2, bw, bh};
-        r.draw_box(box, {.fill = palette_.panel,
-                         .radius = ui::Corners::all(10),
-                         .border_width = 1,
-                         .border = palette_.accent});
-        if (auto* frame = ui::AccessibleFrame::current())
-            frame->dialog(form.original ? "Edit task" : "New task", box);
-        r.draw_text(form.original ? "Edit task" : "New task", box.x + 16, box.y + 12, 19,
-                    palette_.accent, bw - 132);
-        std::vector<TaskViewEntry> choices;
-        std::set<std::string> ids;
-        for (const auto& entry : task_entries_)
-            if (entry.task.id != form.task.id && ids.insert(entry.task.id).second)
-                choices.push_back(entry);
-        for (const auto& id : form.task.depends_on)
-            if (ids.insert(id).second)
-                choices.push_back(
-                    {Task{id, "Missing: " + id, false, {}, {}, 0}, "", "", false, {}});
-        std::sort(choices.begin(), choices.end(),
-                  [](const auto& a, const auto& b) { return a.task.title < b.task.title; });
-        const ui::Rect body{box.x + 8, box.y + 43, bw - 16, std::max(1.F, bh - 125)};
-        const float extent = 112 + 31 * static_cast<float>(choices.size());
-        form.scroll = std::clamp(form.scroll, 0.F, std::max(0.F, extent - body.height));
-        button(v, r, {box.right() - 112, box.y + 8, 44, 28}, "Up", [ptr] {
-            if (ptr->task_form)
-                ptr->task_form->scroll -= 12;
-        });
-        button(v, r, {box.right() - 62, box.y + 8, 46, 28}, "Down", [ptr] {
-            if (ptr->task_form)
-                ptr->task_form->scroll += 12;
-        });
-        r.push_clip(body);
-        auto field = [&](float y, float h, std::string label, std::function<void()> action,
-                         bool selected = false) {
-            ui::Rect rect{box.x + 16, body.y + y - form.scroll, bw - 32, h};
-            if (rect.y >= body.y && rect.bottom() <= body.bottom())
-                button(v, r, rect, label, std::move(action), selected);
-            else if (!rect.intersect(body).empty()) {
-                r.draw_box(rect, {.fill = palette_.raised, .radius = ui::Corners::all(6)});
-                r.draw_text(label, rect.x + 10, rect.y + 7, 12, palette_.text, rect.width - 20);
-            }
-        };
-        field(0, 32, "Title: " + (form.task.title.empty() ? "Enter a title…" : form.task.title),
-              [this, ptr] { edit_task_field(*ptr, false); });
-        field(38, 30, "Target: " + form.task.target.value_or("None") + " · edit date",
-              [this, ptr] { edit_task_field(*ptr, true); });
-        r.draw_text("Depends on · choose prerequisites", box.x + 16, body.y + 77 - form.scroll, 12,
-                    palette_.muted, bw - 32);
-        for (std::size_t i = 0; i < choices.size(); ++i) {
-            const auto& item = choices[i];
-            const auto id = item.task.id;
-            const bool selected =
-                std::find(form.task.depends_on.begin(), form.task.depends_on.end(), id) !=
-                form.task.depends_on.end();
-            field(
-                100 + 31 * static_cast<float>(i), 28,
-                std::string(selected ? "[x] " : "[ ] ") + item.task.title + " · " + item.note_title,
-                [ptr, id] {
-                    if (!ptr->task_form)
-                        return;
-                    auto& deps = ptr->task_form->task.depends_on;
-                    auto it = std::find(deps.begin(), deps.end(), id);
-                    if (it == deps.end())
-                        deps.push_back(id);
-                    else
-                        deps.erase(it);
-                    ptr->task_form->error.clear();
-                },
-                selected);
-        }
-        if (choices.empty())
-            r.draw_text("No other tasks yet.", box.x + 16, body.y + 100 - form.scroll, 12,
-                        palette_.muted, bw - 32);
-        r.pop_clip();
-        r.draw_text(form.error.empty() ? "T: title · D: date · Ctrl+Enter: save" : form.error,
-                    box.x + 16, box.bottom() - 72, 12,
-                    form.error.empty() ? palette_.muted : palette_.error, bw - 32);
-        button(v, r, {box.x + 16, box.bottom() - 42, 110, 30},
-               form.original ? "Save task" : "Create task", [this, ptr] { save_task_form(*ptr); });
-        button(v, r, {box.right() - 98, box.bottom() - 42, 82, 30}, "Cancel", [this, ptr] {
-            ptr->task_form.reset();
-            seat_.update_text_input();
-        });
+        draw_task_form_fields(
+            form.fields, form.task, task_entries_, form.original.has_value(), form.error, r,
+            palette_, width, height,
+            [this, ptr, generation, &r](ui::Rect rect, std::string text,
+                                        std::function<void()> action, bool selected) {
+                button(
+                    *ptr, r, rect, text,
+                    [this, ptr, generation, action = std::move(action)] {
+                        if (live(ptr) && ptr->task_form &&
+                            ptr->task_form_generation == generation) {
+                            action();
+                            seat_.update_text_input();
+                            redraw();
+                        }
+                    },
+                    selected);
+            },
+            [this, ptr, generation](TaskFormAction action) {
+                if (!live(ptr) || !ptr->task_form || ptr->task_form_generation != generation)
+                    return;
+                if (action == TaskFormAction::EditTitle)
+                    edit_task_field(*ptr, false);
+                else if (action == TaskFormAction::EditDate)
+                    edit_task_field(*ptr, true);
+                else if (action == TaskFormAction::Save)
+                    save_task_form(*ptr);
+                else {
+                    ptr->task_form.reset();
+                    seat_.update_text_input();
+                }
+                redraw();
+            });
     }
 
     void key(View& v, const ui::KeyEvent& e) {
@@ -3455,11 +3625,49 @@ private:
             redraw();
             return;
         }
+        if (v.theme_open) {
+            if (sym == XKB_KEY_Escape) {
+                theme_action(v, {ThemeViewActionKind::Close, {}, 0});
+            } else if (ctrl && sym == XKB_KEY_s) {
+                theme_action(v, {ThemeViewActionKind::Save, {}, 0});
+            } else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Page_Up ||
+                       sym == XKB_KEY_Page_Down) {
+                const float amount = (sym == XKB_KEY_Up || sym == XKB_KEY_Page_Up) ? -32.F : 32.F;
+                v.theme_view.scroll =
+                    std::clamp(v.theme_view.scroll + amount, 0.F, v.theme_view.max_scroll);
+            }
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
         if (v.task_form) {
             if (sym == XKB_KEY_Escape)
                 v.task_form.reset();
             else if (ctrl && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter))
                 save_task_form(v);
+            else if (ctrl && sym == XKB_KEY_Tab) {
+                if (v.task_form->fields.description_focused) {
+                    v.task_form->fields.description_focused = false;
+                    v.task_form->fields.description_editor->key(
+                        {.text = {}, .input_edit = ui::TextInputEdit{}});
+                } else
+                    focus_task_description(v.task_form->fields);
+            } else if (v.task_form->fields.description_focused) {
+                auto& editor = *v.task_form->fields.description_editor;
+                if (ctrl && (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x ||
+                             sym == XKB_KEY_X)) {
+                    auto text = editor.selected();
+                    if (!text.empty()) {
+                        editor.copy_text(text);
+                        if (sym == XKB_KEY_x || sym == XKB_KEY_X)
+                            editor.insert("");
+                    }
+                } else if (ctrl && (sym == XKB_KEY_v || sym == XKB_KEY_V))
+                    paste(v);
+                else
+                    editor.key(e);
+            } else if (sym == XKB_KEY_Tab)
+                focus_task_description(v.task_form->fields);
             else if (sym == XKB_KEY_t || sym == XKB_KEY_T)
                 edit_task_field(v, false);
             else if (sym == XKB_KEY_d || sym == XKB_KEY_D)
@@ -3503,8 +3711,14 @@ private:
             redraw();
             return;
         }
-        if (!ctrl && !v.preview && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && v.editor &&
-            v.editor->cursor == v.editor->anchor && markdown_path(v.session->note.path)) {
+        const bool task_space =
+            (!e.input_edit && (sym == XKB_KEY_space || e.text == " ")) ||
+            (e.input_edit && e.input_edit->commit == " " && e.input_edit->preedit.empty() &&
+             e.input_edit->before == 0 && e.input_edit->after == 0);
+        if (!ctrl && !e.modifiers.alt && !e.modifiers.super && !v.preview &&
+            (task_space || sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && v.editor &&
+            !v.editor->composing() && v.editor->cursor == v.editor->anchor &&
+            markdown_path(v.session->note.path)) {
             const auto source = v.session->document->text();
             if (auto begin = task_trigger_at(source, v.editor->cursor)) {
                 new_task(v, std::pair{*begin, v.editor->cursor});
@@ -3623,9 +3837,15 @@ private:
             return;
         }
         if (ctrl && (sym == XKB_KEY_t || sym == XKB_KEY_T)) {
-            light_ = !light_;
-            apply_palette();
-            config();
+            if (std::any_of(views_.begin(), views_.end(),
+                            [](const auto& view) { return view->theme_open; })) {
+                v.status = "Save or cancel the colour preview before switching themes.";
+                redraw();
+                return;
+            }
+            auto next = themes_;
+            select_theme(next, theme_appearance(themes_).light ? "Dark" : "Light");
+            publish_theme(std::move(next));
             redraw();
             return;
         }
@@ -3754,7 +3974,29 @@ private:
             redraw();
             return;
         }
+        if (v.theme_open) {
+            if (theme_view_pointer(v.theme_view, e, [this, &v](ThemeViewAction action) {
+                    theme_action(v, std::move(action));
+                })) {
+                redraw();
+                return;
+            }
+            if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left)
+                for (std::size_t i = v.buttons.size(); i-- > v.theme_first_button;)
+                    if (inside(v.buttons[i].first, e.x, e.y)) {
+                        auto action = v.buttons[i].second;
+                        action();
+                        break;
+                    }
+            redraw();
+            return;
+        }
         if (v.task_form) {
+            if (task_form_pointer(v.task_form->fields, e)) {
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
             if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left) {
                 for (std::size_t i = v.buttons.size(); i-- > v.task_form_first_button;) {
                     if (inside(v.buttons[i].first, e.x, e.y)) {
@@ -3763,12 +4005,8 @@ private:
                         break;
                     }
                 }
-            } else if (e.kind == ui::PointerEvent::Kind::scroll) {
-                if (e.scroll_y > 0)
-                    v.task_form->scroll += 12;
-                else
-                    v.task_form->scroll -= 12;
             }
+            seat_.update_text_input();
             redraw();
             return;
         }
@@ -3961,9 +4199,19 @@ private:
     void activate_menu(View& v, std::size_t index) {
         if (v.menu == View::Menu::settings) {
             if (index == 0) {
-                light_ = !light_;
+                close_menu(v);
+                for (auto& view : views_) {
+                    view->theme_open = false;
+                    view->theme_view.dragging = false;
+                }
                 apply_palette();
-                config();
+                v.theme_open = true;
+                ++v.theme_dialog_generation;
+                v.theme_view = {};
+                v.theme_draft = ThemeDraft(themes_);
+                v.theme_base_generation = theme_generation_;
+                v.help = false;
+                seat_.update_text_input();
             } else if (index == 1) {
                 close_menu(v);
                 v.help = true;
@@ -4080,8 +4328,7 @@ private:
                 v, r, rect, label, [this, ptr = &v, index] { activate_menu(*ptr, index); },
                 index == v.menu_index);
             if (settings && index == 0)
-                r.draw_text(light_ ? "Light" : "Dark", rect.right() - 56, rect.y + 7, 12,
-                            palette_.muted, 48);
+                r.draw_text(themes_.active, rect.right() - 92, rect.y + 7, 12, palette_.muted, 84);
             else if (settings && index == 2)
                 r.draw_text(format_as_you_type_ ? "On" : "Off", rect.right() - 32, rect.y + 7, 12,
                             palette_.muted, 28);
@@ -4513,10 +4760,10 @@ private:
         ui::AccessibleFrame accessible(accessibility_.active());
         v.buttons.clear();
         v.tooltips.clear();
-        r.fill_rect(bounds, palette_.background);
+        r.fill_background(bounds, palette_.background);
         float width = bounds.width, height = bounds.height;
         auto* ptr = &v;
-        r.fill_rect({0, 0, width, v.scratch ? 90.F : 116.F}, palette_.panel);
+        r.fill_background({0, 0, width, v.scratch ? 90.F : 116.F}, palette_.panel);
         r.draw_text(v.scratch ? "SCRATCH" : "NoTaker", 20, 15, v.scratch ? 12 : 20,
                     palette_.accent);
         if (v.scratch) {
@@ -4578,7 +4825,7 @@ private:
                     [this, ptr] { new_note(*ptr); }, false, Icon::new_note);
             }
             if (!v.showing_tasks) {
-                r.fill_rect({0, 116, 256, height - 146}, palette_.panel);
+                r.fill_background({0, 116, 256, height - 146}, palette_.panel);
                 r.draw_text(v.query.empty() ? "ENTRIES" : "SEARCH RESULTS", 20, 137, 11,
                             palette_.muted, 180);
                 std::vector<const Note*> filtered;
@@ -4705,8 +4952,8 @@ private:
             panel_height = std::min({230.F, height * .35F, std::max(0.F, v.editor_rect.height)});
             v.editor_rect.height -= panel_height;
             float top = height - 32 - panel_height;
-            r.fill_rect({v.editor_rect.x, top, width - v.editor_rect.x, panel_height},
-                        palette_.panel);
+            r.fill_background({v.editor_rect.x, top, width - v.editor_rect.x, panel_height},
+                              palette_.panel);
             r.draw_text(v.panel_title, v.editor_rect.x + 16, top + 12, 12, palette_.accent,
                         width - v.editor_rect.x - 180);
             button(v, r, {width - 54, top + 5, 34, 28}, "×", [ptr] {
@@ -4751,13 +4998,13 @@ private:
                 [this, ptr](TaskViewAction action) { task_action(*ptr, std::move(action)); });
         } else if (v.editor) {
             v.editor->focused = seat_.keyboard_surface() == v.window->surface() && !v.prompt &&
-                                !v.task_form && v.menu == View::Menu::none;
+                                !v.task_form && !v.theme_open && v.menu == View::Menu::none;
             if (v.preview)
                 preview(v, r, v.editor_rect);
             else
                 v.editor->draw(r, v.editor_rect, palette_);
         }
-        r.fill_rect({0, height - 30, width, 30}, palette_.panel);
+        r.fill_background({0, height - 30, width, 30}, palette_.panel);
         std::string status =
             v.status.empty() ? (v.session ? v.session->status : "Ready") : v.status;
         if (v.showing_tasks && v.task_undo_session &&
@@ -4804,7 +5051,7 @@ private:
             std::vector<std::string> help = {
                 "Ctrl+N  New entry       Ctrl+Shift+N  New notebook",
                 "Ctrl+Alt+N  New source file    Ctrl+Shift+H  Replace",
-                "Ctrl+Alt+T  New task · or ::task then Enter",
+                "Ctrl+Alt+T  New task · or ::task then Space",
                 "Ctrl+Shift+T  Tasks     Ctrl+Shift+D  Calendar",
                 "Ctrl+S  Save checkpoint     Ctrl+J  Scratch window",
                 "Ctrl+P  Preview/source     Ctrl+T  Light/dark theme",
@@ -4823,6 +5070,28 @@ private:
             }
         }
         draw_task_form(v, r, width, height);
+        if (v.theme_open) {
+            const auto dialog_generation = v.theme_dialog_generation;
+            v.theme_first_button = v.buttons.size();
+            draw_theme_view(
+                v.theme_view, v.theme_draft, r, palette_, width, height,
+                [this, ptr, &r, dialog_generation](ui::Rect rect, std::string label,
+                                                   std::function<void()> action, bool selected) {
+                    button(
+                        *ptr, r, rect, label,
+                        [this, ptr, dialog_generation, action = std::move(action)] {
+                            if (live(ptr) && ptr->theme_open &&
+                                ptr->theme_dialog_generation == dialog_generation)
+                                action();
+                        },
+                        selected);
+                },
+                [this, ptr, dialog_generation](ThemeViewAction action) {
+                    if (live(ptr) && ptr->theme_open &&
+                        ptr->theme_dialog_generation == dialog_generation)
+                        theme_action(*ptr, std::move(action));
+                });
+        }
         if (v.prompt) {
             ui::Rect box{std::max(12.F, (width - 440) / 2), std::max(48.F, (height - 150) / 2),
                          std::min(440.F, width - 24), 150};

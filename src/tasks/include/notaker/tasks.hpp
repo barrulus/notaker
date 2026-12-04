@@ -13,6 +13,7 @@ struct Task {
     std::optional<std::string> target;
     std::vector<std::string> depends_on;
     std::int64_t order{};
+    std::string description{};  // Optional Markdown; JSON-quoted with escaped newlines on disk.
 };
 
 struct TaskDiagnostic {
@@ -40,7 +41,8 @@ struct TaskEditResult {
 // Top-level ```task / ~~~task blocks. Restricted YAML-like, single-line fields:
 // id/title/target are plain or JSON quoted strings; done is true/false;
 // depends_on is an inline list of plain or JSON quoted IDs; order is an int64.
-// id and title are required; other fields default false/none/[]/0. Unknown
+// description is an optional string; JSON escapes encode its newlines/tabs.
+// id and title are required; other fields default false/none/[]/0/empty. Unknown
 // single-line fields and comments are retained. Unsupported syntax is diagnosed.
 TaskParseResult parse_tasks(std::string_view source);
 bool valid_task_date(std::string_view date);

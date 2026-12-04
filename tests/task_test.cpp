@@ -100,6 +100,97 @@ void lossless_edits() {
             "inserted optional values round-trip");
 }
 
+void descriptions() {
+    auto described = task("described", 8);
+    described.description =
+        "# Release notes café 🗒️\n\n- Preserve **Markdown** and [links](https://example.test).\n"
+        "```cpp\nstd::string path = \"C:\\\\notes\";\n```\n\tIndented detail\r\n";
+    const auto serialized = task_block(described);
+    const auto parsed = parse_tasks(serialized);
+    require(parsed.diagnostics.empty() && parsed.blocks.size() == 1 &&
+                parsed.blocks[0].task.description == described.description,
+            "multiline Unicode Markdown description round-trips without escaping its task fence");
+    require(serialized.find("description: \"") != std::string::npos &&
+                serialized.find("\\n") != std::string::npos,
+            "description is stored as a portable JSON-quoted string on one source line");
+    const auto another = task("another");
+    const auto multiple = parse_tasks(serialized + "\nProse between.\n" + task_block(another));
+    require(multiple.blocks.size() == 2 && multiple.blocks[1].task.id == another.id,
+            "fences inside a description never create extra live tasks or hide following tasks");
+
+    const std::string source =
+        "Before description.\r\n```task\r\n"
+        "id: described\r\ntitle: Task described\r\n"
+        "description: \"First\\n\\n**bold**\\t\\\\path\\n\\u00e9\"  \r\n"
+        "order: 8\r\ndone: false\r\ncustom: keep exactly\r\n"
+        "# Keep this comment\r\n```\r\nAfter description.\r\n";
+    const auto original = parse_tasks(source);
+    require(original.diagnostics.empty() && original.blocks.size() == 1 &&
+                original.blocks[0].task.description == "First\n\n**bold**\t\\path\né",
+            "escaped description source decodes without normalizing its handwritten bytes");
+    auto checked = original.blocks[0].task;
+    checked.done = true;
+    const auto completion = update_task(source, original.blocks[0], checked);
+    auto expected = source;
+    expected.replace(expected.find("done: false"), std::string("done: false").size(), "done: true");
+    require(completion && completion.source == expected,
+            "checking a task preserves exact description escape spelling and CRLF whitespace");
+    require(update_task(source, original.blocks[0], original.blocks[0].task).source == source,
+            "a no-op edit preserves the exact complete description source");
+
+    auto changed = original.blocks[0].task;
+    changed.description = described.description;
+    const auto edit = update_task(source, original.blocks[0], changed);
+    require(edit && parse_tasks(edit.source).blocks[0].task.description == described.description,
+            "editing a description persists all its Markdown and newline characters");
+    auto without_description = [](std::string text) {
+        const auto begin = text.find("description:");
+        if (begin != std::string::npos)
+            text.erase(begin, text.find('\n', begin) + 1 - begin);
+        return text;
+    };
+    require(without_description(edit.source) == without_description(source),
+            "description editing leaves prose, other fields, comments and extensions exact");
+    changed.description.clear();
+    const auto clear = update_task(edit.source, parse_tasks(edit.source).blocks[0], changed);
+    require(clear && clear.source == without_description(source) &&
+                parse_tasks(clear.source).blocks[0].task.description.empty(),
+            "clearing a description removes only that optional field");
+
+    const auto legacy = task_block(task("legacy"));
+    require(legacy.find("description:") == std::string::npos &&
+                parse_tasks(legacy).blocks[0].task.description.empty(),
+            "legacy tasks and empty descriptions need no additional stored field");
+    const auto plain =
+        parse_tasks("```task\nid: plain\ntitle: Plain\ndescription: A short note\n```\n");
+    require(plain.diagnostics.empty() && plain.blocks.size() == 1 &&
+                plain.blocks[0].task.description == "A short note",
+            "a handwritten single-line plain description remains supported");
+
+    for (const auto& invalid :
+         std::vector<std::string>{std::string("a\0b", 3), std::string("bad\x01", 4),
+                                  std::string("bad\x7f", 4), std::string("\xc3\x28", 2)}) {
+        auto bad = described;
+        bad.description = invalid;
+        require(!validate_tasks({bad}).empty() && !update_task(serialized, parsed.blocks[0], bad),
+                "invalid controls or UTF-8 in descriptions are rejected before source mutation");
+        bool rejected = false;
+        try {
+            (void)task_block(bad);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "serializer rejects invalid description text");
+    }
+    for (const auto value : {"\"bad\\u0000text\"", "\"bad\\u0001text\"", "\"bad\\u007ftext\"",
+                             "\"bad\\ud800text\"", "[not, text]", "\"unterminated"}) {
+        const auto malformed = parse_tasks(
+            "```task\nid: bad\ntitle: Bad\ndescription: " + std::string(value) + "\n```\n");
+        require(malformed.blocks.empty() && diagnostic_for(malformed.diagnostics, "bad"),
+                "malformed description fields remain diagnosed and are not indexed as tasks");
+    }
+}
+
 void source_guards() {
     const auto alpha = task("alpha", 12);
     const auto beta = task("beta", 24);
@@ -281,6 +372,8 @@ void storage_integration() {
     Library library(temporary.path);
     auto first = task("first", 1000);
     first.target = "2028-02-29";
+    first.description =
+        "Release checklist\n\n- Preserve Markdown notes café.\n```text\nextra detail\n```";
     auto second = task("second", 2000);
     second.depends_on = {first.id};
     auto first_block = task_block(first);
@@ -345,8 +438,9 @@ void storage_integration() {
     const auto date_revision = library.history(note).front();
     const auto persisted = parse_tasks(library.load(note.path).body).blocks;
     require(persisted.size() == 2 && persisted[0].task.done && persisted[0].task.order == 1000 &&
-                persisted[0].task.target == "2028-02-29" && persisted[1].task.order == 500 &&
-                persisted[1].task.target == "2029-03-01" &&
+                persisted[0].task.target == "2028-02-29" &&
+                persisted[0].task.description == first.description &&
+                persisted[1].task.order == 500 && persisted[1].task.target == "2029-03-01" &&
                 persisted[1].task.depends_on == std::vector<std::string>{"first"},
             "reorder and date saves retain independent completion, priority and dependencies");
     require(library.revision_body(note, checkbox_revision) == checked &&
@@ -396,6 +490,7 @@ void storage_integration() {
 int main() {
     try {
         lossless_edits();
+        descriptions();
         source_guards();
         parsing_and_commands();
         dates_and_priority();

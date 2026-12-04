@@ -97,7 +97,7 @@ class TaskScenario(ChromeScenario):
         self.click("notaker", pane_x + 22, pane_y + 52)  # All filter.
         self.screenshot("01-priority-future-before-today")
         require(body(journal) == original, "Opening tasks changed note source")
-        self.click("notaker", pane_x + 48, first_row + 21)
+        self.click("notaker", pane_x + 42, first_row + 18)
         wait_for(
             "future task checkbox saved",
             lambda: task_fields(body(journal))["future"]["done"] is True,
@@ -116,7 +116,7 @@ class TaskScenario(ChromeScenario):
 
         self.drag(
             "notaker",
-            (pane_x + 17, first_row + 2 * 98 + 21),
+            (pane_x + 17, first_row + 2 * 38 + 18),
             (pane_x + 17, first_row + 8),
         )
 
@@ -135,7 +135,7 @@ class TaskScenario(ChromeScenario):
             key: value["order"] for key, value in task_fields(body(journal)).items()
         }
         window = self.window("notaker")
-        self.click("notaker", window["w"] - 147, first_row + 70)  # Edit first task.
+        self.click("notaker", window["w"] - 39, first_row + 18)  # Edit first task.
         self.key("d")  # Target-date prompt in task form.
         self.key("a", ctrl=True)
         new_target = (today + datetime.timedelta(days=7)).isoformat()
@@ -161,16 +161,21 @@ class TaskScenario(ChromeScenario):
         require(reordered(), "Opening the calendar reordered tasks by date")
 
         open_view()
-        self.click("notaker", pane_x + 100, first_row + 70)  # Source-note link.
+        self.click("notaker", pane_x + 100, first_row + 18)  # Source-note link.
         self.copied_text(b"Task smoke source")
         self.key("End", ctrl=True)
         self.type_text("\n::task")
         prior = len(events(trace))
-        self.key("Return")
+        self.key("space")
         wait_for("inline task form", lambda: event_after(prior, "task_form_opened"))
         self.type_text("Created through inline command")
         self.key("Return")
-        self.screenshot("05-inline-task-form")
+        self.key("Tab")  # Focus the multiline description field.
+        description = (
+            "Context for this task.\n\n- [ ] Check the details\n- [ ] Write a summary"
+        )
+        self.type_text(description)
+        self.screenshot("05-task-description")
         prior = len(events(trace))
         self.key("Return", ctrl=True)
         wait_for("inline task created", lambda: event_after(prior, "task_created"))
@@ -187,6 +192,10 @@ class TaskScenario(ChromeScenario):
 
         created_task = wait_for("new task persisted in source note", created)
         require(created_task["id"], "Created task has no stable ID")
+        require(
+            created_task.get("description") == description,
+            "Multiline description was not saved",
+        )
         require("::task" not in body(journal), "Inline trigger was left behind")
         self.key("s", ctrl=True)
         self.key("q", ctrl=True)

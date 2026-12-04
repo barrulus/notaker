@@ -21,6 +21,7 @@ enum class Icon {
     new_note,
     close,
     chevron_down,
+    chevron_up,
 };
 
 namespace icon_detail {
@@ -192,6 +193,10 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
         case Icon::close:
             p.line(6, 6, 18, 18);
             p.line(18, 6, 6, 18);
+            break;
+        case Icon::chevron_up:
+            p.line(6, 15, 12, 9);
+            p.line(12, 9, 18, 15);
             break;
         case Icon::chevron_down:
             p.line(6, 9, 12, 15);

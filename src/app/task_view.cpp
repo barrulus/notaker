@@ -5,7 +5,8 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
-#include <unordered_map>
+
+#include "icons.hpp"
 
 namespace notaker {
 namespace {
@@ -69,10 +70,8 @@ void draw_task_view(TaskViewState& state, const std::vector<TaskViewEntry>& entr
         return;
 
     std::vector<const TaskViewEntry*> ordered;
-    std::unordered_map<std::string, const TaskViewEntry*> by_id;
     for (const auto& entry : entries) {
         ordered.push_back(&entry);
-        by_id.emplace(entry.task.id, &entry);
     }
     std::stable_sort(ordered.begin(), ordered.end(), [](auto* a, auto* b) {
         if (a->task.order != b->task.order)
@@ -93,15 +92,8 @@ void draw_task_view(TaskViewState& state, const std::vector<TaskViewEntry>& entr
                                               entry->task.target == state.selected_date))
             visible.push_back(entry);
 
-    auto row_height = [&state](const TaskViewEntry& entry) {
-        float height = 92;
-        if (state.expanded_id == entry.task.id)
-            height += 38 + 26 * (entry.task.depends_on.size() + entry.warnings.size());
-        return height;
-    };
-    float total_height = 0;
-    for (const auto* entry : visible)
-        total_height += row_height(*entry) + 6;
+    constexpr float row_height = 36, row_gap = 2;
+    const float total_height = visible.size() * (row_height + row_gap);
     float header_height = 98, filter_x = 0;
     for (const auto& [filter, label] : filters) {
         (void)label;
@@ -122,7 +114,7 @@ void draw_task_view(TaskViewState& state, const std::vector<TaskViewEntry>& entr
         auto week_count = (offset + static_cast<unsigned>(last.day()) + 6) / 7;
         header_height += 94 + week_count * (bounds.height < 500 ? 32 : 42);
     }
-    state.scroll_entire = state.calendar || bounds.height < header_height + 98;
+    state.scroll_entire = state.calendar || bounds.height < header_height + row_height + row_gap;
     float full_height =
         state.scroll_entire ? header_height + std::max(44.F, total_height) : total_height;
     float scroll_height =
@@ -217,7 +209,8 @@ void draw_task_view(TaskViewState& state, const std::vector<TaskViewEntry>& entr
                     state.selected_date = date;
                     // Reveal the first task after choosing a day, including in
                     // short scratch windows where the month occupies the pane.
-                    state.scroll = std::max(0.F, header_height + 98 - pane_height);
+                    state.scroll =
+                        std::max(0.F, header_height + row_height + row_gap - pane_height);
                 },
                 state.selected_date == date);
             if (task_count)
@@ -296,84 +289,75 @@ void draw_task_view(TaskViewState& state, const std::vector<TaskViewEntry>& entr
     for (std::size_t index = 0; index < visible.size(); ++index) {
         const auto& entry = *visible[index];
         const auto& task = entry.task;
-        float height = row_height(entry);
-        ui::Rect row{x, row_y, bounds.width - 5, height};
-        row_y += height + 6;
+        ui::Rect row{x, row_y, bounds.width - 5, row_height};
+        row_y += row_height + row_gap;
         if (row.intersect(state.list_bounds).empty())
             continue;
         auto id = task.id;
         auto next_id = index + 1 < visible.size() ? visible[index + 1]->task.id : std::string{};
-        ui::Rect grip{row.x + 4, row.y + 6, 26, 30};
+        ui::Rect grip{row.x + 2, row.y + 4, 24, 28};
         state.rows.push_back(
             {row.intersect(state.list_bounds), grip.intersect(state.list_bounds), id, next_id});
-        r.draw_box(row, {.fill = state.drag_id == id ? palette.selection : palette.panel,
-                         .radius = ui::Corners::all(6)});
-        r.draw_text("≡", grip.x + 4, grip.y + 5, 19, palette.muted, 22);
+        r.draw_box(row, {.fill = palette.panel, .radius = ui::Corners::all(4)});
+        std::string accessible_name = "Open task: " + task.title + " · " + entry.note_title;
+        if (task.target)
+            accessible_name += " · " + *task.target;
+        if (entry.blocked && !task.done)
+            accessible_name += " · Blocked by prerequisites";
+        for (const auto& warning : entry.warnings)
+            accessible_name += " · " + warning;
+        // Register the row first so checkbox/pencil hit targets take precedence
+        // in the application's reverse-order button dispatch. The grip is
+        // handled separately by task_view_pointer, before button dispatch.
         row_button(
-            {row.x + 32, row.y + 6, 32, 30}, task.done ? "✓" : "□",
+            row, "",
+            [emit, id, note_id = entry.note_id] {
+                emit({TaskViewActionKind::SelectSource, id, note_id});
+            },
+            state.drag_id == id, accessible_name);
+        r.draw_text("≡", grip.x + 4, grip.y + 4, 18, palette.muted, 20);
+        row_button(
+            {row.x + 28, row.y + 4, 28, 28}, "",
             [emit, id] { emit({TaskViewActionKind::ToggleDone, id, {}}); }, task.done,
             "Completed: " + task.title, true);
-        r.draw_text(task.title, row.x + 72, row.y + 8, 14, task.done ? palette.muted : palette.text,
-                    row.width - 82);
-        std::string detail = task.target.value_or("No target date");
-        if (entry.blocked && !task.done)
-            detail += " · Blocked";
-        if (!entry.warnings.empty())
-            detail += " · Check task";
-        r.draw_text(detail, row.x + 72, row.y + 30, 11,
-                    entry.warnings.empty() ? palette.muted : palette.error, row.width - 82);
-        float source_width = std::max(54.F, row.width - 164);
-        row_button({row.x + 8, row.y + 56, source_width, 28},
-                   entry.note_title.empty() ? "Open note" : entry.note_title,
-                   [emit, id, note_id = entry.note_id] {
-                       emit({TaskViewActionKind::SelectSource, id, note_id});
-                   });
+        r.draw_box({row.x + 35, row.y + 11, 14, 14},
+                   {.fill = ui::Color::rgba(0),
+                    .radius = ui::Corners::all(2),
+                    .border_width = 1,
+                    .border = task.done ? palette.accent : palette.muted});
+        if (task.done)
+            draw_icon(r, {row.x + 35, row.y + 11, 14, 14}, Icon::check, palette.accent);
+        const ui::Rect edit{row.right() - 32, row.y + 4, 28, 28};
         row_button(
-            {row.x + source_width + 12, row.y + 56, 52, 28}, "Edit",
-            [emit, id] { emit({TaskViewActionKind::Edit, id, {}}); }, false,
+            edit, "", [emit, id] { emit({TaskViewActionKind::Edit, id, {}}); }, false,
             "Edit task: " + task.title);
-        row_button(
-            {row.x + source_width + 68, row.y + 56, 88, 28}, "Details",
-            [&state, id] { state.expanded_id = state.expanded_id == id ? "" : id; },
-            state.expanded_id == id, "Task details: " + task.title);
-        if (state.expanded_id == id) {
-            float detail_y = row.y + 94;
-            row_button({row.x + 8, detail_y, 42, 28}, "↑",
-                       [emit, id, previous = index > 0 ? visible[index - 1]->task.id : id] {
-                           if (previous != id)
-                               emit({TaskViewActionKind::Reorder, id, previous});
-                       });
-            row_button({row.x + 54, detail_y, 42, 28}, "↓",
-                       [emit, id, index, size = visible.size(),
-                        after_next = index + 2 < visible.size() ? visible[index + 2]->task.id
-                                                                : std::string{}] {
-                           if (index + 1 < size)
-                               emit({TaskViewActionKind::Reorder, id, after_next});
-                       });
-            row_button({row.x + 102, detail_y, 100, 28}, "Clear date",
-                       [emit, id] { emit({TaskViewActionKind::SetTarget, id, {}}); });
-            detail_y += 36;
-            for (const auto& dependency : task.depends_on) {
-                auto found = by_id.find(dependency);
-                std::string label =
-                    found == by_id.end()
-                        ? "Missing prerequisite: " + dependency
-                        : std::string(found->second->task.done ? "✓ " : "Waiting: ") +
-                              found->second->task.title;
-                if (found == by_id.end())
-                    r.draw_text(label, row.x + 12, detail_y + 4, 12, palette.error, row.width - 24);
-                else
-                    row_button({row.x + 8, detail_y, row.width - 16, 24}, label,
-                               [emit, dependency, note_id = found->second->note_id] {
-                                   emit({TaskViewActionKind::SelectSource, dependency, note_id});
-                               });
-                detail_y += 26;
-            }
-            for (const auto& warning : entry.warnings) {
-                r.draw_text(warning, row.x + 12, detail_y + 4, 12, palette.error, row.width - 24);
-                detail_y += 26;
+        draw_icon(r, {edit.x + 5, edit.y + 5, 18, 18}, Icon::rename, palette.muted);
+        const bool issue = !entry.warnings.empty();
+        const bool blocked = entry.blocked && !task.done;
+        float right = edit.x - 8;
+        if (issue || blocked) {
+            if (issue)
+                r.draw_text("!", right - 12, row.y + 10, 12, palette.error, 12);
+            else {
+                icon_detail::Painter lock{r, {right - 14, row.y + 11, 14, 14}, palette.muted};
+                lock.box(5, 11, 14, 10, 2);
+                lock.arc(12, 11, 5, icon_detail::Painter::pi, icon_detail::Painter::pi);
+                lock.line(12, 15, 12, 18);
             }
         }
+        if (row.width >= 560 || issue || blocked)
+            right -= 20;
+        if (task.target) {
+            r.draw_text(*task.target, right - 76, row.y + 11, 11, palette.muted, 76);
+        }
+        if (row.width >= 560 || task.target)
+            right -= 86;
+        if (row.width >= 560 && !entry.note_title.empty()) {
+            r.draw_text(entry.note_title, right - 140, row.y + 10, 12, palette.muted, 130);
+            right -= 150;
+        }
+        r.draw_text(task.title, row.x + 64, row.y + 9, 14, task.done ? palette.muted : palette.text,
+                    std::max(12.F, right - row.x - 64));
         if (!state.drag_id.empty() && state.drag_id != id &&
             row.contains(state.drag_x, state.drag_y)) {
             float line_y = state.drag_y < row.y + row.height / 2 ? row.y : row.bottom();

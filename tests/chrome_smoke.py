@@ -276,10 +276,84 @@ class ChromeScenario(Scenario):
 
         original_theme = self.ui().get("light", False)
         self.settings(0)
+        window = self.window("notaker")
+        theme_width = min(620, window["w"] - 24)
+        theme_height = min(650, window["h"] - 32)
+        theme_x = (window["w"] - theme_width) / 2
+        theme_y = (window["h"] - theme_height) / 2
+        theme_body_y = theme_y + 46
+        self.click("notaker", theme_x + 100, theme_body_y + 15)
+        self.click(
+            "notaker", theme_x + 100, theme_body_y + (53 if original_theme else 87)
+        )
+        self.click("notaker", theme_x + theme_width - 136, theme_y + theme_height - 24)
         wait_for(
             "theme from settings gear",
             lambda: self.ui().get("light", False) != original_theme,
         )
+        self.click("notaker", theme_x + 100, theme_body_y + 55)
+        self.type_text("Smoke palette")
+        self.key("Return")
+
+        def theme_state():
+            path = self.library / ".notaker" / "theme.json"
+            return json.loads(path.read_text()) if path.exists() else {}
+
+        wait_for(
+            "named colour set saved",
+            lambda: theme_state().get("active") == "Smoke palette",
+        )
+        self.click("notaker", theme_x + 100, theme_body_y + 99)
+        self.key("a", ctrl=True)
+        self.type_text("70")
+        self.key("Return")
+        assert theme_state()["sets"]["Smoke palette"]["opacity"] == 1
+        self.click("notaker", theme_x + theme_width - 136, theme_y + theme_height - 24)
+        wait_for(
+            "background opacity saved",
+            lambda: (
+                abs(
+                    theme_state()
+                    .get("sets", {})
+                    .get("Smoke palette", {})
+                    .get("opacity", 1)
+                    - 0.7
+                )
+                < 0.001
+            ),
+        )
+        self.click("notaker", theme_x + 100, theme_body_y + 232)
+        self.key("a", ctrl=True)
+        self.type_text("#E5EEE0")
+        self.key("Return")
+        assert (
+            theme_state()["sets"]["Smoke palette"]["colors"].get("background")
+            != "#E5EEE0"
+        )
+        self.click("notaker", theme_x + theme_width - 136, theme_y + theme_height - 24)
+        wait_for(
+            "custom background colour saved",
+            lambda: (
+                theme_state()
+                .get("sets", {})
+                .get("Smoke palette", {})
+                .get("colors", {})
+                .get("background")
+                == "#E5EEE0"
+            ),
+        )
+        self.screenshot("05-custom-colours-and-opacity")
+        saved_theme = theme_state()
+        self.click("notaker", theme_x + 100, theme_body_y + 99)
+        self.key("a", ctrl=True)
+        self.type_text("20")
+        self.key("Return")
+        self.key("Escape")
+        assert theme_state() == saved_theme
+        self.settings(0)
+        self.click("notaker", theme_x + theme_width - 100, theme_body_y + 55)
+        wait_for("custom set deleted", lambda: not theme_state().get("sets"))
+        self.click("notaker", theme_x + theme_width - 57, theme_y + theme_height - 24)
         self.settings(1)
         self.screenshot("05-settings-shortcuts")
         self.key("Escape")

@@ -310,7 +310,7 @@ void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
                 break;
             }
         if (code)
-            r.fill_rect({text_x() - 8, y - 1, rect.width - 66, line_height()}, p.panel);
+            r.fill_background({text_x() - 8, y - 1, rect.width - 66, line_height()}, p.panel);
         const auto line = document->line_at(row.begin);
         if (row.begin == document->line_start(line))
             r.draw_text(std::to_string(line + 1), rect.x + 10, y + 1, font_size * .72F, p.muted,
