@@ -560,6 +560,7 @@ std::vector<CodeFence> code_fences(std::string_view source) {
             continue;
         CodeFence fence;
         fence.language = parsed.language;
+        fence.nested = parsed.lists != 0 || parsed.quotes != 0;
         fence.source_verified = openings[f].has_value();
         fence.open_begin = first.begin;
         fence.content_begin = first.next;

@@ -15,6 +15,12 @@ The implementation and gap-completion work are present. The design and acceptanc
 
 Completed gap work covers Markdown heading navigation, nested-fence tool editing, attachment-import cancellation, editor hover/autoscroll and portable scratch preferences. Release checks include fault injection, upgrade and relocation from the initial package, real clipboard and drag/drop producers, fractional-scale protocol/buffer checks, stock niri routing, and a fully discovered 10,000-note library with compositor presentation feedback. See the validation record for input-method and screen-reader interoperability and the limits of isolated desktop testing. Source editing plus preview remains the selected implementation; rich formatted editing and other OS backends are future work.
 
+## Task prototype extension — 2026-12-04
+
+Embedded tasks are implemented as readable fenced blocks in Markdown notes, indexed across the library and open drafts. Inline `::task` / `::Task::` plus Enter opens creation; forms edit titles, date targets and prerequisites. The task list supports completion, manual priority ordering, source-note navigation, dependency details and filters. A month/day calendar groups by target date while retaining priority order within each day. Dates and priority are independent.
+
+Task changes share document undo, atomic note saves, native revision history and external-edit recovery. The app rejects dependency cycles and completion with unfinished prerequisites. No notification service, recurring scheduler or calendar protocol is added. Git remains an external folder workflow; there is no repository setup, auto-commit or Git status UI. See README and storage documentation for use and data format, and validation notes for tested scope.
+
 ## Agreed direction and proposed defaults
 
 The agreed constraints are no TypeScript, Electron, Qt, or GTK; ordinary portable data files; Linux first while keeping portability; and a custom interface following Rummage's approach. Use focused libraries for graphics, fonts, parsing, and Unicode rather than an external widget toolkit.

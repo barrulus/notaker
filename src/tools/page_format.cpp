@@ -274,6 +274,10 @@ FormatPageResult format_page(std::string_view source, std::string_view language,
         for (const auto& fence : fences) {
             if (cancel())
                 return result;
+            // Task blocks are application metadata. Even an explicit external
+            // formatter configuration must not rewrite their IDs or fields.
+            if (canonical_language(fence.language) == "task")
+                continue;
             while (scanned < fence.open_begin)
                 if (source[scanned++] == '\n')
                     ++line;

@@ -74,6 +74,17 @@ int main(int argc, char** argv) {
         const auto self = fs::canonical(argv[0]).string();
         options.formatters["cpp"] = {self, "--format"};
         options.formatters["python"] = {self, "--format"};
+        options.formatters["task"] = {self, "--format"};
+        const std::string task_source =
+            "# Tasks\r\n~~~task\r\nid: unchanged\r\ntitle: Keep value=1\r\n"
+            "done: false\r\ncustom: preserve=1\r\n~~~\r\n\r\n"
+            "```cpp\nint x=1;\n```\n";
+        const auto task_result = format_page(task_source, "markdown", true, options);
+        require(task_result.formatted == replace_all(task_source, "int x=1;", "int x = 1;") &&
+                    task_result.formatted_blocks == 1 && task_result.changed_blocks == 1 &&
+                    task_result.skipped_blocks == 0 && task_result.issues.empty(),
+                "reserved task fences remain byte-exact even with a configured task formatter, "
+                "while ordinary code still formats without spurious task warnings");
         const std::string source =
             "# Keep **prose** [link](https://example.com)\r\n\r\n"
             "```cpp\r\nint x=1;\r\n```\r\n\r\n"

@@ -2,6 +2,29 @@
 
 Recorded on 2026-12-03, x86_64 Linux, Intel Core Ultra 9 275HX and the pinned Nix environment. Desktop tests use private compositors, buses, configuration directories and temporary libraries; they do not modify the user's running desktop or notes. Rendering uses Mesa llvmpipe.
 
+## Embedded tasks — 2026-12-04
+
+Release and AddressSanitizer/UndefinedBehaviorSanitizer builds pass all **10 CTest suites**, including the offscreen task-view test (`ASAN_OPTIONS=detect_leaks=0` for the sanitizer run). C++ formatting, Python syntax and whitespace checks pass.
+
+The task prototype adds core tests for lossless fenced-block edits, unknown fields and CRLF preservation, malformed and duplicate IDs, stale spans, actual calendar dates, overlapping dependency cycles, missing prerequisites, and priority ordering independent of target dates. Nested code examples remain examples. Page-format tests verify that reserved task metadata bypasses configured formatters while ordinary code blocks still format.
+
+The task storage integration exercises checkbox, date and rank edits through Document undo/redo and Library save/checkpoint/restore. It verifies preserved prose/extensions, timestamped immutable history, recovery on external-file conflicts without overwrite, and no Git repository creation. These checks use temporary libraries.
+
+`notaker-task-view-test` uses the real renderer and pointer controller with surfaceless Mesa llvmpipe. It passes checks for future-dated high-priority tasks appearing first, selected-day priority order, completion controls and checkbox accessibility, filters, source/prerequisite navigation, priority dragging, dragging onto a calendar day, month navigation and scrolling a 64-pixel-high task pane in a minimum-size scratch window. The list, calendar and tiny-pane images were inspected. This target is enabled by `NOTAKER_PLATFORM_SMOKE` and included in CTest when enabled.
+
+The full native application smoke scenario is present in `tests/tasks_smoke.py`. Its run was blocked **before app launch**: the isolated Umbriel compositor could not allocate buffers because `/dev/udmabuf` was absent. It is not recorded as a GUI pass. Offscreen rendering does not validate compositor routing, real keyboard/clipboard dispatch, or the complete creation modal. Those remain desktop checks for this extension; earlier desktop acceptance records below describe the earlier application version.
+
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DNOTAKER_PLATFORM_SMOKE=ON
+cmake --build build-release -j 4
+ctest --test-dir build-release --output-on-failure
+LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
+  ./build-release/notaker-task-view-test /tmp/notaker-task-view
+python3 tests/tasks_smoke.py --binary build-release/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-tasks-desktop
+```
+
 ## Mixed-language formatting
 
 The [format-as-you-type setting](screenshots/format-as-you-type.png) is off by default and persists per library. F6 previews changes to every labelled fence; automatic formatting applies them after a one-second pause. A [mixed page with a malformed Python block](screenshots/mixed-page-formatting.png) demonstrates valid Python/C++ blocks formatting while prose, the failing block, and the selected prose range remain intact.

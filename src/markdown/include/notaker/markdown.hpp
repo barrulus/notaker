@@ -46,6 +46,9 @@ struct CodeFence {
     // Empty unlabelled blocks may have no parser-backed source location. They can
     // be displayed, but changing their payload is refused rather than guessing.
     bool source_verified{};
+    // Parser-derived container context; indentation alone cannot distinguish a
+    // top-level fence from a continuation inside a list.
+    bool nested{};
     // Parser-derived payload and byte mapping, including nested container prefixes.
     std::string text, original_content, continuation_prefix, newline{"\n"};
     std::vector<CodeSourceRange> source_ranges;

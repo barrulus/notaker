@@ -45,6 +45,8 @@ The note toolbar uses icons with hover labels and accessible names. The settings
 | Next/previous notebook | Ctrl+Tab / Ctrl+Shift+Tab |
 | Save a revision checkpoint | Ctrl+S |
 | Open scratch | Ctrl+J |
+| New embedded task | Ctrl+Alt+T, or `::task` then Enter |
+| Task list / calendar | Ctrl+Shift+T / Ctrl+Shift+D |
 | Source/Markdown preview | Ctrl+P |
 | Search all notes / find in current note | Ctrl+F / Ctrl+Shift+F |
 | Replace all in current note | Ctrl+Shift+H |
@@ -72,6 +74,16 @@ F6 formats every labelled code fence on the page, using each block’s language,
 Enable **Settings → Format as you type** to apply formatting automatically after a one-second typing pause. It is off by default and remembered per library. The main and scratch windows share one formatting job for a shared note. Newer edits discard stale results, caret and selection positions are remapped, and undo/redo does not immediately trigger formatting again. Input-method composition and mouse selection defer formatting. Ctrl+F6 remains the explicit language-server action for the block at the cursor.
 
 Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The Save to selector changes the current capture's notebook, saving and moving an existing entry while preserving its identity and relative links. New starts another entry in the selected notebook. Journal remains the default destination. Scratch preferences use a library-relative path, so moving the complete library preserves the last entry; older absolute-path preferences migrate automatically. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. Libraries can also be tracked with Git; commit notes, attachments, identities and native history together. See the [Git compatibility notes](docs/storage.md#git-repositories) before using branch checkouts. See [storage and recovery](docs/storage.md).
+
+## Embedded tasks
+
+Type `::task` (or `::Task::`) and press Enter in a Markdown note to open task creation. The command is ignored inside code. Ctrl+Alt+T creates a task at the end of the current note. Give it a title, optionally select a target date and prerequisites, then choose Create task (Ctrl+Enter). T and D edit title and date in the form; Escape cancels without removing a typed command. The form scrolls in small scratch windows.
+
+The **Tasks** and **Calendar** buttons open library-wide views. Tasks have a checkbox, a source-note link and an edit action. Drag the grip to reorder priority; expanded details also provide Up/Down controls and links to prerequisites. Filters show active, completed, blocked or undated tasks. Incomplete prerequisites block completion; dependency cycles and missing or duplicate IDs are reported. Deleting a source note removes its tasks from the list and can leave visible missing dependencies.
+
+Priority and dates are independent. A high-priority task can be due weeks away. Selecting a calendar day shows that day's tasks in the same priority order as the main list. Dragging a task onto a day changes only its target date. Edit the date or clear it to remove the target; targets are date-only planning markers, with overdue highlighting. There are no notifications, recurring schedules or calendar service connections.
+
+Tasks live in readable fenced `task` blocks inside their source notes. List edits use the same autosave, conflict protection and native history as note edits. Undo/redo in the task view reverses task actions, including a reorder spanning multiple notes, after checking that the affected notes still match. Source editing retains ordinary per-note undo. Restoring a note revision also restores its tasks. The index is rebuilt from notes and open drafts, with no separate task database. See the [task format](docs/storage.md#embedded-task-format).
 
 ## Compositor rules
 

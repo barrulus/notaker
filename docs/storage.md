@@ -94,3 +94,26 @@ Histories from divergent branches use distinct revision IDs, so both sets of sna
 ## Fault and format verification
 
 The `storage_faults` test exercises deterministic mid-copy cancellation, partial attachment writes using a file-size resource limit, permission-denied note replacement, preservation of file permissions, and a writer terminated inside a temporary-file write. The resource-limit case is a short-write/EFBIG surrogate, not a claim to simulate every full-disk or hardware failure. It also relocates an entire library and verifies note identities, ordinary file content, relative attachments, revision checksums, subsequent writes, and reopening. Unsupported/malformed manifests are checked for rejection without filesystem changes; version 1 extension fields remain untouched. The `document_storage` test covers concurrent discovery/saves and interrupted move recovery. When Git is available at build time, `git_history` uses temporary real repositories to exercise clone/checkout, exact bytes with `core.autocrlf` and `ident`, identity-only branch replacement, divergent-history merging/restoration, unchanged Git internals, preserved user rules, and lock replacement before/during writes. It never uses the application's source repository or a user's note library.
+
+## Embedded task format
+
+A task is a top-level fenced Markdown block with the exact info string `task`:
+
+````text
+```task
+id: "a2f75429-8940-4ca8-9a36-87b6826c2f9a"
+title: "Prepare release notes"
+done: false
+target: "2026-12-20"
+depends_on: ["01807058-5e39-4c9a-b8ad-8c75d43cbde1"]
+order: 2048
+```
+````
+
+The application generates IDs and ordering values. IDs stay stable when a note or task is renamed or moved. `id` and `title` are required; omitted `done`, `depends_on` and `order` default to false, an empty list and zero. Omit `target` for an undated task. `order` is a signed 64-bit integer; lower values have higher priority, with ID as a deterministic tie-breaker. Dates do not participate in priority ordering. Dragging usually changes one ordering value; exhausted or tied gaps are renumbered across affected notes. Those separate note saves are not a multi-file transaction; an external conflict can interrupt a renumbering and is surfaced through normal save recovery.
+
+This is a deliberately small field format, not a general YAML parser. String values may be plain single-line text or JSON-quoted strings. `done` accepts true/false, `target` a valid YYYY-MM-DD date, and `depends_on` an inline list of IDs. Use JSON quotes for punctuation-sensitive strings. IDs contain letters, digits, dots, underscores or hyphens, start with a letter/digit and are at most 128 characters. The application writes quoted strings. Single-line unknown fields and comment lines survive edits; unsupported structures and malformed tasks are reported without rewriting their contents. Task blocks inside ordinary code examples, lists or blockquotes are not indexed as tasks.
+
+The note is the authoritative record. Checkbox, target and priority changes preserve unrelated prose, other blocks and unknown fields. Source spans are checked before each edit, and an open task form refuses to save if its note changed. Library saves retain the existing external-edit guards and recovery behavior. Duplicate IDs, missing prerequisites and cycles are visible task issues; they are not repaired by guessing. A task may depend on tasks in other notes. Checking off a blocked task is refused; reopening a prerequisite does not silently reopen already completed dependants.
+
+No calendar or task database is required for backup or folder-based Git operations. Commit the same note, identity and history files described above. NoTaker does not create repositories or commits, perform Git synchronization or resolve Git merges in the UI.

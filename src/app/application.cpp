@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <iostream>
 #include <jpeglib.h>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -23,6 +24,7 @@
 #include <notaker/markdown.hpp>
 #include <notaker/page_format.hpp>
 #include <notaker/tools.hpp>
+#include <numeric>
 #include <png.h>
 #include <poll.h>
 #include <rummage/core/event_loop.hpp>
@@ -45,6 +47,7 @@
 
 #include "editor/editor.hpp"
 #include "icons.hpp"
+#include "task_view.hpp"
 
 namespace notaker {
 namespace fs = std::filesystem;
@@ -229,12 +232,43 @@ struct LanguageServerState {
     std::shared_ptr<LanguageServerSession> session;
 };
 
+struct TaskForm {
+    Task task;
+    std::shared_ptr<Session> session;
+    std::optional<TaskBlock> original;
+    std::uint64_t version{};
+    std::size_t begin{}, end{};
+    float scroll{};
+    std::string error;
+};
+
+struct TaskRecord {
+    TaskBlock block;
+    Note note;
+    std::shared_ptr<Session> session;
+};
+
+struct TaskUndoChange {
+    std::shared_ptr<Session> session;
+    std::size_t begin{};
+    std::string before, after;
+    std::size_t before_size{}, after_size{}, before_hash{}, after_hash{};
+};
+
 struct View {
     std::unique_ptr<ui::Window> window;
     bool scratch{}, preview{}, closing{}, help{}, awaiting_initial{};
     std::shared_ptr<Session> session;
     std::unique_ptr<Editor> editor;
     std::string notebook = "Journal", query, status;
+    bool showing_tasks{};
+    TaskViewState task_view;
+    std::optional<TaskForm> task_form;
+    std::shared_ptr<Session> task_undo_session;
+    std::vector<std::vector<TaskUndoChange>> task_undo, task_redo;
+    std::vector<TaskUndoChange> task_batch;
+    bool collecting_task_batch{};
+    std::size_t task_form_first_button{};
     std::set<std::string> search_matches;
     std::map<std::string, std::string> selected_by_notebook;
     std::map<std::string, std::weak_ptr<Session>> selected_sessions;
@@ -494,6 +528,11 @@ class Application {
     std::vector<std::unique_ptr<View>> views_;
     std::map<std::string, std::shared_ptr<Session>> sessions_;
     std::vector<Note> notes_;
+    bool task_index_dirty_{true};
+    std::vector<TaskRecord> task_records_;
+    std::vector<TaskViewEntry> task_entries_;
+    std::vector<std::string> task_errors_;
+    std::set<std::string> task_invalid_ids_;
     std::shared_ptr<const SearchIndex> search_index_ = std::make_shared<SearchIndex>();
     std::vector<std::string> notebooks_;
     std::vector<std::string> notebook_order_;
@@ -619,7 +658,7 @@ public:
                     return ui::TextInputState{};
                 if (v->prompt)
                     return v->prompt->input_state();
-                if (v->editor)
+                if (v->editor && !v->showing_tasks && !v->task_form)
                     return v->editor->input_state();
             }
             return ui::TextInputState{};
@@ -627,8 +666,9 @@ public:
         seat_.set_focus_handler([this](wl_surface* surface) {
             for (auto& v : views_) {
                 if (v->editor)
-                    v->editor->focused =
-                        v->window->surface() == surface && v->menu == View::Menu::none;
+                    v->editor->focused = v->window->surface() == surface &&
+                                         v->menu == View::Menu::none && !v->showing_tasks &&
+                                         !v->task_form;
                 v->window->request_redraw();
             }
         });
@@ -636,6 +676,11 @@ public:
             auto* v = view_for(clipboard_.drop_surface());
             if (!v)
                 return;
+            if (v->showing_tasks || v->task_form) {
+                if (e.kind == ui::DropEvent::Kind::enter)
+                    clipboard_.accept_drop(std::nullopt, 0, 0);
+                return;
+            }
             if (e.kind == ui::DropEvent::Kind::enter) {
                 auto types = clipboard_.drop_types();
                 auto type = preferred(types);
@@ -953,6 +998,7 @@ private:
                                      {"identity_changed", changed_identity}});
                     }
                     notes_ = std::move(notes);
+                    task_index_dirty_ = true;
                     search_index_ = index;
                     for (auto& view : views_)
                         search(*view);
@@ -1104,6 +1150,9 @@ private:
     }
 
     void attach(View& v, std::shared_ptr<Session> s) {
+        v.showing_tasks = false;
+        v.task_view.drag_id.clear();
+        task_index_dirty_ = true;
         ++v.navigation_generation;
         v.pending_anchor.reset();
         release_language_server(v);
@@ -1264,6 +1313,7 @@ private:
     }
 
     void edited(const std::shared_ptr<Session>& s) {
+        task_index_dirty_ = true;
         cancel_format(s);
         if (!s->suppress_format)
             schedule_format(s);
@@ -1691,6 +1741,7 @@ private:
                             view->reveal_tab = true;
                         }
                     notes_ = updated;
+                    task_index_dirty_ = true;
                     refresh();
                     flush_close();
                     redraw();
@@ -1847,6 +1898,7 @@ private:
                 loop_.post([this, s, note] {
                     s->note = note;
                     s->document->reset(note.body);
+                    task_index_dirty_ = true;
                     s->saved = s->document->version();
                     s->operation = false;
                     s->status = "Revision restored";
@@ -2460,6 +2512,11 @@ private:
             language = fence->language;
             code = fence_text(source, *fence);
         }
+        if (fence && canonical_language(fence->language) == "task") {
+            v.status = "Task metadata is edited through Tasks or Markdown source";
+            redraw();
+            return;
+        }
         if (language.empty()) {
             v.status = "Place the cursor inside a labelled code fence, or open a source file";
             redraw();
@@ -2695,6 +2752,7 @@ private:
                     }
                     s->note = note;
                     s->document->reset(note.body);
+                    task_index_dirty_ = true;
                     s->saved = s->document->version();
                     s->conflict = false;
                     s->dirty_since = false;
@@ -2718,6 +2776,610 @@ private:
                 const auto error = std::string(e.what());
                 loop_.post([this, ptr, s, error] { operation_error(ptr, s, error); });
             }
+        });
+    }
+
+    void index_tasks() {
+        if (!task_index_dirty_)
+            return;
+        task_index_dirty_ = false;
+        task_records_.clear();
+        task_entries_.clear();
+        task_errors_.clear();
+        task_invalid_ids_.clear();
+        std::set<std::string> open_paths;
+        auto add = [&](const Note& note, const std::string& body,
+                       std::shared_ptr<Session> session) {
+            if (!markdown_path(note.path))
+                return;
+            auto parsed = parse_tasks(body);
+            for (auto& diagnostic : parsed.diagnostics) {
+                task_errors_.push_back(note.title + ": " + diagnostic.message);
+                if (!diagnostic.task_id.empty())
+                    task_invalid_ids_.insert(diagnostic.task_id);
+            }
+            for (auto& block : parsed.blocks)
+                task_records_.push_back({std::move(block), note, session});
+        };
+        std::set<const Session*> seen;
+        for (const auto& [key, session] : sessions_) {
+            if (!seen.insert(session.get()).second)
+                continue;
+            if (!session->note.path.empty())
+                open_paths.insert(session->note.path.string());
+            if (!session->deleted && !session->external_missing)
+                add(session->note, session->document->text(), session);
+        }
+        for (const auto& note : notes_)
+            if (!open_paths.contains(note.path.string()))
+                add(note, note.body, {});
+        std::vector<Task> tasks;
+        for (const auto& record : task_records_)
+            tasks.push_back(record.block.task);
+        auto diagnostics = validate_tasks(tasks);
+        for (const auto& diagnostic : diagnostics)
+            task_errors_.push_back(diagnostic.message + " [" + diagnostic.task_id + "]");
+        std::map<std::string, const Task*> by_id;
+        std::map<std::string, std::vector<std::string>> warnings;
+        for (const auto& task : tasks)
+            by_id[task.id] = &task;
+        for (const auto& diagnostic : diagnostics)
+            warnings[diagnostic.task_id].push_back(diagnostic.message);
+        for (const auto& record : task_records_) {
+            const auto& task = record.block.task;
+            bool blocked = !warnings[task.id].empty() || task_invalid_ids_.contains(task.id);
+            for (const auto& dependency : task.depends_on) {
+                auto it = by_id.find(dependency);
+                if (it == by_id.end() || !it->second->done ||
+                    task_invalid_ids_.contains(dependency))
+                    blocked = true;
+            }
+            task_entries_.push_back({task, record.note.id, record.note.title, !task.done && blocked,
+                                     warnings[task.id]});
+        }
+    }
+
+    std::optional<TaskRecord> task_record(View& v, const std::string& id) {
+        index_tasks();
+        if (task_invalid_ids_.contains(id)) {
+            v.status = "A malformed task uses this ID. Resolve its source issue before editing.";
+            return {};
+        }
+        std::optional<TaskRecord> result;
+        for (const auto& record : task_records_)
+            if (record.block.task.id == id) {
+                if (result) {
+                    v.status =
+                        "Duplicate task ID: edit the Markdown to give each task a unique ID.";
+                    return {};
+                }
+                result = record;
+            }
+        if (!result)
+            v.status = "Task no longer exists. The task list has been refreshed.";
+        return result;
+    }
+
+    std::shared_ptr<Session> task_session(const TaskRecord& record) {
+        if (record.session)
+            return record.session;
+        auto key = record.note.path.string();
+        if (auto it = sessions_.find(key); it != sessions_.end())
+            return it->second;
+        auto session = std::make_shared<Session>();
+        session->note = record.note;
+        session->document = std::make_shared<Document>(record.note.body);
+        session->saved = session->document->version();
+        sessions_[key] = session;
+        return session;
+    }
+
+    bool task_writable(View& v, const std::shared_ptr<Session>& s) {
+        if (s->conflict || s->operation || s->deleted || s->external_missing || s->importing) {
+            v.status =
+                "Task note cannot be changed. Open its source to resolve the pending operation or "
+                "conflict.";
+            return false;
+        }
+        return true;
+    }
+
+    void task_replace(const std::shared_ptr<Session>& s, std::size_t begin, std::size_t end,
+                      const std::string& replacement) {
+        auto map = [&](std::size_t offset) {
+            if (offset <= begin)
+                return offset;
+            if (offset < end)
+                return begin + replacement.size();
+            return offset - (end - begin) + replacement.size();
+        };
+        for (auto& view : views_) {
+            if (auto it = view->positions.find(s.get()); it != view->positions.end()) {
+                it->second.cursor = map(it->second.cursor);
+                it->second.anchor = map(it->second.anchor);
+            }
+            if (view->session == s) {
+                view->editor->cursor = map(view->editor->cursor);
+                view->editor->anchor = map(view->editor->anchor);
+            }
+        }
+        cancel_format(s);
+        s->document->break_undo_group();
+        s->document->replace(begin, end - begin, replacement);
+        s->document->break_undo_group();
+        s->suppress_format = true;
+        edited(s);
+        s->suppress_format = false;
+        for (auto& view : views_)
+            if (view->session == s)
+                view->editor->normalize_selection();
+        save(s, "task edit");
+        seat_.update_text_input();
+    }
+
+    void record_task_change(View& v, TaskUndoChange change) {
+        if (change.before == change.after)
+            return;
+        // Fingerprints guard surrounding Markdown context, including an empty insertion span.
+        auto source = change.session->document->text();
+        change.after_size = source.size();
+        change.after_hash = std::hash<std::string>{}(source);
+        source.replace(change.begin, change.after.size(), change.before);
+        change.before_size = source.size();
+        change.before_hash = std::hash<std::string>{}(source);
+        v.task_redo.clear();
+        if (v.collecting_task_batch)
+            v.task_batch.push_back(std::move(change));
+        else {
+            v.task_undo.push_back({std::move(change)});
+            if (v.task_undo.size() > 100)
+                v.task_undo.erase(v.task_undo.begin());
+        }
+    }
+
+    void finish_task_batch(View& v) {
+        v.collecting_task_batch = false;
+        if (!v.task_batch.empty()) {
+            v.task_undo.push_back(std::move(v.task_batch));
+            v.task_batch.clear();
+            if (v.task_undo.size() > 100)
+                v.task_undo.erase(v.task_undo.begin());
+        }
+    }
+
+    void undo_task_change(View& v, bool redo) {
+        auto& from = redo ? v.task_redo : v.task_undo;
+        auto& to = redo ? v.task_undo : v.task_redo;
+        if (from.empty()) {
+            v.status = redo ? "No task change to redo." : "No task change to undo.";
+            return;
+        }
+        const auto& group = from.back();
+        // Preflight the entire operation, including sequential edits within one note.
+        std::map<Session*, std::string> sources;
+        for (const auto& change : group) {
+            if (!task_writable(v, change.session))
+                return;
+            sources.try_emplace(change.session.get(), change.session->document->text());
+        }
+        auto check = [&](const TaskUndoChange& change) {
+            auto& source = sources.at(change.session.get());
+            const auto& expected = redo ? change.before : change.after;
+            const auto& replacement = redo ? change.after : change.before;
+            if (source.size() != (redo ? change.before_size : change.after_size) ||
+                std::hash<std::string>{}(source) != (redo ? change.before_hash : change.after_hash))
+                return false;
+            if (change.begin > source.size() || expected.size() > source.size() - change.begin ||
+                source.compare(change.begin, expected.size(), expected) != 0)
+                return false;
+            source.replace(change.begin, expected.size(), replacement);
+            return true;
+        };
+        bool valid = true;
+        if (redo) {
+            for (const auto& change : group)
+                if (!check(change)) {
+                    valid = false;
+                    break;
+                }
+        } else {
+            for (auto it = group.rbegin(); it != group.rend(); ++it)
+                if (!check(*it)) {
+                    valid = false;
+                    break;
+                }
+        }
+        if (!valid) {
+            v.status = "Task source changed. Use source-note undo/history to review this edit.";
+            return;
+        }
+        auto apply = [&](const TaskUndoChange& change) {
+            const auto& expected = redo ? change.before : change.after;
+            const auto& replacement = redo ? change.after : change.before;
+            task_replace(change.session, change.begin, change.begin + expected.size(), replacement);
+            v.task_undo_session = change.session;
+        };
+        if (redo)
+            for (const auto& change : group)
+                apply(change);
+        else
+            for (auto it = group.rbegin(); it != group.rend(); ++it)
+                apply(*it);
+        to.push_back(std::move(from.back()));
+        from.pop_back();
+        v.status = redo ? "Task change redone." : "Task change undone.";
+    }
+
+    bool change_task(View& v, const TaskRecord& record, const Task& replacement) {
+        auto s = task_session(record);
+        if (!task_writable(v, s))
+            return false;
+        const auto source = s->document->text();
+        auto result = update_task(source, record.block, replacement);
+        if (!result) {
+            v.status = result.error;
+            task_index_dirty_ = true;
+            return false;
+        }
+        // A task edit only changes its fenced block; preserve everything outside it.
+        const auto suffix = source.size() - record.block.end;
+        auto block = result.source.substr(record.block.begin,
+                                          result.source.size() - suffix - record.block.begin);
+        if (block == record.block.original)
+            return true;
+        task_replace(s, record.block.begin, record.block.end, block);
+        record_task_change(v, {s, record.block.begin, record.block.original, std::move(block)});
+        v.task_undo_session = s;
+        trace_event({{"event", "task_updated"},
+                     {"id", replacement.id},
+                     {"order", replacement.order},
+                     {"done", replacement.done},
+                     {"target", replacement.target.value_or("")}});
+        v.status = "Task updated · " + s->note.title;
+        return true;
+    }
+
+    void show_tasks(View& v, bool calendar) {
+        close_menu(v);
+        v.showing_tasks = true;
+        v.task_view.calendar = calendar;
+        v.task_view.scroll = 0;
+        v.task_view.drag_id.clear();
+        v.help = false;
+        v.panel_lines.clear();
+        v.apply_pending = {};
+        v.status = "Priority is independent of target date. Drag the grip to reorder.";
+        index_tasks();
+        std::vector<Task> tasks;
+        for (const auto& entry : task_entries_)
+            tasks.push_back(entry.task);
+        std::vector<std::string> ids;
+        for (const auto& task : ordered_tasks(tasks))
+            ids.push_back(task.id);
+        trace_event({{"event", "task_view_opened"}, {"calendar", calendar}, {"ordered_ids", ids}});
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void edit_task_field(View& v, bool date) {
+        if (!v.task_form)
+            return;
+        auto* ptr = &v;
+        const auto id = v.task_form->task.id;
+        prompt(v, date ? "Target date · YYYY-MM-DD (empty clears)" : "Task title",
+               date ? v.task_form->task.target.value_or("") : v.task_form->task.title,
+               [this, ptr, id, date](std::string value) {
+                   if (!live(ptr) || !ptr->task_form || ptr->task_form->task.id != id)
+                       return;
+                   auto& form = *ptr->task_form;
+                   if (date) {
+                       if (!value.empty() && !valid_task_date(value)) {
+                           form.error = "Use a real calendar date in YYYY-MM-DD format.";
+                           return;
+                       }
+                       form.task.target = value.empty() ? std::nullopt : std::optional(value);
+                   } else {
+                       form.task.title = std::move(value);
+                   }
+                   form.error.clear();
+               });
+    }
+
+    void new_task(View& v, std::optional<std::pair<std::size_t, std::size_t>> trigger = {}) {
+        if (!v.session || !markdown_path(v.session->note.path)) {
+            v.status = "Create tasks in a Markdown note.";
+            return;
+        }
+        if (!task_writable(v, v.session))
+            return;
+        if (!trigger) {
+            auto probe = v.session->document->text() + "\n::task";
+            if (!task_trigger_at(probe, probe.size())) {
+                v.status = "Close the current code fence before appending a task.";
+                return;
+            }
+        }
+        index_tasks();
+        TaskForm form;
+        form.session = v.session;
+        form.version = v.session->document->version();
+        form.begin = trigger ? trigger->first : v.session->document->size();
+        form.end = trigger ? trigger->second : form.begin;
+        form.task.id = Library::new_id();
+        // Append at the end of the priority queue, irrespective of dates.
+        std::int64_t last = 0;
+        for (const auto& entry : task_entries_)
+            last = std::max(last, entry.task.order);
+        form.task.order =
+            last <= std::numeric_limits<std::int64_t>::max() - 1024 ? last + 1024 : last;
+        v.task_form = std::move(form);
+        v.help = false;
+        trace_event({{"event", "task_form_opened"}, {"new", true}});
+        edit_task_field(v, false);
+    }
+
+    void save_task_form(View& v) {
+        if (!v.task_form)
+            return;
+        auto& form = *v.task_form;
+        if (form.task.title.find_first_not_of(" \t\r\n") == std::string::npos) {
+            form.error = "Give the task a title.";
+            return;
+        }
+        if (!task_writable(v, form.session)) {
+            form.error = v.status;
+            return;
+        }
+        if (form.session->document->version() != form.version) {
+            form.error = "The source note changed. Cancel and reopen this task before saving.";
+            return;
+        }
+        index_tasks();
+        if (form.original) {
+            auto current = task_record(v, form.task.id);
+            if (!current || task_session(*current) != form.session ||
+                current->block.begin != form.original->begin ||
+                current->block.original != form.original->original) {
+                form.error =
+                    "Task identity or source changed. Cancel, resolve task issues and reopen.";
+                return;
+            }
+        }
+        std::vector<Task> tasks;
+        for (const auto& record : task_records_)
+            if (!form.original || record.block.task.id != form.task.id)
+                tasks.push_back(record.block.task);
+        tasks.push_back(form.task);
+        for (const auto& dependency : form.task.depends_on) {
+            if (task_invalid_ids_.contains(dependency)) {
+                form.error = "A prerequisite has malformed source. Resolve its task issue first.";
+                return;
+            }
+        }
+        for (const auto& diagnostic : validate_tasks(tasks)) {
+            if (diagnostic.task_id == form.task.id) {
+                form.error = diagnostic.message;
+                return;
+            }
+        }
+        if (form.original) {
+            TaskRecord record{*form.original, form.session->note, form.session};
+            if (!change_task(v, record, form.task)) {
+                form.error = v.status;
+                return;
+            }
+        } else {
+            auto source = form.session->document->text();
+            auto block = task_block(form.task);
+            if (form.begin && source[form.begin - 1] != '\n')
+                block.insert(0, "\n");
+            if (form.session->note.path.empty() && form.session->note.title == "Untitled" &&
+                (source.empty() || source == "::task" || source == "::Task::"))
+                form.session->note.title = form.task.title;
+            task_replace(form.session, form.begin, form.end, block);
+            record_task_change(v, {form.session, form.begin,
+                                   source.substr(form.begin, form.end - form.begin), block});
+            v.task_undo_session = form.session;
+            trace_event({{"event", "task_created"},
+                         {"id", form.task.id},
+                         {"order", form.task.order},
+                         {"target", form.task.target.value_or("")}});
+            v.status = "Task created · " + form.session->note.title;
+        }
+        v.task_form.reset();
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void task_action(View& v, TaskViewAction action) {
+        if (action.kind == TaskViewActionKind::SelectSource) {
+            index_tasks();
+            for (const auto& candidate : task_records_) {
+                if (candidate.block.task.id != action.task_id ||
+                    (!action.value.empty() && candidate.note.id != action.value))
+                    continue;
+                const auto record = candidate;
+                v.notebook = record.note.notebook;
+                attach(v, task_session(record));
+                v.preview = false;
+                v.editor->select(record.block.begin, record.block.end);
+                v.editor->ensure_visible();
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
+            v.status = "Task source is no longer available.";
+            return;
+        }
+        auto found = task_record(v, action.task_id);
+        if (!found)
+            return;
+        auto record = *found;
+        auto task = record.block.task;
+        if (action.kind == TaskViewActionKind::Edit) {
+            auto s = task_session(record);
+            if (!task_writable(v, s))
+                return;
+            v.task_form = TaskForm{task, s, record.block, s->document->version(), 0, 0, 0, {}};
+            trace_event({{"event", "task_form_opened"}, {"new", false}, {"id", task.id}});
+        } else if (action.kind == TaskViewActionKind::ToggleDone) {
+            std::vector<Task> tasks;
+            for (const auto& entry : task_entries_)
+                tasks.push_back(entry.task);
+            const auto entry =
+                std::find_if(task_entries_.begin(), task_entries_.end(),
+                             [&](const auto& item) { return item.task.id == task.id; });
+            if (!task.done &&
+                (task_blocked(task, tasks) || (entry != task_entries_.end() && entry->blocked))) {
+                v.status = "Task is blocked. Complete its prerequisites before checking it off.";
+                return;
+            }
+            task.done = !task.done;
+            change_task(v, record, task);
+        } else if (action.kind == TaskViewActionKind::SetTarget) {
+            if (!action.value.empty() && !valid_task_date(action.value)) {
+                v.status = "Invalid target date.";
+                return;
+            }
+            task.target = action.value.empty() ? std::nullopt : std::optional(action.value);
+            change_task(v, record, task);
+        } else if (action.kind == TaskViewActionKind::Reorder) {
+            if (action.value == task.id)
+                return;
+            std::vector<Task> tasks;
+            for (const auto& entry : task_entries_)
+                if (entry.task.id != task.id)
+                    tasks.push_back(entry.task);
+            tasks = ordered_tasks(tasks);
+            auto position = action.value.empty()
+                                ? tasks.end()
+                                : std::find_if(tasks.begin(), tasks.end(),
+                                               [&](const auto& t) { return t.id == action.value; });
+            if (!action.value.empty() && position == tasks.end())
+                return;
+            const auto index = static_cast<std::size_t>(position - tasks.begin());
+            auto lower = index ? tasks[index - 1].order : std::numeric_limits<std::int64_t>::min();
+            auto upper = index < tasks.size() ? tasks[index].order
+                                              : std::numeric_limits<std::int64_t>::max();
+            auto order = std::midpoint(lower, upper);
+            if (order > lower && order < upper) {
+                task.order = order;
+                change_task(v, record, task);
+            } else {
+                // Rare exhausted/tied ranks: validate every source before making changes.
+                tasks.insert(tasks.begin() + index, task);
+                for (const auto& item : tasks) {
+                    auto candidate = task_record(v, item.id);
+                    if (!candidate || !task_writable(v, task_session(*candidate)))
+                        return;
+                }
+                v.task_batch.clear();
+                v.collecting_task_batch = true;
+                for (std::size_t i = 0; i < tasks.size(); ++i) {
+                    auto candidate = task_record(v, tasks[i].id);
+                    tasks[i].order = static_cast<std::int64_t>(i + 1) * 1024;
+                    if (!candidate || !change_task(v, *candidate, tasks[i])) {
+                        finish_task_batch(v);
+                        return;
+                    }
+                }
+                finish_task_batch(v);
+            }
+        }
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void draw_task_form(View& v, ui::Renderer& r, float width, float height) {
+        if (!v.task_form)
+            return;
+        auto* ptr = &v;
+        auto& form = *v.task_form;
+        index_tasks();
+        v.task_form_first_button = v.buttons.size();
+        const float bw = std::min(600.F, width - 24), bh = std::min(460.F, height - 32);
+        ui::Rect box{(width - bw) / 2, (height - bh) / 2, bw, bh};
+        r.draw_box(box, {.fill = palette_.panel,
+                         .radius = ui::Corners::all(10),
+                         .border_width = 1,
+                         .border = palette_.accent});
+        if (auto* frame = ui::AccessibleFrame::current())
+            frame->dialog(form.original ? "Edit task" : "New task", box);
+        r.draw_text(form.original ? "Edit task" : "New task", box.x + 16, box.y + 12, 19,
+                    palette_.accent, bw - 132);
+        std::vector<TaskViewEntry> choices;
+        std::set<std::string> ids;
+        for (const auto& entry : task_entries_)
+            if (entry.task.id != form.task.id && ids.insert(entry.task.id).second)
+                choices.push_back(entry);
+        for (const auto& id : form.task.depends_on)
+            if (ids.insert(id).second)
+                choices.push_back(
+                    {Task{id, "Missing: " + id, false, {}, {}, 0}, "", "", false, {}});
+        std::sort(choices.begin(), choices.end(),
+                  [](const auto& a, const auto& b) { return a.task.title < b.task.title; });
+        const ui::Rect body{box.x + 8, box.y + 43, bw - 16, std::max(1.F, bh - 125)};
+        const float extent = 112 + 31 * static_cast<float>(choices.size());
+        form.scroll = std::clamp(form.scroll, 0.F, std::max(0.F, extent - body.height));
+        button(v, r, {box.right() - 112, box.y + 8, 44, 28}, "Up", [ptr] {
+            if (ptr->task_form)
+                ptr->task_form->scroll -= 12;
+        });
+        button(v, r, {box.right() - 62, box.y + 8, 46, 28}, "Down", [ptr] {
+            if (ptr->task_form)
+                ptr->task_form->scroll += 12;
+        });
+        r.push_clip(body);
+        auto field = [&](float y, float h, std::string label, std::function<void()> action,
+                         bool selected = false) {
+            ui::Rect rect{box.x + 16, body.y + y - form.scroll, bw - 32, h};
+            if (rect.y >= body.y && rect.bottom() <= body.bottom())
+                button(v, r, rect, label, std::move(action), selected);
+            else if (!rect.intersect(body).empty()) {
+                r.draw_box(rect, {.fill = palette_.raised, .radius = ui::Corners::all(6)});
+                r.draw_text(label, rect.x + 10, rect.y + 7, 12, palette_.text, rect.width - 20);
+            }
+        };
+        field(0, 32, "Title: " + (form.task.title.empty() ? "Enter a title…" : form.task.title),
+              [this, ptr] { edit_task_field(*ptr, false); });
+        field(38, 30, "Target: " + form.task.target.value_or("None") + " · edit date",
+              [this, ptr] { edit_task_field(*ptr, true); });
+        r.draw_text("Depends on · choose prerequisites", box.x + 16, body.y + 77 - form.scroll, 12,
+                    palette_.muted, bw - 32);
+        for (std::size_t i = 0; i < choices.size(); ++i) {
+            const auto& item = choices[i];
+            const auto id = item.task.id;
+            const bool selected =
+                std::find(form.task.depends_on.begin(), form.task.depends_on.end(), id) !=
+                form.task.depends_on.end();
+            field(
+                100 + 31 * static_cast<float>(i), 28,
+                std::string(selected ? "[x] " : "[ ] ") + item.task.title + " · " + item.note_title,
+                [ptr, id] {
+                    if (!ptr->task_form)
+                        return;
+                    auto& deps = ptr->task_form->task.depends_on;
+                    auto it = std::find(deps.begin(), deps.end(), id);
+                    if (it == deps.end())
+                        deps.push_back(id);
+                    else
+                        deps.erase(it);
+                    ptr->task_form->error.clear();
+                },
+                selected);
+        }
+        if (choices.empty())
+            r.draw_text("No other tasks yet.", box.x + 16, body.y + 100 - form.scroll, 12,
+                        palette_.muted, bw - 32);
+        r.pop_clip();
+        r.draw_text(form.error.empty() ? "T: title · D: date · Ctrl+Enter: save" : form.error,
+                    box.x + 16, box.bottom() - 72, 12,
+                    form.error.empty() ? palette_.muted : palette_.error, bw - 32);
+        button(v, r, {box.x + 16, box.bottom() - 42, 110, 30},
+               form.original ? "Save task" : "Create task", [this, ptr] { save_task_form(*ptr); });
+        button(v, r, {box.right() - 98, box.bottom() - 42, 82, 30}, "Cancel", [this, ptr] {
+            ptr->task_form.reset();
+            seat_.update_text_input();
         });
     }
 
@@ -2792,6 +3454,62 @@ private:
             seat_.update_text_input();
             redraw();
             return;
+        }
+        if (v.task_form) {
+            if (sym == XKB_KEY_Escape)
+                v.task_form.reset();
+            else if (ctrl && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter))
+                save_task_form(v);
+            else if (sym == XKB_KEY_t || sym == XKB_KEY_T)
+                edit_task_field(v, false);
+            else if (sym == XKB_KEY_d || sym == XKB_KEY_D)
+                edit_task_field(v, true);
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        if (ctrl && e.modifiers.alt && (sym == XKB_KEY_t || sym == XKB_KEY_T)) {
+            new_task(v);
+            redraw();
+            return;
+        }
+        if (ctrl && shift &&
+            (sym == XKB_KEY_t || sym == XKB_KEY_T || sym == XKB_KEY_d || sym == XKB_KEY_D)) {
+            show_tasks(v, sym == XKB_KEY_d || sym == XKB_KEY_D);
+            return;
+        }
+        if (v.showing_tasks) {
+            if (sym == XKB_KEY_Escape) {
+                v.showing_tasks = false;
+                v.task_view.drag_id.clear();
+                v.panel_lines.clear();
+                v.status.clear();
+            } else if (ctrl && (sym == XKB_KEY_z || sym == XKB_KEY_Z || sym == XKB_KEY_y ||
+                                sym == XKB_KEY_Y)) {
+                undo_task_change(v, shift || sym == XKB_KEY_y || sym == XKB_KEY_Y);
+            } else if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_q))
+                v.window->close();
+            else if (ctrl && sym == XKB_KEY_s)
+                save(v.session, "save");
+            else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Page_Up ||
+                     sym == XKB_KEY_Page_Down) {
+                const auto delta = (sym == XKB_KEY_Up || sym == XKB_KEY_Page_Up) ? -1.F : 1.F;
+                v.task_view.scroll =
+                    std::clamp(v.task_view.scroll +
+                                   delta * ((sym == XKB_KEY_Up || sym == XKB_KEY_Down) ? 40 : 240),
+                               0.F, v.task_view.max_scroll);
+            }
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        if (!ctrl && !v.preview && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && v.editor &&
+            v.editor->cursor == v.editor->anchor && markdown_path(v.session->note.path)) {
+            const auto source = v.session->document->text();
+            if (auto begin = task_trigger_at(source, v.editor->cursor)) {
+                new_task(v, std::pair{*begin, v.editor->cursor});
+                return;
+            }
         }
         if (ctrl && sym == XKB_KEY_Tab && !v.scratch && !notebooks_.empty()) {
             auto it = std::find(notebooks_.begin(), notebooks_.end(), v.notebook);
@@ -3036,6 +3754,24 @@ private:
             redraw();
             return;
         }
+        if (v.task_form) {
+            if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left) {
+                for (std::size_t i = v.buttons.size(); i-- > v.task_form_first_button;) {
+                    if (inside(v.buttons[i].first, e.x, e.y)) {
+                        auto action = v.buttons[i].second;
+                        action();
+                        break;
+                    }
+                }
+            } else if (e.kind == ui::PointerEvent::Kind::scroll) {
+                if (e.scroll_y > 0)
+                    v.task_form->scroll += 12;
+                else
+                    v.task_form->scroll -= 12;
+            }
+            redraw();
+            return;
+        }
         if (v.menu != View::Menu::none) {
             if (e.kind == ui::PointerEvent::Kind::scroll) {
                 const float delta = e.scroll_y != 0 ? e.scroll_y : e.scroll_x;
@@ -3096,7 +3832,7 @@ private:
             }
             return;
         }
-        if (!v.scratch && inside(v.tab_strip, e.x, e.y)) {
+        if (!v.scratch && !v.showing_tasks && inside(v.tab_strip, e.x, e.y)) {
             if (e.kind == ui::PointerEvent::Kind::scroll) {
                 v.reveal_tab = false;
                 v.tab_scroll = std::clamp(
@@ -3119,6 +3855,12 @@ private:
             }
         }
 
+        if (v.showing_tasks && task_view_pointer(v.task_view, e, [this, &v](TaskViewAction action) {
+                task_action(v, std::move(action));
+            })) {
+            redraw();
+            return;
+        }
         if (v.editor && !v.editor->dragging() &&
             (v.prompt || v.preview || !inside(v.editor_rect, e.x, e.y) ||
              e.kind == ui::PointerEvent::Kind::leave)) {
@@ -3154,6 +3896,12 @@ private:
                     redraw();
                     return;
                 }
+        }
+        if (v.showing_tasks) {
+            if (e.kind == ui::PointerEvent::Kind::press && e.y < 30 &&
+                v.window->client_decorations())
+                v.window->move(display_.seat(), seat_.input_serial());
+            return;
         }
         if (v.editor && v.editor->dragging() &&
             (e.kind == ui::PointerEvent::Kind::motion ||
@@ -3784,13 +4532,31 @@ private:
                     }
             });
             button(v, r, {width - 46, 8, 28, 30}, "×", [ptr] { ptr->window->close(); });
-            button(
-                v, r, {16, 50, width - 32, 32}, "Save to: " + v.notebook,
-                [this, ptr] { toggle_menu(*ptr, View::Menu::scratch_notebooks); },
-                v.menu == View::Menu::scratch_notebooks, {}, false, 28);
-            draw_icon(r, {width - 44, 57, 18, 18}, Icon::chevron_down, palette_.muted);
+            if (!v.showing_tasks) {
+                button(
+                    v, r, {16, 50, width - 32, 32}, "Save to: " + v.notebook,
+                    [this, ptr] { toggle_menu(*ptr, View::Menu::scratch_notebooks); },
+                    v.menu == View::Menu::scratch_notebooks, {}, false, 28);
+                draw_icon(r, {width - 44, 57, 18, 18}, Icon::chevron_down, palette_.muted);
+            }
             v.editor_rect = {0, 94, width, height - 128};
         } else {
+            button(
+                v, r, {140, 12, 68, 30}, "Notes",
+                [this, ptr] {
+                    ptr->showing_tasks = false;
+                    ptr->task_view.drag_id.clear();
+                    ptr->panel_lines.clear();
+                    ptr->status.clear();
+                    seat_.update_text_input();
+                },
+                !v.showing_tasks);
+            button(
+                v, r, {214, 12, 68, 30}, "Tasks", [this, ptr] { show_tasks(*ptr, false); },
+                v.showing_tasks && !v.task_view.calendar);
+            button(
+                v, r, {288, 12, 86, 30}, "Calendar", [this, ptr] { show_tasks(*ptr, true); },
+                v.showing_tasks && v.task_view.calendar);
             button(v, r, {width - 194, 12, 92, 30}, "Scratch", [this, ptr] {
                 activation_.request(display_.seat(), seat_.input_serial(), ptr->window->surface(),
                                     [this](std::string token) { open(true, token); });
@@ -3802,109 +4568,141 @@ private:
             button(
                 v, r, {width - 50, 12, 30, 30}, "Close window", [ptr] { ptr->window->close(); },
                 false, Icon::close);
-            button(
-                v, r, {16, 70, 36, 34}, "New notebook", [this, ptr] { new_book(*ptr); }, false,
-                Icon::new_notebook);
-            notebook_tabs(v, r, width);
-            button(
-                v, r, {width - 52, 70, 36, 34}, "New note in " + v.notebook,
-                [this, ptr] { new_note(*ptr); }, false, Icon::new_note);
-            r.fill_rect({0, 116, 256, height - 146}, palette_.panel);
-            r.draw_text(v.query.empty() ? "ENTRIES" : "SEARCH RESULTS", 20, 137, 11, palette_.muted,
-                        180);
-            std::vector<const Note*> filtered;
-            for (auto& note : notes_) {
-                if (v.query.empty() ? note.notebook == v.notebook
-                                    : v.search_matches.contains(note.path.string()))
-                    filtered.push_back(&note);
+            if (!v.showing_tasks) {
+                button(
+                    v, r, {16, 70, 36, 34}, "New notebook", [this, ptr] { new_book(*ptr); }, false,
+                    Icon::new_notebook);
+                notebook_tabs(v, r, width);
+                button(
+                    v, r, {width - 52, 70, 36, 34}, "New note in " + v.notebook,
+                    [this, ptr] { new_note(*ptr); }, false, Icon::new_note);
             }
-            if (v.query.empty() && v.notebook == "Journal")
-                std::stable_sort(
-                    filtered.begin(), filtered.end(),
-                    [](const Note* a, const Note* b) { return a->created > b->created; });
-            std::size_t groups = 0;
-            std::string previous_day;
-            if (v.query.empty() && v.notebook == "Journal")
-                for (auto* note : filtered) {
-                    auto day = short_date(note->created).substr(0, 10);
-                    if (day != previous_day) {
-                        ++groups;
-                        previous_day = day;
+            if (!v.showing_tasks) {
+                r.fill_rect({0, 116, 256, height - 146}, palette_.panel);
+                r.draw_text(v.query.empty() ? "ENTRIES" : "SEARCH RESULTS", 20, 137, 11,
+                            palette_.muted, 180);
+                std::vector<const Note*> filtered;
+                for (auto& note : notes_) {
+                    if (v.query.empty() ? note.notebook == v.notebook
+                                        : v.search_matches.contains(note.path.string()))
+                        filtered.push_back(&note);
+                }
+                if (v.query.empty() && v.notebook == "Journal")
+                    std::stable_sort(
+                        filtered.begin(), filtered.end(),
+                        [](const Note* a, const Note* b) { return a->created > b->created; });
+                std::size_t groups = 0;
+                std::string previous_day;
+                if (v.query.empty() && v.notebook == "Journal")
+                    for (auto* note : filtered) {
+                        auto day = short_date(note->created).substr(0, 10);
+                        if (day != previous_day) {
+                            ++groups;
+                            previous_day = day;
+                        }
                     }
-                }
-            previous_day.clear();
-            float list_height = std::max(1.F, height - 210);
-            v.list_scroll = std::min(
-                v.list_scroll, std::max(0.F, static_cast<float>(filtered.size()) * 86 +
-                                                 static_cast<float>(groups) * 28 - list_height));
-            r.push_clip({0, 166, 256, list_height});
-            float y = 168 - v.list_scroll;
-            for (auto* note_ptr : filtered) {
-                const auto& note = *note_ptr;
-                if (v.query.empty() && v.notebook == "Journal") {
-                    auto day = short_date(note.created).substr(0, 10);
-                    if (day != previous_day) {
-                        if (y >= 166 && y < height - 44)
-                            r.draw_text(day, 22, y + 5, 11, palette_.accent, 210);
-                        y += 28;
-                        previous_day = day;
+                previous_day.clear();
+                float list_height = std::max(1.F, height - 210);
+                v.list_scroll =
+                    std::min(v.list_scroll,
+                             std::max(0.F, static_cast<float>(filtered.size()) * 86 +
+                                               static_cast<float>(groups) * 28 - list_height));
+                r.push_clip({0, 166, 256, list_height});
+                float y = 168 - v.list_scroll;
+                for (auto* note_ptr : filtered) {
+                    const auto& note = *note_ptr;
+                    if (v.query.empty() && v.notebook == "Journal") {
+                        auto day = short_date(note.created).substr(0, 10);
+                        if (day != previous_day) {
+                            if (y >= 166 && y < height - 44)
+                                r.draw_text(day, 22, y + 5, 11, palette_.accent, 210);
+                            y += 28;
+                            previous_day = day;
+                        }
                     }
+                    if (y + 78 > 166 && y < height - 44) {
+                        bool selected = v.session && !v.session->note.path.empty() &&
+                                        v.session->note.path == note.path;
+                        ui::Rect card{12, y, 232, 78};
+                        if (selected)
+                            r.draw_box(card,
+                                       {.fill = palette_.raised, .radius = ui::Corners::all(8)});
+                        r.draw_text(note.title, 22, y + 12, 14,
+                                    selected ? palette_.accent : palette_.text, 210);
+                        r.draw_text(short_date(note.modified), 22, y + 36, 11, palette_.muted, 210);
+                        std::string snippet = note.body.substr(0, 120);
+                        std::replace(snippet.begin(), snippet.end(), '\n', ' ');
+                        r.draw_text(snippet, 22, y + 54, 11, palette_.muted, 210);
+                        v.buttons.emplace_back(card.intersect({0, 166, 256, list_height}),
+                                               [this, ptr, note] { select_note(*ptr, note); });
+                    }
+                    y += 86;
                 }
-                if (y + 78 > 166 && y < height - 44) {
-                    bool selected = v.session && !v.session->note.path.empty() &&
-                                    v.session->note.path == note.path;
-                    ui::Rect card{12, y, 232, 78};
-                    if (selected)
-                        r.draw_box(card, {.fill = palette_.raised, .radius = ui::Corners::all(8)});
-                    r.draw_text(note.title, 22, y + 12, 14,
-                                selected ? palette_.accent : palette_.text, 210);
-                    r.draw_text(short_date(note.modified), 22, y + 36, 11, palette_.muted, 210);
-                    std::string snippet = note.body.substr(0, 120);
-                    std::replace(snippet.begin(), snippet.end(), '\n', ' ');
-                    r.draw_text(snippet, 22, y + 54, 11, palette_.muted, 210);
-                    v.buttons.emplace_back(card.intersect({0, 166, 256, list_height}),
-                                           [this, ptr, note] { select_note(*ptr, note); });
+                if (filtered.empty()) {
+                    r.draw_text(
+                        library_loaded_ ? "A place for your thoughts." : "Discovering notes…", 22,
+                        185, 13, palette_.muted, 210);
+                    r.draw_text(library_loaded_ ? "Create an entry with Ctrl+N."
+                                                : "You can keep writing while notes load.",
+                                22, 210, 12, palette_.muted, 210);
                 }
-                y += 86;
+                r.pop_clip();
+                r.draw_text(v.session ? v.session->note.title : "Untitled", 284, 136, 23,
+                            palette_.text, width - 320);
+                if (v.session) {
+                    auto stamp = v.session->note.created.empty()
+                                     ? "New note"
+                                     : short_date(v.session->note.created);
+                    r.draw_text(v.notebook + "   /   " + stamp, 285, 168, 12, palette_.muted,
+                                width - 330);
+                }
+                float tx = 282;
+                auto toolbutton = [&](const std::string& label, Icon icon,
+                                      std::function<void()> action, bool selected = false) {
+                    button(v, r, {tx, 200, 34, 32}, label, std::move(action), selected, icon);
+                    tx += 42;
+                };
+                toolbutton(
+                    v.preview ? "Source · Ctrl+P" : "Preview · Ctrl+P",
+                    v.preview ? Icon::source : Icon::preview,
+                    [ptr] { ptr->preview = !ptr->preview; }, v.preview);
+                toolbutton("Check code · F5", Icon::check, [this, ptr] { tool(*ptr, false); });
+                toolbutton("Format all code blocks · F6", Icon::format,
+                           [this, ptr] { tool(*ptr, true); });
+                toolbutton("Revision history · Ctrl+H", Icon::history,
+                           [this, ptr] { history(*ptr); });
+                toolbutton("Rename · F2", Icon::rename, [this, ptr] { rename(*ptr); });
+                toolbutton("Move to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
+                toolbutton("Move to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
+                v.editor_rect = {268, 244, width - 280, height - 282};
             }
-            if (filtered.empty()) {
-                r.draw_text(library_loaded_ ? "A place for your thoughts." : "Discovering notes…",
-                            22, 185, 13, palette_.muted, 210);
-                r.draw_text(library_loaded_ ? "Create an entry with Ctrl+N."
-                                            : "You can keep writing while notes load.",
-                            22, 210, 12, palette_.muted, 210);
-            }
-            r.pop_clip();
-            r.draw_text(v.session ? v.session->note.title : "Untitled", 284, 136, 23, palette_.text,
-                        width - 320);
-            if (v.session) {
-                auto stamp = v.session->note.created.empty() ? "New note"
-                                                             : short_date(v.session->note.created);
-                r.draw_text(v.notebook + "   /   " + stamp, 285, 168, 12, palette_.muted,
-                            width - 330);
-            }
-            float tx = 282;
-            auto toolbutton = [&](const std::string& label, Icon icon, std::function<void()> action,
-                                  bool selected = false) {
-                button(v, r, {tx, 200, 34, 32}, label, std::move(action), selected, icon);
-                tx += 42;
-            };
-            toolbutton(
-                v.preview ? "Source · Ctrl+P" : "Preview · Ctrl+P",
-                v.preview ? Icon::source : Icon::preview, [ptr] { ptr->preview = !ptr->preview; },
-                v.preview);
-            toolbutton("Check code · F5", Icon::check, [this, ptr] { tool(*ptr, false); });
-            toolbutton("Format all code blocks · F6", Icon::format,
-                       [this, ptr] { tool(*ptr, true); });
-            toolbutton("Revision history · Ctrl+H", Icon::history, [this, ptr] { history(*ptr); });
-            toolbutton("Rename · F2", Icon::rename, [this, ptr] { rename(*ptr); });
-            toolbutton("Move to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
-            toolbutton("Move to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
-            v.editor_rect = {268, 244, width - 280, height - 282};
         }
+        if (v.showing_tasks) {
+            index_tasks();
+            const float y = v.scratch ? 50.F : 70.F;
+            button(v, r, {16, y, 110, 30}, "New task", [this, ptr] { new_task(*ptr); });
+            if (!v.scratch)
+                r.draw_text("In: " + (v.session ? v.session->note.title : "Current note"), 138,
+                            y + 8, 12, palette_.muted, width - 320);
+            if (!task_errors_.empty())
+                button(v, r, {width - 160, y, 144, 30},
+                       std::to_string(task_errors_.size()) + " task issues", [this, ptr] {
+                           index_tasks();
+                           ptr->panel_title = "Task source issues";
+                           ptr->panel_lines = task_errors_;
+                           ptr->panel_actions.clear();
+                           ptr->panel_scroll = 0;
+                           ptr->apply_pending = {};
+                       });
+        }
+        if (v.showing_tasks) {
+            v.editor_rect = {16, v.scratch ? 98.F : 124.F, width - 32,
+                             height - (v.scratch ? 136.F : 162.F)};
+        }
+
         float panel_height = 0;
         if (!v.panel_lines.empty()) {
-            panel_height = std::min(230.F, height * .35F);
+            panel_height = std::min({230.F, height * .35F, std::max(0.F, v.editor_rect.height)});
             v.editor_rect.height -= panel_height;
             float top = height - 32 - panel_height;
             r.fill_rect({v.editor_rect.x, top, width - v.editor_rect.x, panel_height},
@@ -3942,9 +4740,18 @@ private:
             }
             r.pop_clip();
         }
-        if (v.editor) {
+        if (v.showing_tasks) {
+            index_tasks();
+            draw_task_view(
+                v.task_view, task_entries_, v.editor_rect, r, palette_,
+                [this, &v, &r](ui::Rect rect, std::string text, std::function<void()> action,
+                               bool selected) {
+                    button(v, r, rect, text, std::move(action), selected);
+                },
+                [this, ptr](TaskViewAction action) { task_action(*ptr, std::move(action)); });
+        } else if (v.editor) {
             v.editor->focused = seat_.keyboard_surface() == v.window->surface() && !v.prompt &&
-                                v.menu == View::Menu::none;
+                                !v.task_form && v.menu == View::Menu::none;
             if (v.preview)
                 preview(v, r, v.editor_rect);
             else
@@ -3953,6 +4760,10 @@ private:
         r.fill_rect({0, height - 30, width, 30}, palette_.panel);
         std::string status =
             v.status.empty() ? (v.session ? v.session->status : "Ready") : v.status;
+        if (v.showing_tasks && v.task_undo_session &&
+            (v.task_undo_session->dirty() || v.task_undo_session->saving ||
+             v.task_undo_session->conflict))
+            status = v.task_undo_session->note.title + ": " + v.task_undo_session->status;
         r.draw_text(status, 16, height - 22, 11, palette_.muted, width - 150);
         if (v.session && v.session->importing)
             button(v, r, {width - 130, height - 29, 116, 27}, "Cancel import", [this, ptr] {
@@ -3982,8 +4793,8 @@ private:
                 }
         }
         if (v.help) {
-            ui::Rect box{std::max(20.F, (width - 560) / 2), std::max(45.F, (height - 400) / 2),
-                         std::min(560.F, width - 40), std::min(400.F, height - 60)};
+            ui::Rect box{std::max(20.F, (width - 560) / 2), std::max(45.F, (height - 454) / 2),
+                         std::min(560.F, width - 40), std::min(454.F, height - 60)};
             r.draw_box(box, {.fill = palette_.raised,
                              .radius = ui::Corners::all(12),
                              .border_width = 1,
@@ -3993,6 +4804,8 @@ private:
             std::vector<std::string> help = {
                 "Ctrl+N  New entry       Ctrl+Shift+N  New notebook",
                 "Ctrl+Alt+N  New source file    Ctrl+Shift+H  Replace",
+                "Ctrl+Alt+T  New task · or ::task then Enter",
+                "Ctrl+Shift+T  Tasks     Ctrl+Shift+D  Calendar",
                 "Ctrl+S  Save checkpoint     Ctrl+J  Scratch window",
                 "Ctrl+P  Preview/source     Ctrl+T  Light/dark theme",
                 "Ctrl+F  Search notes       Ctrl+Shift+F  Find in note",
@@ -4009,9 +4822,12 @@ private:
                 y += 27;
             }
         }
+        draw_task_form(v, r, width, height);
         if (v.prompt) {
             ui::Rect box{std::max(12.F, (width - 440) / 2), std::max(48.F, (height - 150) / 2),
                          std::min(440.F, width - 24), 150};
+            if (auto* frame = ui::AccessibleFrame::current())
+                frame->dialog(v.prompt_title, box);
             r.draw_box(box, {.fill = palette_.raised,
                              .radius = ui::Corners::all(10),
                              .border_width = 1,
