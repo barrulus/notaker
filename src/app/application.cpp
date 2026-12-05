@@ -46,6 +46,7 @@
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+#include "controls.hpp"
 #include "editor/editor.hpp"
 #include "icons.hpp"
 #include "task_form.hpp"
@@ -296,7 +297,7 @@ struct View {
     std::vector<std::pair<ui::Rect, std::function<void()>>> buttons;
     std::unique_ptr<ui::TextField> prompt;
     std::uint64_t prompt_generation{};
-    enum class Menu { none, settings, scratch_notebooks };
+    enum class Menu { none, settings, scratch_notebooks, icon_styles };
     Menu menu{Menu::none};
     std::size_t menu_index{}, menu_first_button{}, menu_scroll{};
     ui::Rect menu_rect{}, tab_strip{};
@@ -556,6 +557,7 @@ class Application {
     bool theme_write_failed_{};
     std::uint64_t image_use_{};
     Palette palette_;
+    IconStyle icon_style_{IconStyle::outline};
     bool light_{}, format_as_you_type_{};
     bool refreshing_{};
     std::string scratch_path_;
@@ -585,6 +587,8 @@ public:
                 nlohmann::json::parse(read_file(library_.root() / ".notaker" / "ui.json"));
             light_ = config.value("light", false);
             format_as_you_type_ = config.value("format_as_you_type", false);
+            if (config.contains("icon_style") && config["icon_style"].is_string())
+                icon_style_ = parse_icon_style(config["icon_style"].get<std::string>());
             if (config.contains("notebook_order") && config["notebook_order"].is_array())
                 for (const auto& book : config["notebook_order"])
                     if (book.is_string())
@@ -749,6 +753,7 @@ private:
     void apply_palette(std::optional<ThemeAppearance> preview = std::nullopt) {
         const auto appearance = preview.value_or(theme_appearance(themes_));
         palette_ = appearance.palette;
+        palette_.icon_style = icon_style_;
         light_ = appearance.light;
         background_opacity_ = appearance.opacity;
         for (auto& view : views_) {
@@ -1237,6 +1242,7 @@ private:
                 : fs::path(scratch_path_).lexically_relative(library_.root()).generic_string();
         nlohmann::json j{{"light", theme_appearance(themes_).light},
                          {"format_as_you_type", format_as_you_type_},
+                         {"icon_style", icon_style_choice(icon_style_).key},
                          {"notebook_order", notebook_order_},
                          {"scratch", relative_scratch},
                          {"main_width", main_width_},
@@ -3562,11 +3568,14 @@ private:
             return;
         }
         if (v.menu != View::Menu::none) {
-            const auto count = v.menu == View::Menu::settings ? 3 : notebooks_.size();
-            if (e.keysym == XKB_KEY_Escape)
-                close_menu(v);
-            else if (count && (e.keysym == XKB_KEY_Up || e.keysym == XKB_KEY_Down ||
-                               e.keysym == XKB_KEY_Tab)) {
+            const auto count = menu_count(v);
+            if (e.keysym == XKB_KEY_Escape) {
+                if (v.menu == View::Menu::icon_styles)
+                    toggle_menu(v, View::Menu::settings);
+                else
+                    close_menu(v);
+            } else if (count && (e.keysym == XKB_KEY_Up || e.keysym == XKB_KEY_Down ||
+                                 e.keysym == XKB_KEY_Tab)) {
                 const bool previous =
                     e.keysym == XKB_KEY_Up || (e.keysym == XKB_KEY_Tab && e.modifiers.shift);
                 v.menu_index =
@@ -4016,7 +4025,7 @@ private:
                 const float delta = e.scroll_y != 0 ? e.scroll_y : e.scroll_x;
                 if (delta == 0)
                     return;
-                const auto count = v.menu == View::Menu::settings ? 3 : notebooks_.size();
+                const auto count = menu_count(v);
                 if (count)
                     v.menu_index = static_cast<std::size_t>(
                         std::clamp(static_cast<int>(v.menu_index) + (delta > 0 ? 1 : -1), 0,
@@ -4182,6 +4191,14 @@ private:
         seat_.update_text_input();
     }
 
+    std::size_t menu_count(const View& v) const {
+        if (v.menu == View::Menu::settings)
+            return 4;
+        if (v.menu == View::Menu::icon_styles)
+            return icon_styles.size();
+        return notebooks_.size();
+    }
+
     void toggle_menu(View& v, View::Menu menu) {
         v.menu = v.menu == menu ? View::Menu::none : menu;
         v.menu_index = v.menu_scroll = 0;
@@ -4190,6 +4207,10 @@ private:
             if (it != notebooks_.end())
                 v.menu_index = it - notebooks_.begin();
         }
+        if (menu == View::Menu::icon_styles)
+            for (std::size_t i = 0; i < icon_styles.size(); ++i)
+                if (icon_styles[i].style == icon_style_)
+                    v.menu_index = i;
         v.help = false;
         if (v.menu != View::Menu::none && v.editor)
             v.editor->key(ui::KeyEvent{.text = {}, .input_edit = ui::TextInputEdit{}});
@@ -4224,7 +4245,13 @@ private:
                                ? "Format as you type on — applies after a typing pause"
                                : "Format as you type off";
                 config();
-            }
+            } else if (index == 3)
+                toggle_menu(v, View::Menu::icon_styles);
+        } else if (v.menu == View::Menu::icon_styles && index < icon_styles.size()) {
+            icon_style_ = icon_styles[index].style;
+            palette_.icon_style = icon_style_;
+            config();
+            close_menu(v);
         } else if (v.menu == View::Menu::scratch_notebooks && index < notebooks_.size()) {
             const auto book = notebooks_[index];
             close_menu(v);
@@ -4293,12 +4320,13 @@ private:
         if (v.menu == View::Menu::none)
             return;
         const bool settings = v.menu == View::Menu::settings;
-        const std::size_t count = settings ? 3 : notebooks_.size();
+        const bool styles = v.menu == View::Menu::icon_styles;
+        const std::size_t count = menu_count(v);
         if (!count) {
             close_menu(v);
             return;
         }
-        const float top = settings ? 50.F : 88.F;
+        const float top = settings || styles ? 50.F : 88.F;
         const float menu_width = std::min(260.F, width - 32);
         const auto visible = std::min(
             count, static_cast<std::size_t>(std::max(1.F, std::floor((height - top - 48) / 34))));
@@ -4307,10 +4335,12 @@ private:
             v.menu_scroll = v.menu_index;
         if (v.menu_index >= v.menu_scroll + visible)
             v.menu_scroll = v.menu_index + 1 - visible;
-        v.menu_rect = {settings ? width - menu_width - 18 : 16, top, menu_width,
+        v.menu_rect = {settings || styles ? width - menu_width - 18 : 16, top, menu_width,
                        16 + static_cast<float>(visible) * 34};
         if (auto* frame = ui::AccessibleFrame::current())
-            frame->dialog(settings ? "Settings" : "Save scratch to notebook", v.menu_rect);
+            frame->dialog(
+                settings ? "Settings" : (styles ? "Icon style" : "Save scratch to notebook"),
+                v.menu_rect);
         r.draw_shadow(v.menu_rect, ui::Corners::all(9), 8, palette_.background.with_alpha(.8F));
         r.draw_box(v.menu_rect, {.fill = palette_.panel,
                                  .radius = ui::Corners::all(9),
@@ -4319,10 +4349,12 @@ private:
         v.menu_first_button = v.buttons.size();
         for (std::size_t row = 0; row < visible; ++row) {
             const auto index = v.menu_scroll + row;
-            const auto label = settings ? (index == 0   ? "Theme"
-                                           : index == 1 ? "Keyboard shortcuts"
-                                                        : "Format as you type")
-                                        : notebooks_[index];
+            const std::string label = settings
+                                          ? (index == 0   ? "Theme"
+                                             : index == 1 ? "Keyboard shortcuts"
+                                             : index == 2 ? "Format as you type"
+                                                          : "Icon style")
+                                          : (styles ? icon_styles[index].label : notebooks_[index]);
             ui::Rect rect{v.menu_rect.x + 8, top + 8 + static_cast<float>(row) * 34,
                           menu_width - 16, 30};
             button(
@@ -4333,8 +4365,31 @@ private:
             else if (settings && index == 2)
                 r.draw_text(format_as_you_type_ ? "On" : "Off", rect.right() - 32, rect.y + 7, 12,
                             palette_.muted, 28);
-            else if (!settings && notebooks_[index] == v.notebook)
-                draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check, palette_.accent);
+            else if (settings && index == 3)
+                r.draw_text(icon_style_choice(icon_style_).label, rect.right() - 80, rect.y + 7, 12,
+                            palette_.muted, 72);
+            else if (styles) {
+                const auto style = icon_styles[index].style;
+                if (auto* frame = ui::AccessibleFrame::current())
+                    for (auto node = frame->nodes.rbegin(); node != frame->nodes.rend(); ++node)
+                        if (node->role == rummage::core::AccessibleRole::button) {
+                            node->role = rummage::core::AccessibleRole::radio_button;
+                            node->checkable = true;
+                            node->checked = style == icon_style_;
+                            node->selected = style == icon_style_;
+                            break;
+                        }
+                float x = rect.right() - 112;
+                for (auto icon : {Icon::new_note, Icon::settings, Icon::preview}) {
+                    draw_icon(r, {x, rect.y + 5, 20, 20}, icon, palette_.text, style);
+                    x += 28;
+                }
+                if (style == icon_style_)
+                    draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check,
+                              palette_.accent, style);
+            } else if (!settings && notebooks_[index] == v.notebook)
+                draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check, palette_.accent,
+                          icon_style_);
         }
     }
 
@@ -4359,12 +4414,13 @@ private:
         };
         r.accessible(std::move(node), rect);
         const bool hovered = v.pointer_inside && inside(rect, v.pointer_x, v.pointer_y);
-        r.draw_box(rect, {.fill = selected ? palette_.selection
-                                           : (hovered ? palette_.selection : palette_.raised),
-                          .radius = tab ? ui::Corners{10, 10, 0, 0} : ui::Corners::all(6)});
+        draw_glass_control(r, rect, palette_, selected, hovered, tab, icon == Icon::trash);
         if (icon) {
             draw_icon(r, {rect.x + (rect.width - 20) / 2, rect.y + (rect.height - 20) / 2, 20, 20},
-                      *icon, selected || hovered ? palette_.accent : palette_.text);
+                      *icon,
+                      icon == Icon::trash ? palette_.error
+                                          : (selected || hovered ? palette_.accent : palette_.text),
+                      icon_style_);
             v.tooltips.emplace_back(rect, text);
         } else {
             const float padding = tab ? 18 : (rect.width < 40 ? 6 : 10);
@@ -4780,6 +4836,11 @@ private:
         r.draw_text(v.scratch ? "SCRATCH" : "NoTaker", 20, 15, v.scratch ? 12 : 20,
                     palette_.accent);
         if (v.scratch) {
+            button(
+                v, r, {width - 240, 8, 30, 30}, "Settings",
+                [this, ptr] { toggle_menu(*ptr, View::Menu::settings); },
+                v.menu == View::Menu::settings || v.menu == View::Menu::icon_styles,
+                Icon::settings);
             button(v, r, {width - 200, 8, 70, 30}, "New", [this, ptr] { new_note(*ptr); });
             button(v, r, {width - 122, 8, 68, 30}, "Open", [this, ptr] {
                 auto session = ptr->session;
@@ -4797,7 +4858,8 @@ private:
                     v, r, {16, 50, width - 32, 32}, "Save to: " + v.notebook,
                     [this, ptr] { toggle_menu(*ptr, View::Menu::scratch_notebooks); },
                     v.menu == View::Menu::scratch_notebooks, {}, false, 28);
-                draw_icon(r, {width - 44, 57, 18, 18}, Icon::chevron_down, palette_.muted);
+                draw_icon(r, {width - 44, 57, 18, 18}, Icon::chevron_down, palette_.muted,
+                          icon_style_);
                 note_title(20, 94, 16);
             }
             v.editor_rect = {0, 138, width, height - 172};
@@ -4825,7 +4887,8 @@ private:
             button(
                 v, r, {width - 92, 12, 34, 30}, "Settings",
                 [this, ptr] { toggle_menu(*ptr, View::Menu::settings); },
-                v.menu == View::Menu::settings, Icon::settings);
+                v.menu == View::Menu::settings || v.menu == View::Menu::icon_styles,
+                Icon::settings);
             button(
                 v, r, {width - 50, 12, 30, 30}, "Close window", [ptr] { ptr->window->close(); },
                 false, Icon::close);
@@ -4885,9 +4948,19 @@ private:
                         bool selected = v.session && !v.session->note.path.empty() &&
                                         v.session->note.path == note.path;
                         ui::Rect card{12, y, 232, 78};
+                        const bool hovered =
+                            v.pointer_inside && inside(card, v.pointer_x, v.pointer_y);
+                        if (selected || hovered)
+                            r.draw_box(card, {.fill = mix_color(palette_.raised, palette_.accent,
+                                                                selected ? .12F : .04F),
+                                              .radius = ui::Corners::all(10),
+                                              .border_width = 1,
+                                              .border = mix_color(palette_.panel, palette_.accent,
+                                                                  selected ? .28F : .10F),
+                                              .fill_bottom = palette_.panel});
                         if (selected)
-                            r.draw_box(card,
-                                       {.fill = palette_.raised, .radius = ui::Corners::all(8)});
+                            r.draw_box({card.x, card.y + 16, 3, card.height - 32},
+                                       {.fill = palette_.accent, .radius = ui::Corners::all(1.5F)});
                         r.draw_text(note.title, 22, y + 12, 14,
                                     selected ? palette_.accent : palette_.text, 210);
                         r.draw_text(short_date(note.modified), 22, y + 36, 11, palette_.muted, 210);

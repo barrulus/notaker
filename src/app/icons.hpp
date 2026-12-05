@@ -5,6 +5,8 @@
 #include <numbers>
 #include <rummage/ui/renderer.hpp>
 
+#include "editor/icon_style.hpp"
+
 namespace notaker {
 
 enum class Icon {
@@ -29,13 +31,19 @@ namespace icon_detail {
 // renderer's antialiased box/sector batch; no font glyphs or image assets.
 class Painter {
 public:
-    Painter(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds, rummage::ui::Color color)
+    Painter(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds, rummage::ui::Color color,
+            float weight = 1.75F)
         : renderer_{renderer},
           color_{color},
           unit_{std::min(bounds.width, bounds.height) / 24},
           x_{bounds.x + (bounds.width - 24 * unit_) / 2},
           y_{bounds.y + (bounds.height - 24 * unit_) / 2},
-          stroke_{std::max(1.75F * unit_, 1 / renderer.scale())} {}
+          stroke_{std::max(weight * unit_, 1 / renderer.scale())} {}
+
+    void fill_box(float x, float y, float width, float height, float radius = 2) {
+        renderer_.draw_box({px(x), py(y), width * unit_, height * unit_},
+                           {.fill = color_, .radius = rummage::ui::Corners::all(radius * unit_)});
+    }
 
     void disc(float x, float y, float radius) {
         renderer_.draw_sector({px(x), py(y), 0, radius * unit_, 0, turn}, color_);
@@ -102,10 +110,56 @@ private:
 // Bounds describe the icon itself, not its button hit target. A 20–24 logical
 // pixel square works well inside a 32–40 pixel accessible button.
 inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds, Icon icon,
-                      rummage::ui::Color color) {
+                      rummage::ui::Color color, IconStyle style = IconStyle::outline) {
     if (bounds.empty())
         return;
-    icon_detail::Painter p{renderer, bounds, color};
+    if (style == IconStyle::duotone) {
+        icon_detail::Painter shade{renderer, bounds, color.with_alpha(color.a * .22F), 5};
+        switch (icon) {
+            case Icon::settings:
+            case Icon::history:
+                shade.disc(12, 12, 8);
+                break;
+            case Icon::preview:
+                shade.fill_box(3, 7, 18, 10, 5);
+                break;
+            case Icon::new_note:
+                shade.fill_box(5, 8, 14, 13);
+                break;
+            case Icon::new_notebook:
+                shade.fill_box(4, 3, 15, 18);
+                break;
+            case Icon::move:
+                shade.fill_box(3, 8, 17, 11);
+                break;
+            case Icon::trash:
+                shade.fill_box(7, 7, 10, 13);
+                break;
+            case Icon::rename:
+                shade.line(7, 17, 17, 7);
+                break;
+            case Icon::format:
+                shade.fill_box(3, 10, 17, 9);
+                break;
+            case Icon::source:
+                shade.line(14, 4, 10, 20);
+                break;
+            case Icon::check:
+                shade.line(4, 12, 9.5F, 17.5F);
+                shade.line(9.5F, 17.5F, 20, 6.5F);
+                break;
+            case Icon::close:
+                shade.line(6, 6, 18, 18);
+                break;
+            case Icon::chevron_down:
+                shade.line(6, 9, 12, 15);
+                break;
+            case Icon::chevron_up:
+                shade.line(6, 15, 12, 9);
+                break;
+        }
+    }
+    icon_detail::Painter p{renderer, bounds, color, style == IconStyle::bold ? 2.65F : 1.75F};
     constexpr float pi = icon_detail::Painter::pi;
     switch (icon) {
         case Icon::settings:

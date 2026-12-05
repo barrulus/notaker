@@ -326,12 +326,14 @@ void draw_task_view(TaskViewState& state, const std::vector<TaskViewEntry>& entr
                     .border_width = 1,
                     .border = task.done ? palette.accent : palette.muted});
         if (task.done)
-            draw_icon(r, {row.x + 35, row.y + 11, 14, 14}, Icon::check, palette.accent);
+            draw_icon(r, {row.x + 35, row.y + 11, 14, 14}, Icon::check, palette.accent,
+                      palette.icon_style);
         const ui::Rect edit{row.right() - 32, row.y + 4, 28, 28};
         row_button(
             edit, "", [emit, id] { emit({TaskViewActionKind::Edit, id, {}}); }, false,
             "Edit task: " + task.title);
-        draw_icon(r, {edit.x + 5, edit.y + 5, 18, 18}, Icon::rename, palette.muted);
+        draw_icon(r, {edit.x + 5, edit.y + 5, 18, 18}, Icon::rename, palette.muted,
+                  palette.icon_style);
         const bool issue = !entry.warnings.empty();
         const bool blocked = entry.blocked && !task.done;
         float right = edit.x - 8;

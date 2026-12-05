@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "controls.hpp"
 #include "icons.hpp"
 
 namespace notaker {
@@ -39,7 +40,7 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
     };
     auto arrow = [&](ui::Rect rect, Icon icon, const std::string& name, float delta) {
         draw_button(rect, "", [&state, delta] { state.scroll += delta; }, false);
-        draw_icon(r, {rect.x + 6, rect.y + 5, 18, 18}, icon, palette.muted);
+        draw_icon(r, {rect.x + 6, rect.y + 5, 18, 18}, icon, palette.muted, palette.icon_style);
         rename_last(name);
     };
     if (state.max_scroll > 0) {
@@ -55,8 +56,7 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
             return true;
         }
         if (!rect.intersect(state.body).empty()) {
-            r.draw_box(rect, {.fill = selected ? palette.selection : palette.raised,
-                              .radius = ui::Corners::all(6)});
+            draw_glass_control(r, rect, palette, selected);
             r.draw_text(label, rect.x + 10, rect.y + 7, 12, palette.text, rect.width - 20);
         }
         return false;
@@ -66,7 +66,7 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
         state.dragging = false;
     });
     draw_icon(r, {x + w - 27, y + 6, 18, 18}, state.picking ? Icon::chevron_up : Icon::chevron_down,
-              palette.muted);
+              palette.muted, palette.icon_style);
     if (state.picking) {
         float row_y = y + 38;
         for (const auto& name : names) {

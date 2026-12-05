@@ -181,6 +181,15 @@ class ChromeScenario(Scenario):
             "Title button, clickable heading and F2 support renaming, cancellation, blank validation and pending body edits"
         )
 
+    def choose_icon_style(self, name):
+        self.settings(3)
+        self.key("Home")
+        for _ in range(("outline", "bold", "duotone").index(name)):
+            self.key("Down")
+        self.screenshot("icons-" + name + "-picker")
+        self.key("Return")
+        wait_for("icon style " + name, lambda: self.ui().get("icon_style") == name)
+
     def minimum_width_overflow(self, trace):
         main = self.focus("notaker")
         if not main.get("floating", False):
@@ -271,6 +280,9 @@ class ChromeScenario(Scenario):
             "Left New notebook and right New note controls create distinct portable notebook/note data"
         )
         self.edit_note_title(gamma_note)
+        for style in ("duotone", "outline", "bold"):
+            self.choose_icon_style(style)
+            self.screenshot("icons-" + style + "-dark")
 
         order = ["Journal", "Alpha", "Beta", "Gamma"]
         alpha_x, alpha_y = self.tab_center(order, "Alpha")
@@ -288,6 +300,7 @@ class ChromeScenario(Scenario):
         before_restart = len(events(trace))
         app = self.launch([binary, "--library", self.library], "app-restarted")
         self.focus("notaker")
+        require(self.ui().get("icon_style") == "bold", "Icon style lost after restart")
         wait_for(
             "restarted library discovery",
             lambda: any(
@@ -403,6 +416,9 @@ class ChromeScenario(Scenario):
             ),
         )
         self.screenshot("05-custom-colours-and-opacity")
+        require(
+            self.ui().get("icon_style") == "bold", "Theme save overwrote icon choice"
+        )
         saved_theme = theme_state()
         self.click("notaker", theme_x + 100, theme_body_y + 99)
         self.key("a", ctrl=True)
@@ -496,6 +512,15 @@ class ChromeScenario(Scenario):
             "scratch title edited",
             lambda: 'title: "Scratch title chosen by me"' in scratch_note.read_text(),
         )
+        # Scratch exposes the same settings, and selection is shared with main.
+        self.click("notaker-scratch", scratch["w"] - 225, 23)
+        self.key("End")
+        self.key("Return")
+        self.key("End")
+        self.key("Return")
+        wait_for(
+            "scratch selects Duotone", lambda: self.ui().get("icon_style") == "duotone"
+        )
         self.screenshot("09-scratch-destination")
         self.key("q", ctrl=True)
         require(app.wait(timeout=10) == 0, "Application did not flush scratch on quit")
@@ -517,6 +542,10 @@ class ChromeScenario(Scenario):
         require(
             'title: "Scratch title chosen by me"' in scratch_note.read_text(),
             "Scratch title lost on restart",
+        )
+        require(
+            self.ui().get("icon_style") == "duotone",
+            "Scratch icon style lost after restart",
         )
         self.screenshot("10-scratch-reopened")
         self.key("q", ctrl=True)

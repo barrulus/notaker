@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <set>
 
+#include "controls.hpp"
 #include "icons.hpp"
 
 namespace notaker {
@@ -97,7 +98,8 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
     auto icon_button = [&](ui::Rect rect, Icon icon, const std::string& name,
                            std::function<void()> action) {
         draw_button(rect, "", std::move(action), false);
-        draw_icon(renderer, {rect.x + 6, rect.y + 5, 18, 18}, icon, palette.muted);
+        draw_icon(renderer, {rect.x + 6, rect.y + 5, 18, 18}, icon, palette.muted,
+                  palette.icon_style);
         if (auto* frame = ui::AccessibleFrame::current())
             if (!frame->nodes.empty())
                 frame->nodes.back().name = name;
@@ -120,8 +122,7 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
             return true;
         }
         if (!rect.intersect(body).empty()) {
-            renderer.draw_box(rect, {.fill = selected ? palette.selection : palette.raised,
-                                     .radius = ui::Corners::all(6)});
+            draw_glass_control(renderer, rect, palette, selected);
             renderer.draw_text(label, rect.x + 10, rect.y + 7, 12, palette.text, rect.width - 20);
         }
         return false;
@@ -135,8 +136,7 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
             draw_button(rect, "", std::move(action), checked);
             checkbox_semantics(accessible_name, checked);
         } else {
-            renderer.draw_box(rect, {.fill = checked ? palette.selection : palette.raised,
-                                     .radius = ui::Corners::all(6)});
+            draw_glass_control(renderer, rect, palette, checked);
         }
         const ui::Rect square{rect.x + 10, rect.y + (rect.height - 16) / 2, 16, 16};
         renderer.draw_box(square, {.fill = palette.background,
@@ -144,7 +144,8 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
                                    .border_width = 1,
                                    .border = checked ? palette.accent : palette.muted});
         if (checked)
-            draw_icon(renderer, {square.x + 1, square.y + 1, 14, 14}, Icon::check, palette.accent);
+            draw_icon(renderer, {square.x + 1, square.y + 1, 14, 14}, Icon::check, palette.accent,
+                      palette.icon_style);
         renderer.draw_text(label, rect.x + 36, rect.y + 7, 12, palette.text, rect.width - 46);
     };
     button(0, 32, "Title: " + (task.title.empty() ? "Enter a title…" : task.title),
@@ -192,7 +193,7 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
                    }))
             draw_icon(renderer, {left + field_width - 27, top + dropdown_top + 5, 18, 18},
                       fields.dependencies_open ? Icon::chevron_up : Icon::chevron_down,
-                      palette.muted);
+                      palette.muted, palette.icon_style);
         if (fields.dependencies_open) {
             const ui::Rect picker{left, top + picker_top, field_width, picker_height};
             fields.picker_rect = picker.intersect(body);

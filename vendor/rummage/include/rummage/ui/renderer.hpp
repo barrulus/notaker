@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -27,6 +28,8 @@ struct BoxStyle {
     Corners radius{};
     float border_width{0.0F};  // drawn inside the box
     Color border{};
+    // Optional vertical gradient; omitted keeps the ordinary solid fill.
+    std::optional<Color> fill_bottom{};
 };
 
 // Batched 2D renderer for one GL context. Coordinates are logical pixels; the renderer maps

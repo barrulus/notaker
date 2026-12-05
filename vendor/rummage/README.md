@@ -42,3 +42,7 @@ before ordinary application handling, with ordered asynchronous replies and boun
 timeouts. IME edits remain ordered with keys; focus changes invalidate stale input.
 Text-change events report the changed Unicode range instead of replacing the whole
 accessible document on every edit.
+
+Rounded boxes optionally support a vertical fill gradient in the existing
+instanced batch. NoTaker uses it for glass controls; solid fills, shadows and
+sectors retain their previous rendering and premultiplied-alpha behaviour.

@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "icon_style.hpp"
+
 namespace notaker {
 namespace ui = rummage::ui;
 
@@ -22,6 +24,7 @@ struct Palette {
               selection = ui::Color::rgb(0x355368), error = ui::Color::rgb(0xffa29b),
               keyword = ui::Color::rgb(0x9ebfff), string = ui::Color::rgb(0xa8d9a2),
               number = ui::Color::rgb(0xe5bd84), type = ui::Color::rgb(0xc7adeb);
+    IconStyle icon_style{IconStyle::outline};
     static Palette light();
 };
 

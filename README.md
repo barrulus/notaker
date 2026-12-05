@@ -35,7 +35,9 @@ For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland
 
 Drag the overlapping notebook tabs to reorder them; the library remembers their order. The notebook-plus button to the left creates a notebook. The page-plus button at the right creates a note in the current notebook. When tabs overflow, scroll over the strip or use Ctrl+Tab / Ctrl+Shift+Tab to select and reveal a notebook.
 
-The note toolbar uses icons with hover labels and accessible names. The settings gear contains Theme, Keyboard shortcuts and Format as you type; Ctrl+T and F1 still work directly.
+Controls use an accent-tinted glass finish, with soft reflections, fine borders and distinct hover and selected states in both light and dark themes. The note toolbar uses icons with hover labels and accessible names. The settings gear in either window contains Theme, Keyboard shortcuts, Format as you type and Icon style; Ctrl+T and F1 still work directly.
+
+Choose **Settings → Icon style** for **Outline**, **Bold**, or **Duotone**. Each choice shows a live icon sample. The style applies across toolbars, task controls and dialogs in both windows, and is remembered per library independently of the colour theme. Icons are native vectors and remain sharp at different display scales.
 
 New notes get a suggested title from their first line. Click the title or **Edit title** beside it in either the main or scratch window to change it (F2 also works). Press Enter to save or Escape to cancel. Title changes save with any pending text edits and remain independent of the note body.
 

@@ -78,6 +78,31 @@ int main(int argc, char** argv) {
         if (!output.empty())
             fs::create_directories(output);
 
+        // Gradients interpolate premultiplied colours and keep the same rounded
+        // coverage/border as solid boxes, including on transparent windows.
+        renderer.begin_frame(width, height, 1, ui::Color::rgba(0));
+        renderer.draw_box({20, 20, 80, 80}, {.fill = ui::Color::rgb(0xff0000),
+                                             .radius = ui::Corners::all(12),
+                                             .border_width = 1,
+                                             .border = ui::Color::rgb(0x00ff00),
+                                             .fill_bottom = ui::Color::rgba(0x0000ff00)});
+        renderer.draw_box({120, 20, 80, 80}, {.fill = ui::Color::rgb(0xff0000),
+                                              .fill_bottom = ui::Color::rgb(0x0000ff)});
+        renderer.draw_box({220, 20, 80, 80}, {.fill = ui::Color::rgb(0x123456)});
+        renderer.end_frame();
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, framebuffer.data());
+        const auto translucent = pixel(60, 60), opaque = pixel(160, 60);
+        require(translucent[0] >= 124 && translucent[0] <= 130 && translucent[1] == 0 &&
+                    translucent[2] == 0 && translucent[3] == translucent[0],
+                "Transparent gradient interpolates premultiplied endpoints without colour fringe");
+        require(opaque[0] >= 124 && opaque[0] <= 130 && opaque[2] >= 125 && opaque[2] <= 132 &&
+                    opaque[3] == 255,
+                "Opaque gradient interpolates both endpoint colours");
+        require(pixel(20, 20)[3] == 0 && pixel(60, 20)[1] == 255,
+                "Rounded gradient corners and solid border retain coverage");
+        require(pixel(260, 25) == Pixel{0x12, 0x34, 0x56, 255} && pixel(260, 95) == pixel(260, 25),
+                "Omitting gradient endpoint preserves solid rendering");
+
         for (const float opacity : {0.F, .4F, 1.F}) {
             renderer.begin_frame(width, height, 1, palette.background, opacity);
             renderer.fill_background({0, 0, width, height}, palette.background);
