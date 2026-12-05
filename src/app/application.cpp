@@ -49,6 +49,7 @@
 #include "controls.hpp"
 #include "editor/editor.hpp"
 #include "icons.hpp"
+#include "settings_view.hpp"
 #include "task_form.hpp"
 #include "task_view.hpp"
 #include "theme_view.hpp"
@@ -269,6 +270,9 @@ struct View {
     std::unique_ptr<Editor> editor;
     std::string notebook = "Journal", query, status;
     bool showing_tasks{}, theme_open{};
+    bool settings_open{};
+    SettingsViewState settings;
+    std::size_t settings_first_button{};
     ThemeViewState theme_view;
     ThemeDraft theme_draft;
     std::uint64_t theme_base_generation{};
@@ -297,7 +301,7 @@ struct View {
     std::vector<std::pair<ui::Rect, std::function<void()>>> buttons;
     std::unique_ptr<ui::TextField> prompt;
     std::uint64_t prompt_generation{};
-    enum class Menu { none, settings, scratch_notebooks, icon_styles };
+    enum class Menu { none, scratch_notebooks };
     Menu menu{Menu::none};
     std::size_t menu_index{}, menu_first_button{}, menu_scroll{};
     ui::Rect menu_rect{}, tab_strip{};
@@ -558,6 +562,9 @@ class Application {
     std::uint64_t image_use_{};
     Palette palette_;
     IconStyle icon_style_{IconStyle::outline};
+    Preferences preferences_;
+    bool settings_saving_{};
+    std::optional<LibraryChange> next_library_;
     bool light_{}, format_as_you_type_{};
     bool refreshing_{};
     std::string scratch_path_;
@@ -599,6 +606,18 @@ public:
             scratch_width_ = std::clamp(config.value("scratch_width", 480), 320, 1600);
             scratch_height_ = std::clamp(config.value("scratch_height", 400), 200, 1600);
         } catch (...) {
+        }
+        preferences_.icons = icon_style_;
+        preferences_.format_as_you_type = format_as_you_type_;
+        try {
+            const auto path = library_.root() / ".notaker" / "preferences.json";
+            if (fs::exists(path))
+                preferences_ =
+                    parse_preferences(nlohmann::json::parse(read_file(path)), preferences_);
+            icon_style_ = preferences_.icons;
+            format_as_you_type_ = preferences_.format_as_you_type;
+        } catch (const std::exception& e) {
+            options_.startup_message = std::string("Preferences: ") + e.what();
         }
         themes_ = parse_theme_settings(nlohmann::json::object(), light_);
         try {
@@ -687,7 +706,7 @@ public:
                     return v->prompt->input_state();
                 if (v->task_form && v->task_form->fields.description_focused)
                     return v->task_form->fields.description_editor->input_state();
-                if (v->theme_open)
+                if (v->theme_open || v->settings_open)
                     return ui::TextInputState{};
                 if (v->editor && !v->showing_tasks && !v->task_form)
                     return v->editor->input_state();
@@ -699,7 +718,7 @@ public:
                 if (v->editor)
                     v->editor->focused = v->window->surface() == surface &&
                                          v->menu == View::Menu::none && !v->showing_tasks &&
-                                         !v->task_form && !v->theme_open;
+                                         !v->task_form && !v->theme_open && !v->settings_open;
                 v->window->request_redraw();
             }
         });
@@ -707,7 +726,7 @@ public:
             auto* v = view_for(clipboard_.drop_surface());
             if (!v)
                 return;
-            if (v->showing_tasks || v->task_form || v->theme_open) {
+            if (v->showing_tasks || v->task_form || v->theme_open || v->settings_open) {
                 if (e.kind == ui::DropEvent::Kind::enter)
                     clipboard_.accept_drop(std::nullopt, 0, 0);
                 return;
@@ -723,6 +742,10 @@ public:
         });
         loop_.add_fd(instance_.fd, POLLIN, [this](short) { accept_launch(); });
         open(options_.scratch, options_.activation);
+        if (!options_.startup_message.empty() && !views_.empty()) {
+            open_settings(*views_.front());
+            views_.front()->settings.error = options_.startup_message;
+        }
         watch_library();
         refresh();
         if (options_.smoke_seconds > 0)
@@ -749,7 +772,181 @@ public:
 
     int run() { return loop_.run(); }
 
+    std::optional<LibraryChange> requested_library() const { return next_library_; }
+
 private:
+    void open_settings(View& v, SettingsTab tab = SettingsTab::library) {
+        if (settings_saving_)
+            return;
+        for (auto& view : views_) {
+            view->settings_open = false;
+            view->theme_open = false;
+        }
+        apply_palette();
+        close_menu(v);
+        v.help = false;
+        v.settings_open = true;
+        v.settings = {};
+        v.settings.tab = tab;
+        v.settings.draft = preferences_;
+        v.settings.draft.icons = icon_style_;
+        v.settings.draft.format_as_you_type = format_as_you_type_;
+        v.settings.limits = library_.history_limits();
+        v.settings.current_library = library_.root();
+        if (v.editor)
+            v.editor->key({.text = {}, .input_edit = ui::TextInputEdit{}});
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void settings_action(View& v, SettingsAction action) {
+        if (!v.settings_open || settings_saving_)
+            return;
+        auto* ptr = &v;
+        auto& state = v.settings;
+        state.error.clear();
+        if (action.kind == SettingsActionKind::Close) {
+            v.settings_open = false;
+            state.recording.clear();
+            seat_.update_text_input();
+        } else if (action.kind == SettingsActionKind::ClearLibrary)
+            state.change.reset();
+        else if (action.kind == SettingsActionKind::CaptureShortcut)
+            state.recording = action.value;
+        else if (action.kind == SettingsActionKind::Theme)
+            open_theme(v);
+        else if (action.kind == SettingsActionKind::Save) {
+            const auto draft = state.draft;
+            const auto limits = state.limits;
+            const auto change = state.change;
+            settings_saving_ = state.saving = true;
+            worker_.post([this, ptr, draft, limits, change] {
+                try {
+                    if (change) {
+                        if (change->move) {
+                            const auto relative = change->path.lexically_relative(library_.root());
+                            if (change->path == library_.root() ||
+                                (!relative.empty() && *relative.begin() != ".."))
+                                throw std::runtime_error(
+                                    "Choose a destination outside the current library");
+                            if (fs::exists(change->path) && !fs::is_empty(change->path))
+                                throw std::runtime_error(
+                                    "Move requires a new or empty destination folder");
+                        }
+                    }
+                    const auto previous = library_.history_limits();
+                    library_.set_history_limits(limits);
+                    try {
+                        write_preferences(library_.root() / ".notaker" / "preferences.json",
+                                          serialize_preferences(draft));
+                    } catch (...) {
+                        library_.set_history_limits(previous);
+                        throw;
+                    }
+                    loop_.post([this, ptr, draft, change] {
+                        settings_saving_ = false;
+                        preferences_ = draft;
+                        icon_style_ = draft.icons;
+                        format_as_you_type_ = draft.format_as_you_type;
+                        for (const auto& [key, session] : sessions_)
+                            cancel_format(session);
+                        apply_palette();
+                        config();
+                        if (live(ptr)) {
+                            ptr->settings.saving = false;
+                            ptr->settings_open = false;
+                            ptr->status = "Settings saved";
+                        }
+                        if (change) {
+                            next_library_ = change;
+                            for (auto& view : views_)
+                                view->closing = true;
+                        }
+                        flush_close();
+                        seat_.update_text_input();
+                        redraw();
+                    });
+                } catch (const std::exception& e) {
+                    const auto message = std::string(e.what());
+                    loop_.post([this, ptr, message] {
+                        settings_saving_ = false;
+                        if (live(ptr)) {
+                            ptr->settings.saving = false;
+                            ptr->settings.error = message;
+                        }
+                        for (auto& view : views_)
+                            view->closing = false;
+                        redraw();
+                    });
+                }
+            });
+        } else {
+            const bool folder = action.kind == SettingsActionKind::OpenLibrary ||
+                                action.kind == SettingsActionKind::MoveLibrary;
+            const bool count = action.kind == SettingsActionKind::RevisionLimit;
+            prompt(v,
+                   folder
+                       ? (action.kind == SettingsActionKind::MoveLibrary ? "Move library to folder"
+                                                                         : "Open notes folder")
+                       : (count ? "Maximum revisions per note · 0 = unlimited"
+                                : "Maximum age in days · 0 = unlimited"),
+                   folder ? library_.root().string()
+                          : std::to_string(count ? state.limits.max_revisions
+                                                 : state.limits.max_age_days),
+                   [this, ptr, action, folder, count](std::string value) {
+                       if (!live(ptr) || !ptr->settings_open)
+                           return;
+                       try {
+                           if (folder) {
+                               const auto path = normalized_library_path(value);
+                               if (path == library_.root())
+                                   ptr->settings.change.reset();
+                               else
+                                   ptr->settings.change = LibraryChange{
+                                       path, action.kind == SettingsActionKind::MoveLibrary};
+                           } else {
+                               if (value.empty() ||
+                                   value.find_first_not_of("0123456789") != std::string::npos ||
+                                   value.size() > 6)
+                                   throw std::invalid_argument(
+                                       "Enter a whole number from 0 to 100000");
+                               const auto number = std::stoul(value);
+                               if (number > 100000)
+                                   throw std::invalid_argument(
+                                       "Enter a whole number from 0 to 100000");
+                               (count ? ptr->settings.limits.max_revisions
+                                      : ptr->settings.limits.max_age_days) = number;
+                           }
+                       } catch (const std::exception& e) {
+                           ptr->settings.error = e.what();
+                       }
+                       redraw();
+                   });
+        }
+        redraw();
+    }
+
+    void open_theme(View& v) {
+        close_menu(v);
+        for (auto& view : views_) {
+            view->theme_open = false;
+            view->theme_view.dragging = false;
+        }
+        apply_palette();
+        v.theme_open = true;
+        ++v.theme_dialog_generation;
+        v.theme_view = {};
+        v.theme_draft = ThemeDraft(themes_);
+        v.theme_base_generation = theme_generation_;
+        seat_.update_text_input();
+        redraw();
+    }
+
+    std::string action_label(const std::string& id, const std::string& label) const {
+        const auto& binding = preferences_.shortcuts.at(id);
+        return binding.empty() ? label : label + " · " + shortcut_label(binding);
+    }
+
     void apply_palette(std::optional<ThemeAppearance> preview = std::nullopt) {
         const auto appearance = preview.value_or(theme_appearance(themes_));
         palette_ = appearance.palette;
@@ -1551,6 +1748,7 @@ private:
     }
 
     void failed_save(const std::shared_ptr<Session>& s, const std::string& error, bool conflict) {
+        next_library_.reset();
         s->saving = false;
         s->operation = false;
         s->save_again = false;
@@ -1681,6 +1879,8 @@ private:
 
     void flush_close() {
         loop_.post([this] {
+            if (settings_saving_)
+                return;
             const bool all_closing =
                 !views_.empty() &&
                 std::all_of(views_.begin(), views_.end(), [](const auto& v) { return v->closing; });
@@ -1822,6 +2022,7 @@ private:
     }
 
     void operation_error(View* ptr, const std::shared_ptr<Session>& s, const std::string& message) {
+        next_library_.reset();
         s->operation = false;
         s->status = message;
         for (auto& view : views_)
@@ -2265,7 +2466,7 @@ private:
                 redraw();
                 return;
             }
-            if (ptr->prompt || ptr->task_form || ptr->theme_open)
+            if (ptr->prompt || ptr->task_form || ptr->theme_open || ptr->settings_open)
                 return;
             if (!bytes) {
                 ptr->status = "Clipboard transfer failed";
@@ -3570,10 +3771,7 @@ private:
         if (v.menu != View::Menu::none) {
             const auto count = menu_count(v);
             if (e.keysym == XKB_KEY_Escape) {
-                if (v.menu == View::Menu::icon_styles)
-                    toggle_menu(v, View::Menu::settings);
-                else
-                    close_menu(v);
+                close_menu(v);
             } else if (count && (e.keysym == XKB_KEY_Up || e.keysym == XKB_KEY_Down ||
                                  e.keysym == XKB_KEY_Tab)) {
                 const bool previous =
@@ -3650,6 +3848,54 @@ private:
             redraw();
             return;
         }
+        if (v.settings_open) {
+            if (settings_saving_)
+                return;
+            auto& state = v.settings;
+            if (!state.recording.empty()) {
+                if (sym == XKB_KEY_Escape) {
+                    state.recording.clear();
+                    state.error.clear();
+                } else {
+                    const auto chord = shortcut_text(e);
+                    if (!chord.empty()) {
+                        try {
+                            set_shortcut(state.draft.shortcuts, state.recording,
+                                         sym == XKB_KEY_BackSpace && !ctrl && !shift &&
+                                                 !e.modifiers.alt && !e.modifiers.super
+                                             ? ""
+                                             : chord);
+                            state.recording.clear();
+                            state.error.clear();
+                        } catch (const std::exception& error) {
+                            state.error = error.what();
+                        }
+                    }
+                }
+            } else if (sym == XKB_KEY_Escape)
+                settings_action(v, {SettingsActionKind::Close, {}});
+            else if (ctrl && sym == XKB_KEY_s)
+                settings_action(v, {SettingsActionKind::Save, {}});
+            else if (sym == XKB_KEY_Tab && state.button_count) {
+                state.focus =
+                    (state.focus + state.button_count + (shift ? -1 : 1)) % state.button_count;
+            } else if ((sym == XKB_KEY_Return || sym == XKB_KEY_space) && state.focus >= 0) {
+                const auto index = v.settings_first_button + state.focus;
+                if (index < v.buttons.size()) {
+                    auto callback = v.buttons[index].second;
+                    callback();
+                }
+            } else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Page_Up ||
+                       sym == XKB_KEY_Page_Down) {
+                state.scroll = std::clamp(
+                    state.scroll + ((sym == XKB_KEY_Up || sym == XKB_KEY_Page_Up) ? -1.F : 1.F) *
+                                       ((sym == XKB_KEY_Up || sym == XKB_KEY_Down) ? 16 : 120),
+                    0.F, state.max_scroll);
+                state.focus = -1;
+            }
+            redraw();
+            return;
+        }
         if (v.task_form) {
             if (sym == XKB_KEY_Escape)
                 v.task_form.reset();
@@ -3686,14 +3932,18 @@ private:
             redraw();
             return;
         }
-        if (ctrl && e.modifiers.alt && (sym == XKB_KEY_t || sym == XKB_KEY_T)) {
+        const auto action = shortcut_action(preferences_.shortcuts, e);
+        if (action == "settings" || action == "help") {
+            open_settings(v, action == "help" ? SettingsTab::shortcuts : SettingsTab::library);
+            return;
+        }
+        if (action == "new_task") {
             new_task(v);
             redraw();
             return;
         }
-        if (ctrl && shift &&
-            (sym == XKB_KEY_t || sym == XKB_KEY_T || sym == XKB_KEY_d || sym == XKB_KEY_D)) {
-            show_tasks(v, sym == XKB_KEY_d || sym == XKB_KEY_D);
+        if (action == "tasks" || action == "calendar") {
+            show_tasks(v, action == "calendar");
             return;
         }
         if (v.showing_tasks) {
@@ -3705,9 +3955,12 @@ private:
             } else if (ctrl && (sym == XKB_KEY_z || sym == XKB_KEY_Z || sym == XKB_KEY_y ||
                                 sym == XKB_KEY_Y)) {
                 undo_task_change(v, shift || sym == XKB_KEY_y || sym == XKB_KEY_Y);
-            } else if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_q))
+            } else if (action == "close")
                 v.window->close();
-            else if (ctrl && sym == XKB_KEY_s)
+            else if (action == "quit") {
+                for (auto& view : views_)
+                    view->window->close();
+            } else if (action == "save")
                 save(v.session, "save");
             else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Page_Up ||
                      sym == XKB_KEY_Page_Down) {
@@ -3735,18 +3988,15 @@ private:
                 return;
             }
         }
-        if (ctrl && sym == XKB_KEY_Tab && !v.scratch && !notebooks_.empty()) {
+        if ((action == "next_notebook" || action == "previous_notebook") && !v.scratch &&
+            !notebooks_.empty()) {
             auto it = std::find(notebooks_.begin(), notebooks_.end(), v.notebook);
             auto index =
                 it == notebooks_.end() ? 0 : static_cast<std::size_t>(it - notebooks_.begin());
-            index = (index + notebooks_.size() + (shift ? -1 : 1)) % notebooks_.size();
+            index = (index + notebooks_.size() + (action == "previous_notebook" ? -1 : 1)) %
+                    notebooks_.size();
             v.reveal_tab = true;
             switch_book(v, notebooks_[index]);
-            return;
-        }
-        if (sym == XKB_KEY_F1) {
-            v.help = !v.help;
-            redraw();
             return;
         }
         if (sym == XKB_KEY_Escape) {
@@ -3761,45 +4011,46 @@ private:
             redraw();
             return;
         }
-        if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_W)) {
+        if (action == "close") {
             v.window->close();
             return;
         }
-        if (ctrl && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+        if (action == "quit") {
             for (auto& view : views_)
                 view->window->close();
             return;
         }
-        if (ctrl && (sym == XKB_KEY_s || sym == XKB_KEY_S)) {
+        if (action == "save") {
             save(v.session, "save");
             return;
         }
-        if (ctrl && (sym == XKB_KEY_n || sym == XKB_KEY_N)) {
-            if (e.modifiers.alt && !v.scratch)
+        if (action == "new_note" || action == "new_notebook" || action == "new_source") {
+            if (action == "new_source" && !v.scratch)
                 new_source(v);
-            else if (shift && !v.scratch)
+            else if (action == "new_notebook" && !v.scratch)
                 new_book(v);
             else
                 new_note(v);
             return;
         }
-        if (ctrl && (sym == XKB_KEY_j || sym == XKB_KEY_J)) {
+        if (action == "scratch") {
             activation_.request(display_.seat(), seat_.input_serial(), v.window->surface(),
                                 [this](std::string token) { open(true, token); });
             return;
         }
-        if (ctrl && (sym == XKB_KEY_p || sym == XKB_KEY_P)) {
+        if (action == "preview") {
             v.preview = !v.preview;
             redraw();
             return;
         }
-        if (ctrl && (sym == XKB_KEY_f || sym == XKB_KEY_F)) {
+        if (action == "search" || action == "find") {
+            const bool find = action == "find";
             auto* ptr = &v;
-            prompt(v, shift ? "Find in note" : "Search all notes", v.query,
-                   [this, ptr, shift](std::string query) {
+            prompt(v, find ? "Find in note" : "Search all notes", v.query,
+                   [this, ptr, find](std::string query) {
                        if (!live(ptr))
                            return;
-                       if (shift) {
+                       if (find) {
                            ptr->preview = false;
                            ptr->editor->find(query);
                        } else {
@@ -3811,11 +4062,11 @@ private:
                    });
             return;
         }
-        if (ctrl && (sym == XKB_KEY_r || sym == XKB_KEY_R)) {
+        if (action == "reload") {
             reload(v);
             return;
         }
-        if (ctrl && shift && (sym == XKB_KEY_h || sym == XKB_KEY_H)) {
+        if (action == "replace") {
             auto* ptr = &v;
             auto session = v.session;
             prompt(v, "Replace all — find text", "", [this, ptr, session](std::string find) {
@@ -3842,11 +4093,11 @@ private:
             });
             return;
         }
-        if (ctrl && (sym == XKB_KEY_h || sym == XKB_KEY_H)) {
+        if (action == "history") {
             history(v);
             return;
         }
-        if (ctrl && (sym == XKB_KEY_t || sym == XKB_KEY_T)) {
+        if (action == "theme") {
             if (std::any_of(views_.begin(), views_.end(),
                             [](const auto& view) { return view->theme_open; })) {
                 v.status = "Save or cancel the colour preview before switching themes.";
@@ -3859,16 +4110,16 @@ private:
             redraw();
             return;
         }
-        if (sym == XKB_KEY_F2) {
+        if (action == "rename") {
             rename(v);
             return;
         }
-        if (ctrl && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && v.apply_pending) {
+        if (action == "apply" && v.apply_pending) {
             auto apply = v.apply_pending;
             apply();
             return;
         }
-        if (ctrl && sym == XKB_KEY_F7) {
+        if (action == "diagnostics") {
             v.continuous = !v.continuous;
             if (v.continuous)
                 tool(v, false, true);
@@ -3879,19 +4130,19 @@ private:
             redraw();
             return;
         }
-        if (sym == XKB_KEY_F5) {
-            tool(v, false, ctrl);
+        if (action == "check" || action == "lsp_check") {
+            tool(v, false, action == "lsp_check");
             return;
         }
-        if (sym == XKB_KEY_F6) {
-            tool(v, true, ctrl);
+        if (action == "format" || action == "lsp_format") {
+            tool(v, true, action == "lsp_format");
             return;
         }
-        if (ctrl &&
-            (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X)) {
+        if (action == "copy_code" ||
+            (ctrl && !e.modifiers.alt && !e.modifiers.super &&
+             (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X))) {
             auto text = v.editor->selected();
-            if (e.modifiers.alt && (sym == XKB_KEY_c || sym == XKB_KEY_C) &&
-                markdown_path(v.session->note.path)) {
+            if (action == "copy_code" && markdown_path(v.session->note.path)) {
                 const auto source = v.session->document->text();
                 if (const auto block = code_fence_at(source, v.editor->cursor))
                     text = fence_text(source, *block);
@@ -3899,18 +4150,19 @@ private:
             if (!text.empty()) {
                 clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
                                  seat_.input_serial());
-                if (sym == XKB_KEY_x || sym == XKB_KEY_X)
+                if (action != "copy_code" && (sym == XKB_KEY_x || sym == XKB_KEY_X))
                     v.editor->insert("");
             }
             return;
         }
-        if (ctrl && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
-            paste(v, shift);
+        if (action == "paste_code" || (ctrl && !shift && !e.modifiers.alt && !e.modifiers.super &&
+                                       (sym == XKB_KEY_v || sym == XKB_KEY_V))) {
+            paste(v, action == "paste_code");
             return;
         }
-        if (ctrl && (sym == XKB_KEY_plus || sym == XKB_KEY_equal || sym == XKB_KEY_minus)) {
-            v.editor->font_size =
-                std::clamp(v.editor->font_size + (sym == XKB_KEY_minus ? -1.F : 1.F), 11.F, 30.F);
+        if (action == "text_larger" || action == "text_smaller") {
+            v.editor->font_size = std::clamp(
+                v.editor->font_size + (action == "text_smaller" ? -1.F : 1.F), 11.F, 30.F);
             redraw();
             return;
         }
@@ -3998,6 +4250,26 @@ private:
                         action();
                         break;
                     }
+            redraw();
+            return;
+        }
+        if (v.settings_open) {
+            if (settings_saving_)
+                return;
+            if (e.kind == ui::PointerEvent::Kind::scroll) {
+                v.settings.scroll =
+                    std::clamp(v.settings.scroll + e.scroll_y, 0.F, v.settings.max_scroll);
+                v.settings.focus = -1;
+            } else if (e.kind == ui::PointerEvent::Kind::press &&
+                       e.button == ui::PointerButton::left) {
+                for (std::size_t i = v.buttons.size(); i-- > v.settings_first_button;)
+                    if (inside(v.buttons[i].first, e.x, e.y)) {
+                        auto callback = v.buttons[i].second;
+                        v.settings.focus = -1;
+                        callback();
+                        break;
+                    }
+            }
             redraw();
             return;
         }
@@ -4191,13 +4463,7 @@ private:
         seat_.update_text_input();
     }
 
-    std::size_t menu_count(const View& v) const {
-        if (v.menu == View::Menu::settings)
-            return 4;
-        if (v.menu == View::Menu::icon_styles)
-            return icon_styles.size();
-        return notebooks_.size();
-    }
+    std::size_t menu_count(const View&) const { return notebooks_.size(); }
 
     void toggle_menu(View& v, View::Menu menu) {
         v.menu = v.menu == menu ? View::Menu::none : menu;
@@ -4207,10 +4473,6 @@ private:
             if (it != notebooks_.end())
                 v.menu_index = it - notebooks_.begin();
         }
-        if (menu == View::Menu::icon_styles)
-            for (std::size_t i = 0; i < icon_styles.size(); ++i)
-                if (icon_styles[i].style == icon_style_)
-                    v.menu_index = i;
         v.help = false;
         if (v.menu != View::Menu::none && v.editor)
             v.editor->key(ui::KeyEvent{.text = {}, .input_edit = ui::TextInputEdit{}});
@@ -4219,40 +4481,7 @@ private:
     }
 
     void activate_menu(View& v, std::size_t index) {
-        if (v.menu == View::Menu::settings) {
-            if (index == 0) {
-                close_menu(v);
-                for (auto& view : views_) {
-                    view->theme_open = false;
-                    view->theme_view.dragging = false;
-                }
-                apply_palette();
-                v.theme_open = true;
-                ++v.theme_dialog_generation;
-                v.theme_view = {};
-                v.theme_draft = ThemeDraft(themes_);
-                v.theme_base_generation = theme_generation_;
-                v.help = false;
-                seat_.update_text_input();
-            } else if (index == 1) {
-                close_menu(v);
-                v.help = true;
-            } else if (index == 2) {
-                format_as_you_type_ = !format_as_you_type_;
-                for (const auto& [key, session] : sessions_)
-                    cancel_format(session);
-                v.status = format_as_you_type_
-                               ? "Format as you type on — applies after a typing pause"
-                               : "Format as you type off";
-                config();
-            } else if (index == 3)
-                toggle_menu(v, View::Menu::icon_styles);
-        } else if (v.menu == View::Menu::icon_styles && index < icon_styles.size()) {
-            icon_style_ = icon_styles[index].style;
-            palette_.icon_style = icon_style_;
-            config();
-            close_menu(v);
-        } else if (v.menu == View::Menu::scratch_notebooks && index < notebooks_.size()) {
+        if (v.menu == View::Menu::scratch_notebooks && index < notebooks_.size()) {
             const auto book = notebooks_[index];
             close_menu(v);
             select_scratch_book(v, book);
@@ -4319,14 +4548,12 @@ private:
     void menu_overlay(View& v, ui::Renderer& r, float width, float height) {
         if (v.menu == View::Menu::none)
             return;
-        const bool settings = v.menu == View::Menu::settings;
-        const bool styles = v.menu == View::Menu::icon_styles;
         const std::size_t count = menu_count(v);
         if (!count) {
             close_menu(v);
             return;
         }
-        const float top = settings || styles ? 50.F : 88.F;
+        const float top = 88.F;
         const float menu_width = std::min(260.F, width - 32);
         const auto visible = std::min(
             count, static_cast<std::size_t>(std::max(1.F, std::floor((height - top - 48) / 34))));
@@ -4335,12 +4562,9 @@ private:
             v.menu_scroll = v.menu_index;
         if (v.menu_index >= v.menu_scroll + visible)
             v.menu_scroll = v.menu_index + 1 - visible;
-        v.menu_rect = {settings || styles ? width - menu_width - 18 : 16, top, menu_width,
-                       16 + static_cast<float>(visible) * 34};
+        v.menu_rect = {16, top, menu_width, 16 + static_cast<float>(visible) * 34};
         if (auto* frame = ui::AccessibleFrame::current())
-            frame->dialog(
-                settings ? "Settings" : (styles ? "Icon style" : "Save scratch to notebook"),
-                v.menu_rect);
+            frame->dialog("Save scratch to notebook", v.menu_rect);
         r.draw_shadow(v.menu_rect, ui::Corners::all(9), 8, palette_.background.with_alpha(.8F));
         r.draw_box(v.menu_rect, {.fill = palette_.panel,
                                  .radius = ui::Corners::all(9),
@@ -4349,45 +4573,13 @@ private:
         v.menu_first_button = v.buttons.size();
         for (std::size_t row = 0; row < visible; ++row) {
             const auto index = v.menu_scroll + row;
-            const std::string label = settings
-                                          ? (index == 0   ? "Theme"
-                                             : index == 1 ? "Keyboard shortcuts"
-                                             : index == 2 ? "Format as you type"
-                                                          : "Icon style")
-                                          : (styles ? icon_styles[index].label : notebooks_[index]);
+            const auto& label = notebooks_[index];
             ui::Rect rect{v.menu_rect.x + 8, top + 8 + static_cast<float>(row) * 34,
                           menu_width - 16, 30};
             button(
                 v, r, rect, label, [this, ptr = &v, index] { activate_menu(*ptr, index); },
                 index == v.menu_index);
-            if (settings && index == 0)
-                r.draw_text(themes_.active, rect.right() - 92, rect.y + 7, 12, palette_.muted, 84);
-            else if (settings && index == 2)
-                r.draw_text(format_as_you_type_ ? "On" : "Off", rect.right() - 32, rect.y + 7, 12,
-                            palette_.muted, 28);
-            else if (settings && index == 3)
-                r.draw_text(icon_style_choice(icon_style_).label, rect.right() - 80, rect.y + 7, 12,
-                            palette_.muted, 72);
-            else if (styles) {
-                const auto style = icon_styles[index].style;
-                if (auto* frame = ui::AccessibleFrame::current())
-                    for (auto node = frame->nodes.rbegin(); node != frame->nodes.rend(); ++node)
-                        if (node->role == rummage::core::AccessibleRole::button) {
-                            node->role = rummage::core::AccessibleRole::radio_button;
-                            node->checkable = true;
-                            node->checked = style == icon_style_;
-                            node->selected = style == icon_style_;
-                            break;
-                        }
-                float x = rect.right() - 112;
-                for (auto icon : {Icon::new_note, Icon::settings, Icon::preview}) {
-                    draw_icon(r, {x, rect.y + 5, 20, 20}, icon, palette_.text, style);
-                    x += 28;
-                }
-                if (style == icon_style_)
-                    draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check,
-                              palette_.accent, style);
-            } else if (!settings && notebooks_[index] == v.notebook)
+            if (notebooks_[index] == v.notebook)
                 draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check, palette_.accent,
                           icon_style_);
         }
@@ -4828,7 +5020,7 @@ private:
                         hovered ? palette_.accent : palette_.text, title_rect.width);
             if (v.session) {
                 v.buttons.emplace_back(title_rect, [this, ptr] { rename(*ptr); });
-                v.tooltips.emplace_back(title_rect, "Edit title · F2");
+                v.tooltips.emplace_back(title_rect, action_label("rename", "Edit title"));
                 button(v, r, {width - 112, y + 2, 96, 30}, "Edit title",
                        [this, ptr] { rename(*ptr); });
             }
@@ -4837,10 +5029,8 @@ private:
                     palette_.accent);
         if (v.scratch) {
             button(
-                v, r, {width - 240, 8, 30, 30}, "Settings",
-                [this, ptr] { toggle_menu(*ptr, View::Menu::settings); },
-                v.menu == View::Menu::settings || v.menu == View::Menu::icon_styles,
-                Icon::settings);
+                v, r, {width - 240, 8, 30, 30}, "Settings", [this, ptr] { open_settings(*ptr); },
+                v.settings_open, Icon::settings);
             button(v, r, {width - 200, 8, 70, 30}, "New", [this, ptr] { new_note(*ptr); });
             button(v, r, {width - 122, 8, 68, 30}, "Open", [this, ptr] {
                 auto session = ptr->session;
@@ -4885,10 +5075,8 @@ private:
                                     [this](std::string token) { open(true, token); });
             });
             button(
-                v, r, {width - 92, 12, 34, 30}, "Settings",
-                [this, ptr] { toggle_menu(*ptr, View::Menu::settings); },
-                v.menu == View::Menu::settings || v.menu == View::Menu::icon_styles,
-                Icon::settings);
+                v, r, {width - 92, 12, 34, 30}, "Settings", [this, ptr] { open_settings(*ptr); },
+                v.settings_open, Icon::settings);
             button(
                 v, r, {width - 50, 12, 30, 30}, "Close window", [ptr] { ptr->window->close(); },
                 false, Icon::close);
@@ -4996,15 +5184,17 @@ private:
                     tx += 42;
                 };
                 toolbutton(
-                    v.preview ? "Source · Ctrl+P" : "Preview · Ctrl+P",
+                    action_label("preview", v.preview ? "Source" : "Preview"),
                     v.preview ? Icon::source : Icon::preview,
                     [ptr] { ptr->preview = !ptr->preview; }, v.preview);
-                toolbutton("Check code · F5", Icon::check, [this, ptr] { tool(*ptr, false); });
-                toolbutton("Format all code blocks · F6", Icon::format,
+                toolbutton(action_label("check", "Check code"), Icon::check,
+                           [this, ptr] { tool(*ptr, false); });
+                toolbutton(action_label("format", "Format all code blocks"), Icon::format,
                            [this, ptr] { tool(*ptr, true); });
-                toolbutton("Revision history · Ctrl+H", Icon::history,
+                toolbutton(action_label("history", "Revision history"), Icon::history,
                            [this, ptr] { history(*ptr); });
-                toolbutton("Rename · F2", Icon::rename, [this, ptr] { rename(*ptr); });
+                toolbutton(action_label("rename", "Rename"), Icon::rename,
+                           [this, ptr] { rename(*ptr); });
                 toolbutton("Move to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
                 toolbutton("Move to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
                 v.editor_rect = {268, 244, width - 280, height - 282};
@@ -5084,7 +5274,8 @@ private:
                 [this, ptr](TaskViewAction action) { task_action(*ptr, std::move(action)); });
         } else if (v.editor) {
             v.editor->focused = seat_.keyboard_surface() == v.window->surface() && !v.prompt &&
-                                !v.task_form && !v.theme_open && v.menu == View::Menu::none;
+                                !v.task_form && !v.theme_open && !v.settings_open &&
+                                v.menu == View::Menu::none;
             if (v.preview)
                 preview(v, r, v.editor_rect);
             else
@@ -5108,8 +5299,8 @@ private:
             r.draw_text(std::to_string(v.session->document->line_count()) + " lines", width - 110,
                         height - 22, 11, palette_.muted, 100);
         menu_overlay(v, r, width, height);
-        if (v.menu == View::Menu::none && !v.prompt && !v.help && !v.tab_dragging &&
-            v.pointer_inside) {
+        if (v.menu == View::Menu::none && !v.prompt && !v.help && !v.settings_open &&
+            !v.theme_open && !v.tab_dragging && v.pointer_inside) {
             for (const auto& [rect, label] : v.tooltips)
                 if (inside(rect, v.pointer_x, v.pointer_y)) {
                     const float tw = std::min(
@@ -5125,37 +5316,23 @@ private:
                     break;
                 }
         }
-        if (v.help) {
-            ui::Rect box{std::max(20.F, (width - 560) / 2), std::max(45.F, (height - 454) / 2),
-                         std::min(560.F, width - 40), std::min(454.F, height - 60)};
-            r.draw_box(box, {.fill = palette_.raised,
-                             .radius = ui::Corners::all(12),
-                             .border_width = 1,
-                             .border = palette_.accent});
-            r.draw_text("A notebook at your fingertips", box.x + 24, box.y + 24, 21,
-                        palette_.accent, box.width - 48);
-            std::vector<std::string> help = {
-                "Ctrl+N  New entry       Ctrl+Shift+N  New notebook",
-                "Ctrl+Alt+N  New source file    Ctrl+Shift+H  Replace",
-                "Ctrl+Alt+T  New task · or ::task then Space",
-                "Ctrl+Shift+T  Tasks     Ctrl+Shift+D  Calendar",
-                "Ctrl+S  Save checkpoint     Ctrl+J  Scratch window",
-                "Ctrl+P  Preview/source     Ctrl+T  Light/dark theme",
-                "Ctrl+F  Search notes       Ctrl+Shift+F  Find in note",
-                "Ctrl+Shift+V  Paste code with a language",
-                "F5  Check code    F6  Format page    F2  Rename",
-                "Ctrl+F7  Automatic language-server diagnostics",
-                "Ctrl+H  History     Ctrl+R  Reload from disk",
-                "Ctrl+C / X / V  Copy / cut / paste",
-                "Ctrl+Z / Shift+Ctrl+Z  Undo / redo",
-                "Ctrl+plus / minus  Text size     Esc  Cancel / close"};
-            float y = box.y + 68;
-            for (auto& line : help) {
-                r.draw_text(line, box.x + 24, y, 13, palette_.text, box.width - 48);
-                y += 27;
-            }
-        }
         draw_task_form(v, r, width, height);
+        if (v.settings_open) {
+            v.settings_first_button = v.buttons.size();
+            draw_settings_view(
+                v.settings, r, palette_, width, height,
+                [this, ptr, &r](ui::Rect rect, std::string label, std::function<void()> callback,
+                                bool selected) {
+                    button(
+                        *ptr, r, rect, label,
+                        [this, ptr, callback = std::move(callback)] {
+                            if (live(ptr) && ptr->settings_open && !settings_saving_)
+                                callback();
+                        },
+                        selected);
+                },
+                [this, ptr](SettingsAction action) { settings_action(*ptr, std::move(action)); });
+        }
         if (v.theme_open) {
             const auto dialog_generation = v.theme_dialog_generation;
             v.theme_first_button = v.buttons.size();
@@ -5201,12 +5378,53 @@ private:
 };
 
 int run_application(const Options& options) {
-    fs::create_directories(options.library);
-    Instance instance(options.library);
-    if (instance.forward(options))
-        return 0;
-    // Library construction acquires the writer lock before the stale socket is replaced.
-    Application application(options, instance);
-    return application.run();
+    auto current = options;
+    std::optional<Options> fallback;
+    for (;;) {
+        std::optional<LibraryChange> change;
+        int result{};
+        try {
+            fs::create_directories(current.library);
+            Instance instance(current.library);
+            if (instance.forward(current)) {
+                if (current.remember_library)
+                    set_default_library(current.library);
+                return 0;
+            }
+            // Destroy the complete app (including its workers and writer lock)
+            // before switching. Failed saves leave the original app open.
+            Application application(current, instance);
+            if (current.remember_library)
+                set_default_library(current.library);
+            fallback.reset();
+            result = application.run();
+            change = application.requested_library();
+        } catch (const std::exception& e) {
+            if (!fallback)
+                throw;
+            current = *fallback;
+            current.remember_library = false;
+            current.startup_message = std::string("Could not open the chosen library: ") + e.what();
+            fallback.reset();
+            continue;
+        }
+        if (!change)
+            return result;
+        try {
+            if (change->move) {
+                Library source(current.library);
+                source.copy_library(change->path);
+            }
+        } catch (const std::exception& e) {
+            current.startup_message =
+                std::string("Library transfer failed; original retained: ") + e.what();
+            current.remember_library = false;
+            continue;
+        }
+        fallback = current;
+        current.library = change->path;
+        current.startup_message.clear();
+        current.remember_library = true;
+    }
 }
 }  // namespace notaker

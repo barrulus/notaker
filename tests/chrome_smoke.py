@@ -118,9 +118,38 @@ class ChromeScenario(Scenario):
     def settings(self, item):
         window = self.window("notaker")
         self.key("Escape")
+        self.key("Escape")
         self.click("notaker", window["w"] - 75, 27)
-        # Final menu coordinates are kept here so test intent stays readable.
-        self.click("notaker", window["w"] - 140, 73 + 34 * item)
+        self.settings_tab(3 if item == 1 else 1)
+        if item == 0:
+            self.settings_row(0)
+        elif item == 2:
+            self.settings_row(212)
+            self.save_settings()
+
+    def settings_geometry(self, app_id="notaker"):
+        window = self.window(app_id)
+        width, height = min(760, window["w"] - 24), min(640, window["h"] - 24)
+        return (window["w"] - width) / 2, (window["h"] - height) / 2, width, height
+
+    def settings_tab(self, index, app_id="notaker"):
+        x, y, width, height = self.settings_geometry(app_id)
+        tab_width = (width - 50) / 4
+        self.click(
+            app_id,
+            x + 16 + index * (tab_width + 6) + tab_width / 2,
+            y + (56 if height < 360 else 84),
+        )
+
+    def settings_row(self, offset, app_id="notaker"):
+        x, y, width, height = self.settings_geometry(app_id)
+        self.click(
+            app_id, x + width / 2, y + (74 if height < 360 else 110) + offset + 16
+        )
+
+    def save_settings(self, app_id="notaker"):
+        x, y, width, height = self.settings_geometry(app_id)
+        self.click(app_id, x + width - 85, y + height - 26)
 
     def edit_note_title(self, note):
         original = note.read_text()
@@ -183,11 +212,9 @@ class ChromeScenario(Scenario):
 
     def choose_icon_style(self, name):
         self.settings(3)
-        self.key("Home")
-        for _ in range(("outline", "bold", "duotone").index(name)):
-            self.key("Down")
+        self.settings_row(78 + 40 * ("outline", "bold", "duotone").index(name))
         self.screenshot("icons-" + name + "-picker")
-        self.key("Return")
+        self.save_settings()
         wait_for("icon style " + name, lambda: self.ui().get("icon_style") == name)
 
     def minimum_width_overflow(self, trace):
@@ -514,10 +541,9 @@ class ChromeScenario(Scenario):
         )
         # Scratch exposes the same settings, and selection is shared with main.
         self.click("notaker-scratch", scratch["w"] - 225, 23)
-        self.key("End")
-        self.key("Return")
-        self.key("End")
-        self.key("Return")
+        self.settings_tab(1, "notaker-scratch")
+        self.settings_row(158, "notaker-scratch")
+        self.save_settings("notaker-scratch")
         wait_for(
             "scratch selects Duotone", lambda: self.ui().get("icon_style") == "duotone"
         )
@@ -578,7 +604,7 @@ class ChromeScenario(Scenario):
         )
 
 
-def main():
+def main(scenario_class=ChromeScenario):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/notaker"))
     parser.add_argument("--artifacts", type=Path, required=True)
@@ -591,7 +617,7 @@ def main():
     args.notes = 0
     with tempfile.TemporaryDirectory(prefix="ntchrome-") as runtime:
         os.chmod(runtime, 0o700)
-        scenario = ChromeScenario(args, runtime)
+        scenario = scenario_class(args, runtime)
         try:
             scenario.exercise()
         except Exception as error:

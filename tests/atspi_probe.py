@@ -104,7 +104,7 @@ def main():
         "Settings",
         "Preview · Ctrl+P",
         "Check code · F5",
-        "Format code · F6",
+        "Format all code blocks · F6",
         "Revision history · Ctrl+H",
         "Rename · F2",
         "Move to notebook",
@@ -120,16 +120,32 @@ def main():
         settings and action(get_action(settings), 0, None),
         "AT-SPI Settings action failed",
     )
-    deadline = time.monotonic() + 5
-    theme = None
-    while time.monotonic() < deadline:
-        nodes.clear()
-        walk(desktop(0))
-        theme = next((p for p, n, _ in nodes if n == "Theme"), None)
-        if theme:
-            break
-        time.sleep(0.05)
-    require(theme and action(get_action(theme), 0, None), "AT-SPI button action failed")
+
+    def activate_label(label):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            nodes.clear()
+            walk(desktop(0))
+            target = next((p for p, n, _ in nodes if n == label), None)
+            if target:
+                require(
+                    action(get_action(target), 0, None),
+                    "AT-SPI action failed: " + label,
+                )
+                return
+            time.sleep(0.05)
+        raise RuntimeError("Missing AT-SPI control: " + label)
+
+    for label in (
+        "Style",
+        "Colours and transparency…",
+        "Colour set: Dark",
+        "Light",
+        "Save",
+        "Cancel",
+        "Cancel",
+    ):
+        activate_label(label)
     args.output.write_text(
         json.dumps(
             {

@@ -8,6 +8,8 @@ struct Options {
     bool scratch{};
     int smoke_seconds{};
     std::string activation;
+    std::string startup_message;
+    bool remember_library{};
 };
 
 int run_application(const Options&);

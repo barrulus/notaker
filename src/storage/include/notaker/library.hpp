@@ -28,6 +28,12 @@ struct Revision {
     std::filesystem::path source_path;  // library-relative location when captured
 };
 
+struct HistoryLimits {
+    unsigned max_revisions{};  // Per note; 0 means unlimited.
+    unsigned max_age_days{};   // 0 means unlimited. Always retain the newest revision.
+    bool operator==(const HistoryLimits&) const = default;
+};
+
 class ConflictError : public std::runtime_error {
 public:
     ConflictError(const std::string& message, std::filesystem::path recovery)
@@ -67,6 +73,12 @@ public:
     void save(Note& note, const std::string& body, const std::string& reason = "autosave");
     [[nodiscard]] std::vector<Revision> history(const Note& note) const;
     void checkpoint(const Note& note, const std::string& reason = "save");
+    [[nodiscard]] HistoryLimits history_limits() const;
+    // Persists limits atomically. Pruning runs when a note next creates a checkpoint.
+    void set_history_limits(HistoryLimits);
+    // Copies the entire library to a new/empty destination, keeping this library as a backup.
+    // Holds the writer lock throughout; does not merge or overwrite another library.
+    void copy_library(const std::filesystem::path& destination);
     [[nodiscard]] std::string revision_body(const Note& note, const Revision& revision) const;
     void restore(Note& note, const Revision& revision);
     void rename(Note& note, const std::string& title);
@@ -90,6 +102,7 @@ private:
     int lock_fd_{-1};
     mutable std::recursive_mutex mutex_;
     bool metadata_loaded_{};
+    HistoryLimits history_limits_;
     std::array<std::uint64_t, 6> metadata_stamp_{};
     std::map<std::string, std::string> path_ids_;
     std::map<std::string, std::string> id_paths_;
@@ -101,6 +114,7 @@ private:
     bool disk_matches(const Note& note);
     std::string serialize(const Note& note, const std::string& body) const;
     void snapshot(const Note& note, const std::string& bytes, const std::string& reason);
+    void prune_history(const Note& note);
     void recover_moves();
 };
 }  // namespace notaker

@@ -21,7 +21,7 @@ Run a specific library or open scratch:
 ./build/notaker --library ~/Notes --scratch
 ```
 
-The default library is `~/Documents/NoTaker`. Launches for the same library share one process, while main and scratch windows remain independent. `notaker --help` lists command-line options. The application needs a Wayland compositor and OpenGL ES 3.0; core tests can build without a display using `-DNOTAKER_GUI=OFF`.
+The initial library is `~/Documents/NoTaker`. Settings remembers a different location for future launches; `--library` overrides that default for one launch. Launches for the same library share one process, while main and scratch windows remain independent. `notaker --help` lists command-line options. The application needs a Wayland compositor and OpenGL ES 3.0; core tests can build without a display using `-DNOTAKER_GUI=OFF`.
 
 `nix build` builds the native application; `./result/bin/notaker` starts it. Markdown parsing, preview and syntax highlighting are built in. Code formatters and language servers are supplied by the system and invoked from `PATH` or explicit tool configuration; none are bundled, downloaded or installed by NoTaker. `.#minimal` is a compatibility alias for the same package. CMake installation also installs separate main and scratch desktop entries and an icon:
 
@@ -35,9 +35,16 @@ For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Wayland
 
 Drag the overlapping notebook tabs to reorder them; the library remembers their order. The notebook-plus button to the left creates a notebook. The page-plus button at the right creates a note in the current notebook. When tabs overflow, scroll over the strip or use Ctrl+Tab / Ctrl+Shift+Tab to select and reveal a notebook.
 
-Controls use an accent-tinted glass finish, with soft reflections, fine borders and distinct hover and selected states in both light and dark themes. The note toolbar uses icons with hover labels and accessible names. The settings gear in either window contains Theme, Keyboard shortcuts, Format as you type and Icon style; Ctrl+T and F1 still work directly.
+Controls use an accent-tinted glass finish, with soft reflections, fine borders and distinct hover and selected states in both light and dark themes. The note toolbar uses icons with hover labels and accessible names. The settings gear in either window opens a full dialog; Ctrl+, also opens it.
 
-Choose **Settings → Icon style** for **Outline**, **Bold**, or **Duotone**. Each choice shows a live icon sample. The style applies across toolbars, task controls and dialogs in both windows, and is remembered per library independently of the colour theme. Icons are native vectors and remain sharp at different display scales.
+Settings has four sections:
+
+- **Library** opens an existing or new notes folder, or moves the current library to a new or empty folder. Moves include notes, attachments, settings and history; the original folder is kept as a backup. Pending edits save before switching. The destination becomes the default only after it opens successfully.
+- **Style** offers **Outline**, **Bold**, and **Duotone** icon samples, automatic formatting, and the colour/transparency editor.
+- **History** limits revisions per note by count, age in days, or both. Zero means unlimited. Old revisions are deleted when that note next checkpoints; its newest revision is always retained. Notes, attachments and recovery copies are unaffected.
+- **Keys** lets you select an action and press its new shortcut. Duplicate bindings and reserved editing shortcuts are rejected. Escape cancels capture, Backspace disables the action's binding, and Restore default shortcuts resets the list. Toolbar hints update to match. Text-editing and dialog keys retain their standard meanings.
+
+**Save settings** applies changes to both windows and remembers them per library; **Cancel** discards the draft. The colour editor has its own Save/Cancel controls. Dialog content scrolls in compact windows; Tab and Enter activate controls, arrows/Page Up/Page Down scroll, Ctrl+S saves, and Escape cancels. F1 opens the Keys section. The following table lists the default shortcuts.
 
 New notes get a suggested title from their first line. Click the title or **Edit title** beside it in either the main or scratch window to change it (F2 also works). Press Enter to save or Escape to cancel. Title changes save with any pending text edits and remain independent of the note body.
 
@@ -67,7 +74,7 @@ New notes get a suggested title from their first line. Click the title or **Edit
 | Cancel an attachment import | Escape |
 | Light/dark theme | Ctrl+T |
 | Text size | Ctrl+plus / Ctrl+minus |
-| Help | F1 |
+| Keyboard shortcuts / settings | F1 / Ctrl+, |
 
 The editor supports selection, drag autoscroll, copy/cut/paste, grouped undo/redo, indentation, wrapping, Unicode grapheme and word navigation, bidirectional text and input-method composition. Source text is authoritative; preview does not reserialize the document. Image and file clipboard payloads become attachments with relative Markdown links. PNG and JPEG are displayed in preview. Dropping local files imports them without modifying the originals. Imports show progress and can be cancelled with Escape or Cancel import; completed files remain linked and partial copies are removed.
 
@@ -75,7 +82,7 @@ Preview follows heading fragments within a note and across local notes, includin
 
 F6 formats every labelled code fence on the page, using each block’s language, and opens a change preview. It also formats standalone source files. Apply accepts all changes as one undoable edit. Supported languages are JavaScript/TypeScript (including JSX/TSX), Rust, C/C++, Zig, Nix, Bash, Lua and Python. Unlabelled or unsupported blocks, and blocks whose formatter fails, remain unchanged with an explanation; other blocks can still format. Checks and formatting also work inside fenced blocks nested in lists and quotes, preserving the surrounding Markdown. Diagnostics jump to their source positions and show details on hover. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
 
-Enable **Settings → Format as you type** to apply formatting automatically after a one-second typing pause. It is off by default and remembered per library. The main and scratch windows share one formatting job for a shared note. Newer edits discard stale results, caret and selection positions are remapped, and undo/redo does not immediately trigger formatting again. Input-method composition and mouse selection defer formatting. Ctrl+F6 remains the explicit language-server action for the block at the cursor.
+Enable **Settings → Style → Format as you type** to apply formatting automatically after a one-second typing pause. It is off by default and remembered per library. The main and scratch windows share one formatting job for a shared note. Newer edits discard stale results, caret and selection positions are remapped, and undo/redo does not immediately trigger formatting again. Input-method composition and mouse selection defer formatting. Ctrl+F6 remains the explicit language-server action for the block at the cursor.
 
 Scratch entries autosave like other notes. Closing flushes pending edits, and reopening resumes the last scratch entry. The Save to selector changes the current capture's notebook, saving and moving an existing entry while preserving its identity and relative links. New starts another entry in the selected notebook. Journal remains the default destination. Scratch preferences use a library-relative path, so moving the complete library preserves the last entry; older absolute-path preferences migrate automatically. Save errors keep the window open and visible; conflicts preserve local content in recovery files. Back up the whole library, including `.notaker`, to retain revision history. Libraries can also be tracked with Git; commit notes, attachments, identities and native history together. See the [Git compatibility notes](docs/storage.md#git-repositories) before using branch checkouts. See [storage and recovery](docs/storage.md).
 
@@ -100,7 +107,7 @@ They are set before mapping and never depend on the note title. Both windows may
 
 ## Themes
 
-Open **Settings → Theme** to choose **Dark**, **Light**, or a saved colour set. Click a colour row to edit its `#RRGGBB` value. Colour and opacity edits are previews until you press **Save** (or Ctrl+S). Saving an edited builtin asks for a name; saving an existing custom set updates it. **Save as…** saves a separate named copy. **Cancel** or Escape discards unsaved edits; choosing another set also discards the current preview. **Delete colour set** removes the selected custom set immediately and falls back to its builtin base. Dark and Light cannot be deleted. Ctrl+T switches between the builtin light/dark palettes.
+Open **Settings → Style → Colours and transparency** to choose **Dark**, **Light**, or a saved colour set. Click a colour row to edit its `#RRGGBB` value. Colour and opacity edits are previews until you press **Save** (or Ctrl+S). Saving an edited builtin asks for a name; saving an existing custom set updates it. **Save as…** saves a separate named copy. **Cancel** or Escape discards unsaved edits; choosing another set also discards the current preview. **Delete colour set** removes the selected custom set immediately and falls back to its builtin base. Dark and Light cannot be deleted. Ctrl+T switches between the builtin light/dark palettes.
 
 Use **Background opacity** to enter a percentage, adjust the slider, or use the minus/plus controls. 100% is opaque; lower values reveal the desktop through the note, header and sidebar backgrounds. Text, buttons and dialogs stay opaque for readability. Main and scratch share the selected colour set and opacity. Compositor blur is separate from this setting.
 

@@ -1,0 +1,169 @@
+#include "settings_view.hpp"
+
+#include <algorithm>
+
+#include "controls.hpp"
+#include "icons.hpp"
+
+namespace notaker {
+void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& palette, float width,
+                        float height, const TaskViewButton& draw_button, const SettingsEmit& emit) {
+    const float w = std::min(760.F, width - 24), h = std::min(640.F, height - 24);
+    const ui::Rect box{(width - w) / 2, (height - h) / 2, w, h};
+    s.bounds = box;
+    const bool compact = h < 360;
+    const float header = compact ? 74 : 110, footer = s.error.empty() ? 52 : (compact ? 54 : 76);
+    s.body = {box.x + 16, box.y + header, w - 32, std::max(32.F, h - header - footer)};
+    const float content = s.tab == SettingsTab::library      ? 320
+                          : s.tab == SettingsTab::appearance ? 260
+                          : s.tab == SettingsTab::history    ? 280
+                                                          : 108 + shortcut_actions().size() * 40.F;
+    s.max_scroll = std::max(0.F, content - s.body.height);
+    s.scroll = std::clamp(s.scroll, 0.F, s.max_scroll);
+    r.fill_rect({0, 0, width, height}, ui::Color::rgba(0x00000066));
+    r.draw_shadow(box, ui::Corners::all(16), 16, ui::Color::rgba(0x00000055));
+    r.draw_box(box, {.fill = palette.panel,
+                     .radius = ui::Corners::all(16),
+                     .border_width = 1,
+                     .border = mix_color(palette.panel, palette.accent, .35F)});
+    if (auto* frame = ui::AccessibleFrame::current())
+        frame->dialog("Settings", box);
+    r.draw_text("Settings", box.x + 20, box.y + 14, compact ? 18 : 24, palette.text, w - 100);
+    if (!compact)
+        r.draw_text("Make NoTaker your own", box.x + 20, box.y + 44, 12, palette.muted, w - 100);
+    s.button_count = 0;
+    auto button = [&](ui::Rect rect, const std::string& label, std::function<void()> action,
+                      bool selected = false) {
+        const auto index = s.button_count++;
+        draw_button(rect, label, std::move(action), selected);
+        if (index == s.focus)
+            r.draw_box({rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4},
+                       {.fill = ui::Color::rgba(0),
+                        .radius = ui::Corners::all(10),
+                        .border_width = 1,
+                        .border = palette.accent});
+    };
+    const char* tabs[] = {"Library", "Style", "History", "Keys"};
+    const float tab_width = (w - 50) / 4;
+    for (int i = 0; i < 4; ++i)
+        button(
+            {box.x + 16 + i * (tab_width + 6), box.y + (compact ? 42.F : 70.F), tab_width, 28},
+            tabs[i],
+            [&s, i] {
+                s.tab = static_cast<SettingsTab>(i);
+                s.scroll = 0;
+                s.focus = -1;
+                s.recording.clear();
+                s.error.clear();
+            },
+            static_cast<int>(s.tab) == i);
+    r.push_clip(s.body);
+    const float x = s.body.x, y = s.body.y - s.scroll, inner = s.body.width;
+    auto row = [&](float offset, const std::string& label, std::function<void()> action,
+                   bool selected = false) {
+        ui::Rect rect{x, y + offset, inner, 32};
+        if (rect.y >= s.body.y && rect.bottom() <= s.body.bottom())
+            button(rect, label, std::move(action), selected);
+        else if (!rect.intersect(s.body).empty()) {
+            draw_glass_control(r, rect, palette, selected);
+            r.draw_text(label, x + 10, rect.y + 7, 12, palette.text, inner - 20);
+        }
+    };
+    auto text = [&](float offset, const std::string& label, bool heading = false) {
+        r.draw_text(label, x + 2, y + offset, heading ? 16 : 12,
+                    heading ? palette.text : palette.muted, inner - 4);
+    };
+    if (s.tab == SettingsTab::library) {
+        text(0, "Notes folder", true);
+        text(30, s.current_library.string());
+        row(64, "Open another library…", [emit] { emit({SettingsActionKind::OpenLibrary, {}}); });
+        text(106, "Open existing notes, or start an empty library.");
+        row(138, "Move this library…", [emit] { emit({SettingsActionKind::MoveLibrary, {}}); });
+        text(180, "Notes, attachments and history move together.");
+        text(204, "Original folder kept as a backup.");
+        if (s.change) {
+            text(238,
+                 std::string(s.change->move ? "Move to: " : "Open: ") + s.change->path.string());
+            row(272, "Keep current folder",
+                [emit] { emit({SettingsActionKind::ClearLibrary, {}}); });
+        } else {
+            text(242, "Sets the default for future launches.");
+            text(266, "Pending edits are saved before switching.");
+        }
+    } else if (s.tab == SettingsTab::appearance) {
+        row(0, "Colours and transparency…", [emit] { emit({SettingsActionKind::Theme, {}}); });
+        text(46, "Icon style", true);
+        for (std::size_t i = 0; i < icon_styles.size(); ++i) {
+            const auto choice = icon_styles[i];
+            const float top = 78 + i * 40;
+            row(
+                top, choice.label, [&s, choice] { s.draft.icons = choice.style; },
+                s.draft.icons == choice.style);
+            float ix = x + inner - 100;
+            for (auto icon : {Icon::new_note, Icon::settings, Icon::preview}) {
+                draw_icon(r, {ix, y + top + 6, 20, 20}, icon, palette.text, choice.style);
+                ix += 28;
+            }
+        }
+        row(
+            212, std::string("Format as you type: ") + (s.draft.format_as_you_type ? "On" : "Off"),
+            [&s] { s.draft.format_as_you_type = !s.draft.format_as_you_type; },
+            s.draft.format_as_you_type);
+    } else if (s.tab == SettingsTab::history) {
+        text(0, "Revision retention", true);
+        text(30, "Per note. Zero means unlimited.");
+        row(64,
+            "Maximum revisions: " +
+                (s.limits.max_revisions ? std::to_string(s.limits.max_revisions) : "Unlimited"),
+            [emit] { emit({SettingsActionKind::RevisionLimit, {}}); });
+        row(108,
+            "Maximum age (days): " +
+                (s.limits.max_age_days ? std::to_string(s.limits.max_age_days) : "Unlimited"),
+            [emit] { emit({SettingsActionKind::AgeLimit, {}}); });
+        text(158, "Old revisions deleted at next checkpoint.");
+        text(184, "Newest revision always kept.");
+        text(210, "Notes and recovery copies stay intact.");
+        row(240, "Keep unlimited history", [&s] { s.limits = {}; });
+    } else {
+        text(0, "Keyboard shortcuts", true);
+        text(28, s.recording.empty() ? "Choose an action, then press new keys."
+                                     : "Press keys. Esc cancels; Backspace disables.");
+        row(58, "Restore default shortcuts", [&s] {
+            s.draft.shortcuts = default_shortcuts();
+            s.recording.clear();
+            s.error.clear();
+        });
+        float offset = 106;
+        for (const auto& action : shortcut_actions()) {
+            auto binding = s.draft.shortcuts.at(action.id);
+            std::string label = std::string(action.label) + "  ·  " +
+                                (s.recording == action.id
+                                     ? "Press keys…"
+                                     : (binding.empty() ? "Disabled" : shortcut_label(binding)));
+            row(
+                offset, label,
+                [emit, id = std::string(action.id)] {
+                    emit({SettingsActionKind::CaptureShortcut, id});
+                },
+                s.recording == action.id);
+            offset += 40;
+        }
+    }
+    r.pop_clip();
+    if (s.max_scroll > 0) {
+        const float track = s.body.height, thumb = std::max(16.F, track * track / content);
+        r.draw_box(
+            {box.right() - 9, s.body.y + (track - thumb) * s.scroll / s.max_scroll, 3, thumb},
+            {.fill = palette.muted, .radius = ui::Corners::all(1.5F)});
+    }
+    if (!s.error.empty())
+        r.draw_text(s.error, box.x + 16, box.bottom() - (compact ? 54 : 70), 12, palette.error,
+                    w - 32);
+    button({box.x + 16, box.bottom() - 40, 78, 28}, "Cancel",
+           [emit] { emit({SettingsActionKind::Close, {}}); });
+    button(
+        {box.right() - 154, box.bottom() - 40, 138, 28},
+        s.saving ? "Saving…" : (s.change ? "Save and switch" : "Save settings"),
+        [emit] { emit({SettingsActionKind::Save, {}}); }, true);
+}
+}  // namespace notaker

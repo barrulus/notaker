@@ -4,13 +4,12 @@
 #include <stdexcept>
 
 #include "application.hpp"
+#include "preferences.hpp"
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
     try {
         notaker::Options options;
-        const char* home = std::getenv("HOME");
-        options.library = std::filesystem::path(home ? home : ".") / "Documents" / "NoTaker";
         if (const char* token = std::getenv("XDG_ACTIVATION_TOKEN"))
             options.activation = token;
         for (int i = 1; i < argc; ++i) {
@@ -37,6 +36,8 @@ int main(int argc, char** argv) {
             else
                 throw std::runtime_error("Unknown or incomplete option: " + arg);
         }
+        if (options.library.empty())
+            options.library = notaker::default_library();
         return notaker::run_application(options);
     } catch (const std::exception& e) {
         std::cerr << "NoTaker: " << e.what() << '\n';

@@ -190,3 +190,17 @@ An AddressSanitizer/UndefinedBehaviorSanitizer build uses `-DNOTAKER_SANITIZERS=
 ## Scope of the evidence
 
 Headless software rendering is not representative of hardware GPU latency, physical output behavior or every desktop configuration. Window discovery includes compositor IPC polling. Human IME usability, audible screen-reader behavior and physical mixed-DPI monitor movement still merit daily-use acceptance. These checks establish specific tested workflows, not universal accessibility or input-method certification. Linux/Wayland is the implemented backend; Windows, macOS and X11 remain outside this version's scope. Formatted rich editing remains a future product choice; the current model is source editing plus preview.
+
+## Settings dialog
+
+`preferences` tests shortcut rebinding, collision/reserved-key rejection, disabling, modifier aliases, IME isolation and saved-binding round trips. `library_settings` tests per-note count and age retention, preservation of the newest revision, policy persistence, complete library transfers, attachment links, checksums, directory permissions and rejection of unsafe destinations. `settings_view` renders every section at 800×720, 480×400 and 320×200, including errors, and verifies that scrolling can reach every control without invisible hit targets.
+
+The isolated desktop scenario exercises Save/Cancel, modal input isolation, history limits, conflicting/custom shortcuts and restart, a transfer with pending edits, recovery after an unsupported destination, opening another library, and default-location persistence:
+
+```sh
+python3 tests/settings_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-settings
+```
+
+The chrome and formatting scenarios use the Settings dialog for icon/theme selection and automatic formatting. All test libraries and default-path configuration live in their temporary artifact directories.

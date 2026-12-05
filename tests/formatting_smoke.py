@@ -117,9 +117,14 @@ def run(args):
                     "272",
                 ]
             )
-            s.key("Down")
-            s.key("Down")
+            # Settings is a dialog: focus Style, then its formatting toggle.
+            s.key("Tab")
+            s.key("Tab")
             s.key("Return")
+            for _ in range(9):
+                s.key("Tab")
+            s.key("Return")
+            s.key("s", ctrl=True)
             settings = s.library / ".notaker" / "ui.json"
             wait_for(
                 "automatic formatting preference saved",

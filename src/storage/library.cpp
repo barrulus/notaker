@@ -535,6 +535,16 @@ Library::Library(fs::path root, bool acquire_lock) {
                 atomic_write(path, bytes, true);
         }
         recover_moves();
+        const auto limits_path = checked(state_ / "history.json");
+        if (fs::exists(limits_path)) {
+            const auto limits = Json::parse(read_file(limits_path));
+            for (const auto* key : {"max_revisions", "max_age_days"})
+                if (!limits.contains(key) || !limits[key].is_number_unsigned() ||
+                    limits[key].get<std::uint64_t>() > 100000)
+                    throw std::runtime_error("Invalid history limits: " + limits_path.string());
+            history_limits_ = {limits["max_revisions"].get<unsigned>(),
+                               limits["max_age_days"].get<unsigned>()};
+        }
     } catch (...) {
         if (lock_fd_ >= 0)
             ::close(lock_fd_);
@@ -866,8 +876,10 @@ Note Library::create_source(const std::string& notebook, const std::string& name
 void Library::snapshot(const Note& note, const std::string& bytes, const std::string& reason) {
     verify_writer_lock();
     const auto revisions = history(note);
-    if (!revisions.empty() && revisions.front().content_hash == hash(bytes))
+    if (!revisions.empty() && revisions.front().content_hash == hash(bytes)) {
+        prune_history(note);
         return;
+    }
     auto now = timestamp();
     std::string id = now;
     std::replace(id.begin(), id.end(), ':', '-');
@@ -886,6 +898,109 @@ void Library::snapshot(const Note& note, const std::string& bytes, const std::st
               {"previous_revision", revisions.empty() ? "" : revisions.front().id},
               {"sequence", revisions.empty() ? 1 : revisions.front().sequence + 1}};
     atomic_write(dir / (id + ".revision.json"), data.dump(2) + '\n');
+    prune_history(note);
+}
+
+HistoryLimits Library::history_limits() const {
+    std::lock_guard lock(mutex_);
+    return history_limits_;
+}
+
+void Library::set_history_limits(HistoryLimits limits) {
+    std::lock_guard lock(mutex_);
+    verify_writer_lock();
+    if (limits.max_revisions > 100000 || limits.max_age_days > 100000)
+        throw std::invalid_argument("History limits must be between 0 and 100000");
+    atomic_write(
+        checked(state_ / "history.json"),
+        Json{{"max_revisions", limits.max_revisions}, {"max_age_days", limits.max_age_days}}.dump(
+            2) +
+            '\n');
+    history_limits_ = limits;
+}
+
+void Library::prune_history(const Note& note) {
+    if (!history_limits_.max_revisions && !history_limits_.max_age_days)
+        return;
+    const auto revisions = history(note);
+    const auto cutoff =
+        std::chrono::system_clock::now() - std::chrono::hours(24LL * history_limits_.max_age_days);
+    for (std::size_t i = 1; i < revisions.size(); ++i) {
+        const auto& revision = revisions[i];
+        bool expired = false;
+        if (history_limits_.max_age_days) {
+            std::tm parsed{};
+            std::istringstream input(revision.timestamp);
+            input >> std::get_time(&parsed, "%Y-%m-%dT%H:%M:%S");
+            if (!input.fail())
+                expired = std::chrono::system_clock::from_time_t(timegm(&parsed)) < cutoff;
+        }
+        if (!expired && (!history_limits_.max_revisions || i < history_limits_.max_revisions))
+            continue;
+        const auto dir = checked(state_ / "history" / note.id);
+        // Remove the index first, so an interrupted cleanup never leaves a visible
+        // revision pointing at deleted bytes. Unindexed bytes are harmless.
+        fs::remove(checked(dir / (revision.id + ".revision.json")));
+        sync_directory(dir);
+        fs::remove(checked(revision.path));
+    }
+}
+
+void Library::copy_library(const fs::path& destination) {
+    std::lock_guard lock(mutex_);
+    verify_writer_lock();
+    const auto target = fs::weakly_canonical(fs::absolute(destination));
+    const auto relative = target.lexically_relative(root_);
+    if (target == root_ || (!relative.empty() && *relative.begin() != ".."))
+        throw std::invalid_argument("Choose a folder outside the current library");
+    if (fs::exists(target) && (!fs::is_directory(target) || !fs::is_empty(target)))
+        throw std::invalid_argument("The destination must be a new or empty folder");
+    durable_directories(target.parent_path());
+    const auto staging = target.parent_path() / (".notaker-move-" + new_id());
+    try {
+        durable_directories(staging);
+        fs::permissions(staging, fs::perms::owner_all);
+        std::vector<std::pair<fs::path, fs::perms>> directory_modes{
+            {staging, fs::status(root_).permissions()}};
+        for (const auto& entry : fs::recursive_directory_iterator(root_)) {
+            const auto relative_path = entry.path().lexically_relative(root_);
+            if (relative_path == ".notaker/lock")
+                continue;
+            const auto to = staging / relative_path;
+            if (entry.is_symlink())
+                throw std::runtime_error("Cannot transfer a library containing symbolic links: " +
+                                         relative_path.string());
+            if (entry.is_directory()) {
+                durable_directories(to);
+                directory_modes.emplace_back(to, entry.status().permissions());
+            } else if (entry.is_regular_file()) {
+                fs::copy_file(entry.path(), to);
+                const int fd = ::open(to.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0)
+                    io_error("Open transferred file");
+                const auto flushed = ::fsync(fd);
+                const auto error = errno;
+                ::close(fd);
+                if (flushed < 0) {
+                    errno = error;
+                    io_error("Flush transferred file");
+                }
+                sync_directory(to.parent_path());
+            } else
+                throw std::runtime_error("Cannot transfer special file: " + relative_path.string());
+        }
+        for (auto it = directory_modes.rbegin(); it != directory_modes.rend(); ++it) {
+            fs::permissions(it->first, it->second);
+            sync_directory(it->first);
+        }
+        // rename replaces only an empty directory; a concurrent nonempty target is rejected.
+        fs::rename(staging, target);
+        sync_directory(target.parent_path());
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove_all(staging, ignored);
+        throw;
+    }
 }
 
 void Library::save(Note& note, const std::string& body, const std::string& reason) {
@@ -945,6 +1060,8 @@ std::vector<Revision> Library::history(const Note& note) const {
             !entry.path().filename().string().ends_with(".revision.json"))
             continue;
         const auto data = Json::parse(read_file(entry.path()));
+        if (data.at("id").get<std::string>() + ".revision.json" != entry.path().filename().string())
+            throw std::runtime_error("Invalid history revision identity");
         auto path = checked(dir / data.at("path").get<std::string>());
         if (path.parent_path() != dir)
             throw std::runtime_error("Invalid history snapshot path");
