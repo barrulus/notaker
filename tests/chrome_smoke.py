@@ -122,6 +122,65 @@ class ChromeScenario(Scenario):
         # Final menu coordinates are kept here so test intent stays readable.
         self.click("notaker", window["w"] - 140, 73 + 34 * item)
 
+    def edit_note_title(self, note):
+        original = note.read_text()
+        original_id = next(
+            line for line in original.splitlines() if line.startswith("id:")
+        )
+        body = original.split("---\n", 2)[2]
+        window = self.window("notaker")
+        self.click("notaker", window["w"] - 64, 148)
+        self.type_text("A deliberate title")
+        self.key("Return")
+        wait_for(
+            "visible Edit title button",
+            lambda: 'title: "A deliberate title"' in note.read_text(),
+        )
+        require(
+            note.read_text().split("---\n", 2)[2] == body,
+            "Renaming changed the note body",
+        )
+
+        self.click("notaker", 330, 148)
+        self.type_text("Cancelled title")
+        self.key("Escape")
+        require(
+            'title: "A deliberate title"' in note.read_text(),
+            "Cancel changed the title",
+        )
+        self.click("notaker", 330, 148)
+        self.type_text("   ")
+        self.key("Return")
+        require(
+            'title: "A deliberate title"' in note.read_text(), "Accepted a blank title"
+        )
+
+        # Submit the edit before the 750ms autosave delay, without separate process waits.
+        self.key("End", ctrl=True)
+        self.run(
+            [
+                "wtype",
+                "Pending body edit.\n",
+                "-k",
+                "F2",
+                "Title with pending edits",
+                "-k",
+                "Return",
+            ]
+        )
+        wait_for(
+            "dirty note renamed",
+            lambda: 'title: "Title with pending edits"' in note.read_text(),
+        )
+        require("Pending body edit.\n" in note.read_text(), "Rename lost pending text")
+        require(
+            original_id in note.read_text().splitlines(), "Rename changed note identity"
+        )
+        self.screenshot("02-editable-title")
+        self.record(
+            "Title button, clickable heading and F2 support renaming, cancellation, blank validation and pending body edits"
+        )
+
     def minimum_width_overflow(self, trace):
         main = self.focus("notaker")
         if not main.get("floating", False):
@@ -211,6 +270,7 @@ class ChromeScenario(Scenario):
         self.record(
             "Left New notebook and right New note controls create distinct portable notebook/note data"
         )
+        self.edit_note_title(gamma_note)
 
         order = ["Journal", "Alpha", "Beta", "Gamma"]
         alpha_x, alpha_y = self.tab_center(order, "Alpha")
@@ -429,6 +489,13 @@ class ChromeScenario(Scenario):
             not self.notes_containing(marker),
             "Scratch destination selection still wrote to Journal",
         )
+        self.click("notaker-scratch", scratch["w"] - 64, 110)
+        self.type_text("Scratch title chosen by me")
+        self.key("Return")
+        wait_for(
+            "scratch title edited",
+            lambda: 'title: "Scratch title chosen by me"' in scratch_note.read_text(),
+        )
         self.screenshot("09-scratch-destination")
         self.key("q", ctrl=True)
         require(app.wait(timeout=10) == 0, "Application did not flush scratch on quit")
@@ -446,6 +513,10 @@ class ChromeScenario(Scenario):
         )
         require(
             marker in scratch_note.read_text(), "Scratch restart changed saved entry"
+        )
+        require(
+            'title: "Scratch title chosen by me"' in scratch_note.read_text(),
+            "Scratch title lost on restart",
         )
         self.screenshot("10-scratch-reopened")
         self.key("q", ctrl=True)

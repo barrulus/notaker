@@ -207,6 +207,7 @@ struct Session {
     std::uint64_t recovery_version{~std::uint64_t{0}};
     std::string pending_reason;
     std::optional<std::string> pending_destination;
+    std::optional<std::string> pending_title;
     EventLoop::SourceId autosave_timer{}, checkpoint_timer{}, format_timer{};
     std::stop_source format_cancel;
     std::uint64_t format_generation{};
@@ -219,7 +220,9 @@ struct Session {
     bool importing{};
     std::stop_source import_cancel;
 
-    bool dirty() const { return document->version() != saved; }
+    bool dirty() const { return document->version() != saved || pending_title.has_value(); }
+
+    const std::string& title() const { return pending_title ? *pending_title : note.title; }
 };
 
 struct PreviewPiece {
@@ -1568,6 +1571,9 @@ private:
     void save(const std::shared_ptr<Session>& s, std::string reason) {
         if (!s || s->deleted)
             return;
+        // Metadata edits must be written even when the body has not changed.
+        if (s->pending_title && reason == "autosave")
+            reason = "rename";
         if (s->conflict) {
             if (s->external_missing && reason == "save") {
                 s->recreate_empty = true;
@@ -1591,7 +1597,7 @@ private:
         if (!s->dirty() && reason == "autosave")
             return;
         auto body = s->document->text();
-        if (s->note.path.empty() && body.empty() && !s->recreate_empty) {
+        if (s->note.path.empty() && body.empty() && !s->recreate_empty && !s->pending_title) {
             s->saved = s->document->version();
             s->dirty_since = false;
             s->status = "New entry";
@@ -1599,6 +1605,9 @@ private:
             return;
         }
         auto note = s->note;
+        const auto requested_title = s->pending_title;
+        if (requested_title)
+            note.title = *requested_title;
         const auto recreate_source = s->recreate_source;
         const auto version = s->document->version();
         s->saving = true;
@@ -1608,11 +1617,11 @@ private:
                 view->status.clear();
         redraw();
         worker_.post([this, s, note = std::move(note), body = std::move(body), version, reason,
-                      recreate_source]() mutable {
+                      recreate_source, requested_title]() mutable {
             try {
                 if (note.path.empty()) {
                     auto title = note.title;
-                    if (title == "Untitled") {
+                    if (title == "Untitled" && !requested_title) {
                         auto first = body.substr(0, body.find('\n'));
                         while (!first.empty() && (first[0] == '#' || first[0] == ' '))
                             first.erase(0, 1);
@@ -1627,8 +1636,11 @@ private:
                     library_.save(note, body, reason);
                 if (reason != "autosave")
                     library_.checkpoint(note, reason);
-                loop_.post([this, s, note = std::move(note), version]() mutable {
+                loop_.post([this, s, note = std::move(note), version, requested_title]() mutable {
                     s->note = std::move(note);
+                    // A title edited during this save belongs to the next save.
+                    if (s->pending_title == requested_title)
+                        s->pending_title.reset();
                     s->recreate_source.clear();
                     s->recreate_empty = false;
                     s->saved = version;
@@ -1819,42 +1831,29 @@ private:
         const auto s = v.session;
         if (!s)
             return;
-        prompt(v, "Note title", s->note.title, [this, ptr, s](std::string title) {
-            if (title.empty() || !live(ptr) || ptr->session != s)
+        prompt(v, "Edit note title", s->title(), [this, ptr, s](std::string title) {
+            if (!live(ptr) || ptr->session != s)
                 return;
-            if (s->saving || s->operation) {
+            if (title.find_first_not_of(" \t\r\n") == std::string::npos) {
+                ptr->status = "The title cannot be empty";
+                redraw();
+                return;
+            }
+            if (s->conflict) {
+                ptr->status = "Resolve the note's save conflict before editing its title";
+                redraw();
+                return;
+            }
+            if (s->operation || s->deleted) {
                 ptr->status = "Wait for the current operation before renaming";
                 redraw();
                 return;
             }
-            if (s->note.path.empty()) {
-                s->note.title = title;
-                redraw();
+            if (title == s->title())
                 return;
-            }
-            if (s->dirty()) {
-                ptr->status = "Save the note before renaming";
-                redraw();
-                return;
-            }
-            auto note = s->note;
-            s->operation = true;
-            worker_.post([this, ptr, s, note, title]() mutable {
-                try {
-                    library_.rename(note, title);
-                    loop_.post([this, s, note] {
-                        s->note = note;
-                        s->operation = false;
-                        s->status = "Renamed";
-                        refresh();
-                        flush_close();
-                        redraw();
-                    });
-                } catch (const std::exception& e) {
-                    const auto error = std::string(e.what());
-                    loop_.post([this, ptr, s, error] { operation_error(ptr, s, error); });
-                }
-            });
+            s->pending_title = std::move(title);
+            save(s, "rename");
+            redraw();
         });
     }
 
@@ -2886,7 +2885,8 @@ private:
         const auto s = v.session;
         if (!s || s->note.path.empty() || s->saving || s->operation)
             return;
-        const auto before = s->note;
+        auto before = s->note;
+        before.title = s->title();
         const auto version = s->document->version();
         const auto body = s->document->text();
         const bool preserve = s->dirty();
@@ -2941,6 +2941,7 @@ private:
                     s->dirty_since = false;
                     s->save_again = false;
                     s->pending_reason.clear();
+                    s->pending_title.reset();
                     s->status = recovered.empty() ? "Reloaded"
                                                   : "Reloaded; previous local edits preserved at " +
                                                         recovered.string();
@@ -4763,7 +4764,19 @@ private:
         r.fill_background(bounds, palette_.background);
         float width = bounds.width, height = bounds.height;
         auto* ptr = &v;
-        r.fill_background({0, 0, width, v.scratch ? 90.F : 116.F}, palette_.panel);
+        r.fill_background({0, 0, width, v.scratch ? 134.F : 116.F}, palette_.panel);
+        auto note_title = [&](float x, float y, float size) {
+            const ui::Rect title_rect{x, y, width - x - 126, 36};
+            const bool hovered = v.pointer_inside && inside(title_rect, v.pointer_x, v.pointer_y);
+            r.draw_text(v.session ? v.session->title() : "Untitled", x, y + 5, size,
+                        hovered ? palette_.accent : palette_.text, title_rect.width);
+            if (v.session) {
+                v.buttons.emplace_back(title_rect, [this, ptr] { rename(*ptr); });
+                v.tooltips.emplace_back(title_rect, "Edit title · F2");
+                button(v, r, {width - 112, y + 2, 96, 30}, "Edit title",
+                       [this, ptr] { rename(*ptr); });
+            }
+        };
         r.draw_text(v.scratch ? "SCRATCH" : "NoTaker", 20, 15, v.scratch ? 12 : 20,
                     palette_.accent);
         if (v.scratch) {
@@ -4785,8 +4798,9 @@ private:
                     [this, ptr] { toggle_menu(*ptr, View::Menu::scratch_notebooks); },
                     v.menu == View::Menu::scratch_notebooks, {}, false, 28);
                 draw_icon(r, {width - 44, 57, 18, 18}, Icon::chevron_down, palette_.muted);
+                note_title(20, 94, 16);
             }
-            v.editor_rect = {0, 94, width, height - 128};
+            v.editor_rect = {0, 138, width, height - 172};
         } else {
             button(
                 v, r, {140, 12, 68, 30}, "Notes",
@@ -4894,8 +4908,7 @@ private:
                                 22, 210, 12, palette_.muted, 210);
                 }
                 r.pop_clip();
-                r.draw_text(v.session ? v.session->note.title : "Untitled", 284, 136, 23,
-                            palette_.text, width - 320);
+                note_title(284, 131, 23);
                 if (v.session) {
                     auto stamp = v.session->note.created.empty()
                                      ? "New note"

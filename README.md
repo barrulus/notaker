@@ -37,6 +37,8 @@ Drag the overlapping notebook tabs to reorder them; the library remembers their 
 
 The note toolbar uses icons with hover labels and accessible names. The settings gear contains Theme, Keyboard shortcuts and Format as you type; Ctrl+T and F1 still work directly.
 
+New notes get a suggested title from their first line. Click the title or **Edit title** beside it in either the main or scratch window to change it (F2 also works). Press Enter to save or Escape to cancel. Title changes save with any pending text edits and remain independent of the note body.
+
 | Action | Shortcut |
 | --- | --- |
 | New entry in the selected notebook | Ctrl+N |
