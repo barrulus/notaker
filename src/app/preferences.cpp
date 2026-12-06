@@ -21,6 +21,10 @@ const std::vector<ShortcutAction>& shortcut_actions() {
         {"save", "Save checkpoint", "Ctrl+s"},
         {"scratch", "Open scratch", "Ctrl+j"},
         {"preview", "Preview / source", "Ctrl+p"},
+        {"formatted_edit", "Edit formatted / read-only preview", "Ctrl+Shift+p"},
+        {"bold", "Bold selected text", "Ctrl+b"},
+        {"italic", "Italic selected text", "Ctrl+i"},
+        {"edit_link", "Edit selected text link", "Ctrl+k"},
         {"rename", "Edit note title", "F2"},
         {"search", "Search all notes", "Ctrl+f"},
         {"find", "Find in note", "Ctrl+Shift+f"},
@@ -191,6 +195,17 @@ Preferences parse_preferences(const nlohmann::json& json, Preferences fallback) 
         for (const auto& action : shortcut_actions())
             if (bindings.contains(action.id))
                 next[action.id].clear();
+        // New formatting defaults must not displace a saved older binding.
+        for (const auto* added : {"formatted_edit", "bold", "italic", "edit_link"}) {
+            if (bindings.contains(added))
+                continue;
+            for (const auto& action : shortcut_actions())
+                if (bindings.contains(action.id)) {
+                    const auto chord = bindings.at(action.id).get<std::string>();
+                    if (!chord.empty() && shortcut_text(parse_chord(chord)) == next[added])
+                        next[added].clear();
+                }
+        }
         for (const auto& action : shortcut_actions())
             if (bindings.contains(action.id))
                 set_shortcut(next, action.id, bindings.at(action.id).get<std::string>());

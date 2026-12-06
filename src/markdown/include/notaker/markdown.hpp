@@ -22,6 +22,12 @@ struct MarkdownRun {
     std::string text;
     unsigned flags{};
     std::string target;
+    std::optional<std::size_t> source_begin{};
+    std::size_t source_end{};
+};
+
+struct MarkdownInlineSource {
+    std::size_t begin{}, content_begin{}, content_end{}, end{};
 };
 
 struct MarkdownBlock {
@@ -32,6 +38,9 @@ struct MarkdownBlock {
     std::string language;
     std::string id;  // Heading fragment identifier; empty for other blocks.
     std::optional<bool> task_checked{};  // Checklist marker, separate from inline text.
+    std::optional<std::size_t> task_marker{};
+    std::optional<std::size_t> source_begin{};
+    std::size_t source_end{};
 };
 
 struct CodeSourceRange {
@@ -59,6 +68,7 @@ struct CodeFence {
 struct MarkdownDocument {
     std::vector<MarkdownBlock> blocks;
     std::vector<CodeFence> fences;
+    std::vector<MarkdownInlineSource> inline_sources;
 };
 
 // CommonMark plus tables, task lists, strikethrough and autolinks. No HTML execution.

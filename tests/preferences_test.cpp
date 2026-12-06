@@ -57,6 +57,14 @@ int main() {
             "Swapped shortcuts roundtrip without false conflicts");
         require(parse_preferences(serialize_preferences(loaded)).shortcuts == loaded.shortcuts,
                 "Shortcuts survive restart");
+        auto legacy = serialize_preferences(loaded);
+        for (const auto* added : {"formatted_edit", "bold", "italic", "edit_link"})
+            legacy["shortcuts"].erase(added);
+        legacy["shortcuts"]["rename"] = "Ctrl+b";
+        const auto upgraded = parse_preferences(legacy);
+        require(
+            upgraded.shortcuts.at("rename") == "Ctrl+b" && upgraded.shortcuts.at("bold").empty(),
+            "Saved bindings take precedence over newly introduced formatting defaults");
         require(shortcut_action(default_shortcuts(),
                                 {.keysym = XKB_KEY_plus,
                                  .modifiers = {.ctrl = true, .shift = true}}) == "text_larger",

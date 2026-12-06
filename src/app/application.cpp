@@ -48,6 +48,7 @@
 
 #include "controls.hpp"
 #include "editor/editor.hpp"
+#include "editor/formatted_editor.hpp"
 #include "icons.hpp"
 #include "settings_view.hpp"
 #include "task_form.hpp"
@@ -234,6 +235,8 @@ struct PreviewPiece {
     ui::Typeface face{ui::Typeface::proportional};
     bool is_image{}, rule{}, code{}, heading{};
     std::optional<bool> task_checked{};
+    std::optional<std::size_t> task_marker{};
+    std::string task_id{};
 };
 
 struct LanguageServerState {
@@ -269,6 +272,8 @@ struct View {
     bool scratch{}, preview{}, closing{}, help{}, awaiting_initial{};
     std::shared_ptr<Session> session;
     std::unique_ptr<Editor> editor;
+    std::unique_ptr<FormattedEditor> formatted;
+    bool editing_formatted{};
     std::string notebook = "Journal", query, status;
     bool showing_tasks{}, theme_open{};
     bool settings_open{};
@@ -711,6 +716,11 @@ public:
                 if (v->task_form && v->task_form->fields.description_focused)
                     return v->task_form->fields.description_editor->input_state();
                 if (v->theme_open || v->settings_open)
+                    return ui::TextInputState{};
+                if (v->preview && v->editing_formatted && v->formatted && !v->showing_tasks &&
+                    !v->task_form)
+                    return v->formatted->editor.input_state();
+                if (v->preview)
                     return ui::TextInputState{};
                 if (v->editor && !v->showing_tasks && !v->task_form)
                     return v->editor->input_state();
@@ -1717,6 +1727,8 @@ private:
             save(v.session, "leave");
         v.awaiting_initial = false;
         v.session = std::move(s);
+        if (!markdown_path(v.session->note.path))
+            v.editing_formatted = false;
         if (v.scratch)
             v.notebook = v.session->note.notebook;
         if (std::find(notebooks_.begin(), notebooks_.end(), v.session->note.notebook) ==
@@ -1745,6 +1757,27 @@ private:
         v.editor->paste_text = [this, ptr] {
             if (live(ptr))
                 paste(*ptr);
+        };
+        v.formatted = std::make_unique<FormattedEditor>(v.session->document);
+        v.formatted->can_edit = v.editor->can_edit;
+        v.formatted->changed = v.editor->changed;
+        v.formatted->editor.copy_text = v.editor->copy_text;
+        v.formatted->editor.paste_text = v.editor->paste_text;
+        v.formatted->edit_task = [this, ptr](const std::string& id) {
+            task_action(*ptr, {TaskViewActionKind::Edit, id, {}});
+        };
+        v.formatted->task_status = [this](const std::string& id) {
+            index_tasks();
+            const auto entry =
+                std::find_if(task_entries_.begin(), task_entries_.end(),
+                             [&](const TaskViewEntry& item) { return item.task.id == id; });
+            return entry != task_entries_.end() && entry->blocked ? " · Blocked" : "";
+        };
+        v.formatted->edit_source = [this, ptr] {
+            ptr->editor->select(ptr->formatted->source_anchor(), ptr->formatted->source_cursor());
+            ptr->preview = false;
+            seat_.update_text_input();
+            redraw();
         };
         if (auto it = v.positions.find(v.session.get()); it != v.positions.end()) {
             v.editor->cursor = std::min(it->second.cursor, v.session->document->size());
@@ -2692,8 +2725,13 @@ private:
                            if (live(ptr) && ptr->session == s && !s->operation)
                                ptr->editor->insert(fenced_code(text, language));
                        });
+            } else if (ptr->preview && ptr->editing_formatted) {
+                ptr->formatted->insert(*bytes);
+                ptr->status = ptr->formatted->error;
             } else
                 ptr->editor->insert(*bytes);
+            seat_.update_text_input();
+            redraw();
         };
         if (drop)
             clipboard_.read_drop(type, std::move(done));
@@ -2876,7 +2914,9 @@ private:
         for (const auto& v : views_)
             if (v->session == s && !v->closing) {
                 attached = true;
-                if (v->editor->composing() || v->editor->dragging())
+                if (v->editor->composing() || v->editor->dragging() ||
+                    (v->preview && v->editing_formatted &&
+                     (v->formatted->editor.composing() || v->formatted->editor.dragging())))
                     return false;
             }
         return attached;
@@ -4146,6 +4186,27 @@ private:
             return;
         }
         const auto action = shortcut_action(preferences_.shortcuts, e);
+        if (v.preview && v.editing_formatted && v.formatted) {
+            v.formatted->refresh();
+            v.editor->cursor = v.formatted->source_cursor();
+            v.editor->anchor = v.formatted->source_anchor();
+        }
+        if (action == "formatted_edit") {
+            toggle_formatted(v);
+            redraw();
+            return;
+        }
+        if (v.preview && v.editing_formatted && (action == "bold" || action == "italic")) {
+            v.formatted->format(action == "bold" ? strong : emphasis);
+            v.status = v.formatted->error;
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        if (v.preview && v.editing_formatted && action == "edit_link") {
+            formatted_link(v);
+            return;
+        }
         if (action == "settings" || action == "help") {
             open_settings(v, action == "help" ? SettingsTab::shortcuts : SettingsTab::library);
             return;
@@ -4253,6 +4314,9 @@ private:
         }
         if (action == "preview") {
             v.preview = !v.preview;
+            if (v.preview && v.editing_formatted)
+                v.formatted->select_source(v.editor->cursor, v.editor->anchor);
+            seat_.update_text_input();
             redraw();
             return;
         }
@@ -4354,7 +4418,8 @@ private:
         if (action == "copy_code" ||
             (ctrl && !e.modifiers.alt && !e.modifiers.super &&
              (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X))) {
-            auto text = v.editor->selected();
+            const bool formatted = v.preview && v.editing_formatted;
+            auto text = formatted ? v.formatted->editor.selected() : v.editor->selected();
             if (action == "copy_code" && markdown_path(v.session->note.path)) {
                 const auto source = v.session->document->text();
                 if (const auto block = code_fence_at(source, v.editor->cursor))
@@ -4363,8 +4428,12 @@ private:
             if (!text.empty()) {
                 clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
                                  seat_.input_serial());
-                if (action != "copy_code" && (sym == XKB_KEY_x || sym == XKB_KEY_X))
-                    v.editor->insert("");
+                if (action != "copy_code" && (sym == XKB_KEY_x || sym == XKB_KEY_X)) {
+                    if (formatted)
+                        v.formatted->insert("");
+                    else
+                        v.editor->insert("");
+                }
             }
             return;
         }
@@ -4376,10 +4445,30 @@ private:
         if (action == "text_larger" || action == "text_smaller") {
             v.editor->font_size = std::clamp(
                 v.editor->font_size + (action == "text_smaller" ? -1.F : 1.F), 11.F, 30.F);
+            if (v.formatted)
+                v.formatted->editor.font_size = v.editor->font_size;
             redraw();
             return;
         }
-        if (v.preview) {
+        if (v.preview && v.editing_formatted) {
+            const bool undo = ctrl && (sym == XKB_KEY_z || sym == XKB_KEY_Z || sym == XKB_KEY_y ||
+                                       sym == XKB_KEY_Y);
+            cancel_format(v.session);
+            v.session->suppress_format = undo;
+            const bool handled = v.formatted->key(e);
+            v.session->suppress_format = false;
+            v.status = v.formatted->error;
+            if (handled) {
+                seat_.update_text_input();
+                redraw();
+            }
+        } else if (v.preview) {
+            if (ctrl &&
+                (sym == XKB_KEY_z || sym == XKB_KEY_Z || sym == XKB_KEY_y || sym == XKB_KEY_Y)) {
+                v.editor->key(e);
+                redraw();
+                return;
+            }
             bool scrolled = true;
             if (sym == XKB_KEY_Home)
                 v.preview_scroll = 0;
@@ -4420,18 +4509,24 @@ private:
     }
 
     void schedule_autoscroll(View& v) {
-        if (v.drag_timer || !v.editor || !v.editor->needs_autoscroll())
+        auto* editor =
+            v.preview && v.editing_formatted && v.formatted ? &v.formatted->editor : v.editor.get();
+        if (v.drag_timer || !editor || !editor->needs_autoscroll())
             return;
         auto* ptr = &v;
         v.drag_timer = loop_.add_timer(16ms, 16ms, [this, ptr] {
             if (!live(ptr))
                 return;
-            if (ptr->preview || ptr->prompt || !ptr->editor || !ptr->editor->needs_autoscroll()) {
+            auto* active = ptr->preview && ptr->editing_formatted && ptr->formatted
+                               ? &ptr->formatted->editor
+                               : ptr->editor.get();
+            if ((ptr->preview && !ptr->editing_formatted) || ptr->prompt || !active ||
+                !active->needs_autoscroll()) {
                 loop_.remove(ptr->drag_timer);
                 ptr->drag_timer = 0;
                 return;
             }
-            if (ptr->editor->autoscroll(.016F)) {
+            if (active->autoscroll(.016F)) {
                 ptr->window->request_redraw();
                 seat_.update_text_input();
             }
@@ -4645,6 +4740,15 @@ private:
                 v.window->move(display_.seat(), seat_.input_serial());
             return;
         }
+        if (v.preview && v.editing_formatted && v.formatted->editor.dragging() &&
+            (e.kind == ui::PointerEvent::Kind::motion ||
+             e.kind == ui::PointerEvent::Kind::release)) {
+            v.formatted->pointer(e);
+            schedule_autoscroll(v);
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
         if (v.editor && v.editor->dragging() &&
             (e.kind == ui::PointerEvent::Kind::motion ||
              e.kind == ui::PointerEvent::Kind::release)) {
@@ -4665,7 +4769,13 @@ private:
         }
         if (inside(v.editor_rect, e.x, e.y)) {
             seat_.set_cursor(ui::CursorShape::text);
-            if (v.preview && e.kind == ui::PointerEvent::Kind::scroll) {
+            if (v.preview && v.editing_formatted) {
+                v.formatted->pointer(e);
+                schedule_autoscroll(v);
+                v.status = v.formatted->error;
+                seat_.update_text_input();
+                redraw();
+            } else if (v.preview && e.kind == ui::PointerEvent::Kind::scroll) {
                 v.preview_scroll = std::max(0.F, v.preview_scroll + e.scroll_y);
                 redraw();
             } else if (!v.preview) {
@@ -4952,6 +5062,52 @@ private:
             });
     }
 
+    void toggle_formatted(View& v) {
+        if (!v.formatted || !markdown_path(v.session->note.path)) {
+            v.status = "Formatted editing is available for Markdown notes.";
+            return;
+        }
+        if (v.editor->composing() || v.formatted->editor.composing()) {
+            v.status = "Finish composing text before switching editing modes.";
+            return;
+        }
+        const bool active = v.preview && v.editing_formatted;
+        if (active)
+            v.editor->select(v.formatted->source_anchor(), v.formatted->source_cursor());
+        else
+            v.formatted->select_source(v.editor->cursor, v.editor->anchor);
+        v.preview = true;
+        v.editing_formatted = !active;
+        trace_event({{"event", "formatted_mode"}, {"enabled", v.editing_formatted}});
+        seat_.update_text_input();
+    }
+
+    void formatted_link(View& v) {
+        if (!v.formatted || !v.preview || !v.editing_formatted)
+            return;
+        v.formatted->refresh();
+        if (v.formatted->editor.composing()) {
+            v.status = "Finish composing text before editing a link.";
+            return;
+        }
+        const auto session = v.session;
+        const auto version = session->document->version();
+        auto* ptr = &v;
+        prompt(v, "Link destination (empty removes link)", v.formatted->link_target(),
+               [this, ptr, session, version](std::string destination) {
+                   if (!live(ptr) || ptr->session != session)
+                       return;
+                   if (session->document->version() != version) {
+                       ptr->status = "The note changed. Select the link again.";
+                       return;
+                   }
+                   ptr->formatted->set_link(destination);
+                   ptr->status = ptr->formatted->error;
+                   seat_.update_text_input();
+                   redraw();
+               });
+    }
+
     void preview(View& v, ui::Renderer& r, ui::Rect bounds) {
         auto session = v.session;
         const auto version = session->document->version();
@@ -4996,9 +5152,31 @@ private:
             v.preview_scale != r.scale()) {
             v.preview_pieces.clear();
             v.preview_block_y.clear();
+            const auto embedded = parse_tasks(session->document->text());
             float y = 24;
             for (const auto& block : v.parsed.blocks) {
                 v.preview_block_y.push_back(y);
+                if (block.kind == BlockKind::code && block.source_begin) {
+                    const auto task =
+                        std::find_if(embedded.blocks.begin(), embedded.blocks.end(),
+                                     [&](const TaskBlock& candidate) {
+                                         return candidate.begin == *block.source_begin;
+                                     });
+                    if (task != embedded.blocks.end()) {
+                        PreviewPiece card;
+                        card.task_id = task->task.id;
+                        card.text = (task->task.done ? "✓  " : "Task  ") + task->task.title;
+                        if (task->task.target)
+                            card.text += "   ·   " + *task->task.target;
+                        card.x = 30;
+                        card.y = y;
+                        card.width = available;
+                        card.height = 38;
+                        v.preview_pieces.push_back(std::move(card));
+                        y += 52;
+                        continue;
+                    }
+                }
                 const bool code = block.kind == BlockKind::code;
                 const float size = block.kind == BlockKind::heading
                                        ? std::max(18.F, 32.F - static_cast<float>(block.level) * 3)
@@ -5017,6 +5195,7 @@ private:
                     marker.y = y + 3;
                     marker.width = marker.height = 14;
                     marker.task_checked = block.task_checked;
+                    marker.task_marker = block.task_marker;
                     v.preview_pieces.push_back(std::move(marker));
                 }
                 if (block.kind == BlockKind::rule) {
@@ -5179,6 +5358,26 @@ private:
                 r.fill_rect({x, y, piece.width, 1}, palette_.raised);
                 continue;
             }
+            if (!piece.task_id.empty()) {
+                auto* ptr = &v;
+                index_tasks();
+                const auto entry = std::find_if(
+                    task_entries_.begin(), task_entries_.end(),
+                    [&](const TaskViewEntry& item) { return item.task.id == piece.task_id; });
+                const auto label =
+                    piece.text +
+                    (entry != task_entries_.end() && entry->blocked ? " · Blocked" : "");
+                button(v, r, {x, y, piece.width, piece.height}, label,
+                       [this, ptr, id = piece.task_id, session, version] {
+                           if (ptr->session != session || session->document->version() != version) {
+                               ptr->status = "The note changed. Click the refreshed task again.";
+                               return;
+                           }
+                           task_action(*ptr, {TaskViewActionKind::Edit, id, {}});
+                       });
+                v.buttons.back().first = v.buttons.back().first.intersect(bounds);
+                continue;
+            }
             if (piece.task_checked) {
                 r.draw_box({x, y, piece.width, piece.height},
                            {.fill = ui::Color::rgba(0),
@@ -5188,6 +5387,42 @@ private:
                 if (*piece.task_checked)
                     draw_icon(r, {x, y, piece.width, piece.height}, Icon::check, palette_.accent,
                               palette_.icon_style);
+                if (piece.task_marker) {
+                    auto* ptr = &v;
+                    const auto offset = *piece.task_marker;
+                    const ui::Rect hit{x - 4, std::max(y - 4, bounds.y), 22,
+                                       std::max(0.F, std::min(y + 18, bounds.bottom()) -
+                                                         std::max(y - 4, bounds.y))};
+                    auto toggle = [this, ptr, session, version, offset] {
+                        if (!live(ptr))
+                            return;
+                        if (ptr->session != session || session->document->version() != version ||
+                            !task_writable(*ptr, session))
+                            return;
+                        const auto source = session->document->text();
+                        if (offset >= source.size() ||
+                            (source[offset] != ' ' && source[offset] != 'x' &&
+                             source[offset] != 'X'))
+                            return;
+                        task_replace(session, offset, offset + 1,
+                                     source[offset] == ' ' ? "x" : " ");
+                    };
+                    v.buttons.emplace_back(hit, toggle);
+                    rummage::core::AccessibleNode node;
+                    node.id = "checklist-" + std::to_string(offset);
+                    node.name = "Toggle checklist item";
+                    node.role = rummage::core::AccessibleRole::check_box;
+                    node.checkable = true;
+                    node.checked = *piece.task_checked;
+                    node.perform = [this, toggle](const rummage::core::AccessibleEdit& event) {
+                        if (event.kind != rummage::core::AccessibleEdit::Kind::activate)
+                            return false;
+                        toggle();
+                        redraw();
+                        return true;
+                    };
+                    r.accessible(std::move(node), hit);
+                }
                 continue;
             }
             if (piece.is_image) {
@@ -5302,6 +5537,13 @@ private:
                 note_title(20, 94, 16);
             }
             v.editor_rect = {0, 138, width, height - 172};
+            if (v.preview && !v.showing_tasks && markdown_path(v.session->note.path)) {
+                button(
+                    v, r, {16, 130, 160, 28},
+                    v.editing_formatted ? "Read-only preview" : "Edit formatted",
+                    [this, ptr] { toggle_formatted(*ptr); }, v.editing_formatted);
+                v.editor_rect = {0, 166, width, height - 200};
+            }
         } else {
             button(
                 v, r, {140, 12, 68, 30}, "Notes",
@@ -5435,7 +5677,20 @@ private:
                 toolbutton(
                     action_label("preview", v.preview ? "Source" : "Preview"),
                     v.preview ? Icon::source : Icon::preview,
-                    [ptr] { ptr->preview = !ptr->preview; }, v.preview);
+                    [this, ptr] {
+                        if (ptr->preview && ptr->editing_formatted)
+                            ptr->editor->select(ptr->formatted->source_anchor(),
+                                                ptr->formatted->source_cursor());
+                        ptr->preview = !ptr->preview;
+                        if (ptr->preview && ptr->editing_formatted)
+                            ptr->formatted->select_source(ptr->editor->cursor, ptr->editor->anchor);
+                        seat_.update_text_input();
+                    },
+                    v.preview);
+                if (v.preview && markdown_path(v.session->note.path))
+                    toolbutton(
+                        v.editing_formatted ? "Read-only preview" : "Edit formatted", Icon::rename,
+                        [this, ptr] { toggle_formatted(*ptr); }, v.editing_formatted);
                 toolbutton(action_label("check", "Check code"), Icon::check,
                            [this, ptr] { tool(*ptr, false); });
                 toolbutton(action_label("format", "Format all code blocks"), Icon::format,
@@ -5446,6 +5701,21 @@ private:
                            [this, ptr] { rename(*ptr); });
                 toolbutton("Move to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
                 toolbutton("Move to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
+                if (v.preview && v.editing_formatted) {
+                    button(v, r, {tx, 200, 30, 32}, "B", [this, ptr] {
+                        ptr->formatted->format(strong);
+                        ptr->status = ptr->formatted->error;
+                        seat_.update_text_input();
+                    });
+                    tx += 34;
+                    button(v, r, {tx, 200, 30, 32}, "I", [this, ptr] {
+                        ptr->formatted->format(emphasis);
+                        ptr->status = ptr->formatted->error;
+                        seat_.update_text_input();
+                    });
+                    tx += 34;
+                    button(v, r, {tx, 200, 48, 32}, "Link", [this, ptr] { formatted_link(*ptr); });
+                }
                 v.editor_rect = {268, 244, width - 280, height - 282};
             }
         }
@@ -5525,7 +5795,10 @@ private:
             v.editor->focused = seat_.keyboard_surface() == v.window->surface() && !v.prompt &&
                                 !v.task_form && !v.theme_open && !v.settings_open &&
                                 v.menu == View::Menu::none;
-            if (v.preview)
+            if (v.preview && v.editing_formatted) {
+                v.formatted->editor.focused = v.editor->focused;
+                v.formatted->draw(r, v.editor_rect, palette_);
+            } else if (v.preview)
                 preview(v, r, v.editor_rect);
             else
                 v.editor->draw(r, v.editor_rect, palette_);

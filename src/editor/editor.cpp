@@ -97,7 +97,61 @@ Editor::Editor(std::shared_ptr<Document> doc) : document(std::move(doc)) {}
 float Editor::width(std::string_view s) const {
     if (!fonts_)
         return static_cast<float>(s.size()) * font_size * .6F;
-    return fonts_->layout_uncached(s, font_size, scale_, ui::Typeface::monospace).width / scale_;
+    return fonts_
+               ->layout_uncached(s, font_size, scale_,
+                                 formatted ? ui::Typeface::proportional : ui::Typeface::monospace)
+               .width /
+           scale_;
+}
+
+void Editor::invalidate_layout() {
+    version_ = ~std::uint64_t{0};
+    wraps_.clear();
+}
+
+ui::TextLayout Editor::shape(std::size_t begin, std::size_t end) const {
+    if (!fonts_)
+        return {};
+    const auto value = std::string_view(text_).substr(begin, end - begin);
+    auto base = fonts_->layout_uncached(
+        value, font_size, scale_, formatted ? ui::Typeface::proportional : ui::Typeface::monospace);
+    if (!formatted || formats.empty() ||
+        std::any_of(base.glyphs.begin(), base.glyphs.end(), [](const auto& g) { return g.rtl; }))
+        return base;
+    ui::TextLayout result;
+    result.pixel_size = base.pixel_size;
+    result.ascent = base.ascent;
+    result.descent = base.descent;
+    auto at = begin;
+    while (at < end) {
+        auto stop = end;
+        unsigned flags = 0;
+        for (const auto& format : formats) {
+            if (format.begin > at)
+                stop = std::min(stop, format.begin);
+            if (format.begin <= at && format.end > at) {
+                flags |= format.flags;
+                stop = std::min(stop, format.end);
+            }
+        }
+        const auto face = flags & inline_code                      ? ui::Typeface::monospace
+                          : (flags & strong) && (flags & emphasis) ? ui::Typeface::bold_italic
+                          : flags & strong                         ? ui::Typeface::bold
+                          : flags & emphasis                       ? ui::Typeface::italic
+                                                                   : ui::Typeface::proportional;
+        auto part = fonts_->layout_uncached(std::string_view(text_).substr(at, stop - at),
+                                            font_size, scale_, face);
+        for (auto glyph : part.glyphs) {
+            glyph.x += result.width;
+            glyph.cluster += static_cast<std::uint32_t>(at - begin);
+            result.glyphs.push_back(glyph);
+        }
+        result.width += part.width;
+        result.ascent = std::max(result.ascent, part.ascent);
+        result.descent = std::max(result.descent, part.descent);
+        at = stop;
+    }
+    return result;
 }
 
 std::size_t Editor::boundary(std::size_t at) const {
@@ -110,7 +164,7 @@ std::size_t Editor::boundary(std::size_t at) const {
 
 void Editor::layout(ui::Renderer& r) {
     fonts_ = &r.fonts();
-    const auto available = std::max(40.F, bounds_.width - 76);
+    const auto available = std::max(40.F, bounds_.width - (formatted ? 60 : 76));
     if (width_ != available || cached_font_ != font_size || scale_ != r.scale()) {
         width_ = available;
         cached_font_ = font_size;
@@ -137,8 +191,8 @@ void Editor::rebuild() {
     version_ = document->version();
     rows_.clear();
     affinity_row_.reset();
-    fences_ = code_fences(text_);
-    syntax_ = highlight_document(text_, language);
+    fences_ = formatted ? std::vector<CodeFence>{} : code_fences(text_);
+    syntax_ = formatted ? std::vector<SyntaxSpan>{} : highlight_document(text_, language);
     highlighted_language_ = language;
     const auto available = width_ > 0 ? width_ : 1000.F;
     std::size_t start = 0;
@@ -153,7 +207,7 @@ void Editor::rebuild() {
             rows_.push_back({start, content_end, {}, {}, {}});
         else if (const auto known = wraps_.find(
                      std::string(std::string_view(text_).substr(start, content_end - start)));
-                 known != wraps_.end()) {
+                 !formatted && known != wraps_.end()) {
             auto at = start;
             for (const auto cut : known->second) {
                 rows_.push_back({at, start + cut, {}, {}, {}});
@@ -161,13 +215,31 @@ void Editor::rebuild() {
             }
         } else {
             const auto first_row = rows_.size();
+            float wrap_indent = 0;
+            if (formatted) {
+                auto prefix = start;
+                while (prefix < content_end && text_[prefix] == ' ')
+                    ++prefix;
+                const auto rest = std::string_view(text_).substr(prefix, content_end - prefix);
+                if (rest.starts_with("• ") || rest.starts_with("☐ ") || rest.starts_with("☑ "))
+                    prefix += 4;
+                else {
+                    auto number = prefix;
+                    while (number < content_end &&
+                           std::isdigit(static_cast<unsigned char>(text_[number])))
+                        ++number;
+                    if (number > prefix && number + 1 < content_end &&
+                        (text_[number] == '.' || text_[number] == ')') && text_[number + 1] == ' ')
+                        prefix = number + 2;
+                }
+                if (prefix > start)
+                    wrap_indent = std::min(available / 2, shape(start, prefix).width / scale_);
+            }
             // Shape each logical line once for wrap measurements, rather than repeatedly
             // shaping progressively longer prefixes. Keep every wrap on a grapheme boundary.
             std::map<std::size_t, float> advances;
             if (fonts_) {
-                const auto shaped = fonts_->layout_uncached(
-                    std::string_view(text_).substr(start, content_end - start), font_size, scale_,
-                    ui::Typeface::monospace);
+                const auto shaped = shape(start, content_end);
                 for (const auto& glyph : shaped.glyphs)
                     advances[start + glyph.cluster] += glyph.advance / scale_;
             }
@@ -179,14 +251,16 @@ void Editor::rebuild() {
                 for (auto g = advances.lower_bound(at); g != advances.end() && g->first < next; ++g)
                     advance += g->second;
                 if (at > row_start && used + advance > available) {
-                    rows_.push_back({row_start, at, {}, {}, {}});
+                    rows_.push_back(
+                        {row_start, at, {}, {}, {}, row_start == start ? 0 : wrap_indent});
                     row_start = at;
-                    used = 0;
+                    used = wrap_indent;
                 }
                 used += advance;
                 at = next;
             }
-            rows_.push_back({row_start, content_end, {}, {}, {}});
+            rows_.push_back(
+                {row_start, content_end, {}, {}, {}, row_start == start ? 0 : wrap_indent});
             if (wraps_.size() >= 4096)
                 wraps_.clear();
             std::vector<std::size_t> cuts;
@@ -211,10 +285,12 @@ Editor::Row& Editor::shape_row(std::size_t i) {
     auto& row = rows_.at(i);
     if (row.shape)
         return row;
-    row.shape = fonts_ ? fonts_->layout_uncached(
-                             std::string_view(text_).substr(row.begin, row.end - row.begin),
-                             font_size, scale_, ui::Typeface::monospace)
-                       : ui::TextLayout{};
+    row.shape = shape(row.begin, row.end);
+    if (row.indent) {
+        for (auto& glyph : row.shape->glyphs)
+            glyph.x += row.indent * scale_;
+        row.shape->width += row.indent * scale_;
+    }
 
     struct Cluster {
         float left = std::numeric_limits<float>::max(), right = 0;
@@ -312,7 +388,7 @@ void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
         if (code)
             r.fill_background({text_x() - 8, y - 1, rect.width - 66, line_height()}, p.panel);
         const auto line = document->line_at(row.begin);
-        if (row.begin == document->line_start(line))
+        if (!formatted && row.begin == document->line_start(line))
             r.draw_text(std::to_string(line + 1), rect.x + 10, y + 1, font_size * .72F, p.muted,
                         40);
         for (const auto& segment : row.segments)
@@ -328,6 +404,28 @@ void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
         if (!value.empty() && value[0] == '#')
             color = p.accent;
         std::vector<ui::ColorRun> runs;
+        if (formatted)
+            for (const auto& format : formats)
+                if (format.begin < row.end && format.end > row.begin) {
+                    if (format.flags & inline_code)
+                        for (const auto& segment : row.segments)
+                            if (segment.begin < format.end && segment.end > format.begin)
+                                r.fill_background({text_x() + segment.left, y,
+                                                   segment.right - segment.left, line_height()},
+                                                  p.panel);
+                    if (format.flags & strike)
+                        for (const auto& segment : row.segments)
+                            if (segment.begin < format.end && segment.end > format.begin)
+                                r.fill_rect({text_x() + segment.left, y + font_size * .6F,
+                                             segment.right - segment.left, 1},
+                                            p.muted);
+                    if (format.flags & link)
+                        runs.push_back(
+                            {static_cast<std::uint32_t>(std::max(format.begin, row.begin) -
+                                                        row.begin),
+                             static_cast<std::uint32_t>(std::min(format.end, row.end) - row.begin),
+                             p.accent});
+                }
         auto token = std::lower_bound(
             syntax_.begin(), syntax_.end(), row.begin,
             [](const SyntaxSpan& span, std::size_t byte) { return span.end <= byte; });
@@ -540,6 +638,27 @@ void Editor::ensure_visible() {
         scroll = std::max(0.F, y + line_height() - bounds_.height + 16);
 }
 
+std::vector<ui::Rect> Editor::range_rects(std::size_t begin, std::size_t end) {
+    rebuild();
+    std::vector<ui::Rect> result;
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        const auto& row = shape_row(i);
+        if (row.begin >= end || row.end <= begin)
+            continue;
+        float left = std::numeric_limits<float>::max(), right = 0;
+        for (const auto& segment : row.segments)
+            if (segment.begin < end && segment.end > begin) {
+                left = std::min(left, segment.left);
+                right = std::max(right, segment.right);
+            }
+        if (left <= right)
+            result.push_back({text_x() + left,
+                              bounds_.y + 8 + static_cast<float>(i) * line_height() - scroll,
+                              right - left, line_height()});
+    }
+    return result;
+}
+
 void Editor::move(std::size_t at, bool extend, bool vertical) {
     document->break_undo_group();
     cursor = boundary(at);
@@ -556,8 +675,15 @@ void Editor::edit(std::size_t at, std::size_t count, const std::string& value, b
     if ((can_edit && !can_edit()) || !Document::valid_utf8(value) ||
         value.find('\0') != std::string::npos)
         return;
-    document->replace(at, count, value, group);
-    cursor = anchor = at + value.size();
+    if (replace_text) {
+        const auto caret = replace_text(at, count, value, group);
+        if (!caret)
+            return;
+        cursor = anchor = *caret;
+    } else {
+        document->replace(at, count, value, group);
+        cursor = anchor = at + value.size();
+    }
     preedit_.clear();
     diagnostics.clear();
     preferred_x_.reset();
@@ -818,10 +944,12 @@ bool Editor::key(const ui::KeyEvent& e) {
         return true;
     }
     if (ctrl && (sym == XKB_KEY_z || sym == XKB_KEY_Z || sym == XKB_KEY_y || sym == XKB_KEY_Y)) {
+        const bool redo = shift || sym == XKB_KEY_y || sym == XKB_KEY_Y;
+        const auto external = undo_text ? undo_text(redo) : std::optional<std::size_t>{};
         const bool ok =
-            (shift || sym == XKB_KEY_y || sym == XKB_KEY_Y) ? document->redo() : document->undo();
+            undo_text ? external.has_value() : (redo ? document->redo() : document->undo());
         if (ok) {
-            cursor = anchor = document->edit_caret();
+            cursor = anchor = external.value_or(document->edit_caret());
             diagnostics.clear();
             preedit_.clear();
             affinity_x_.reset();

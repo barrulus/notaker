@@ -9,6 +9,7 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #include "editor.hpp"
+#include "formatted_editor.hpp"
 
 using namespace notaker;
 
@@ -22,6 +23,39 @@ int main(int argc, char** argv) {
         ui::Offscreen context(800, 500);
         ui::FontSystem fonts;
         ui::Renderer renderer(fonts);
+        {
+            auto source = std::make_shared<Document>(
+                "- [ ] A long checklist item with **bold text** that wraps across several lines "
+                "while its continuation stays aligned beside the checkbox.\n\n"
+                "```task\nid: render-task\ntitle: Open this task\n```\n");
+            FormattedEditor rich(source);
+            std::string opened;
+            rich.edit_task = [&](const std::string& id) { opened = id; };
+            renderer.begin_frame(800, 500, 1, Palette{}.background);
+            rich.draw(renderer, {0, 0, 340, 500}, Palette{});
+            renderer.end_frame();
+            const auto view = rich.editor.document->text();
+            const auto begin = view.find("A long"), end = view.find('\n');
+            const auto lines = rich.editor.range_rects(begin, end);
+            require(lines.size() > 2, "Formatted checklist wraps in a narrow pane");
+            for (const auto& line : lines)
+                require(std::abs(line.x - lines.front().x) < 1,
+                        "Formatted checklist continuation aligns with its text");
+            const auto task = view.find("Task:");
+            const auto card = rich.editor.range_rects(task, task + 5).front();
+            rich.pointer({.kind = ui::PointerEvent::Kind::press,
+                          .x = card.x + 5,
+                          .y = card.y + 5,
+                          .button = ui::PointerButton::left});
+            require(opened == "render-task", "Rendered task button opens by identity");
+            const auto box = rich.editor.range_rects(0, 3).front();
+            rich.pointer({.kind = ui::PointerEvent::Kind::press,
+                          .x = box.x + 5,
+                          .y = box.y + 5,
+                          .button = ui::PointerButton::left});
+            require(source->text().starts_with("- [x]"),
+                    "Rendered checklist toggles its source marker");
+        }
         auto d = std::make_shared<Document>("אבג");
         Editor e(d);
         auto draw = [&] {

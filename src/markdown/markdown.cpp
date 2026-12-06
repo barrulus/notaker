@@ -81,9 +81,13 @@ std::string language_name(std::string_view s) {
 struct Span {
     unsigned flags{};
     std::string target;
+    std::optional<std::size_t> begin{};
+    std::size_t end{};
+    MD_SPANTYPE kind{};
 };
 
 struct Parser {
+    std::string_view source;
     MarkdownDocument doc;
     std::vector<Span> spans{{}};
     std::vector<std::optional<unsigned>> ordered;
@@ -99,7 +103,7 @@ struct Parser {
         active = doc.blocks.size() - 1;
     }
 
-    void append(std::string_view text) {
+    void append(std::string_view text, std::optional<std::size_t> begin = {}, std::size_t end = 0) {
         item_pending = false;
         if (image_depth) {
             image_text.append(text);
@@ -110,10 +114,19 @@ struct Parser {
         auto& b = doc.blocks[active];
         const auto& s = spans.back();
         b.text.append(text);
-        if (!b.runs.empty() && b.runs.back().flags == s.flags && b.runs.back().target == s.target)
+        if (begin) {
+            if (!b.source_begin)
+                b.source_begin = *begin;
+            b.source_end = end;
+            if (!spans.back().begin)
+                spans.back().begin = *begin;
+            spans.back().end = end;
+        }
+        if (!begin && !b.runs.empty() && !b.runs.back().source_begin &&
+            b.runs.back().flags == s.flags && b.runs.back().target == s.target)
             b.runs.back().text.append(text);
         else
-            b.runs.push_back({std::string(text), s.flags, s.target});
+            b.runs.push_back({std::string(text), s.flags, s.target, begin, end});
     }
 };
 
@@ -136,9 +149,10 @@ int enter_block(MD_BLOCKTYPE kind, void* detail, void* user) {
             // inline content cannot be appended to the preceding paragraph/item.
             p.block(BlockKind::list_item, p.list_depth);
             const auto& d = *static_cast<MD_BLOCK_LI_DETAIL*>(detail);
-            if (d.is_task)
+            if (d.is_task) {
                 p.doc.blocks.back().task_checked = d.task_mark == 'x' || d.task_mark == 'X';
-            else if (!p.ordered.empty() && p.ordered.back())
+                p.doc.blocks.back().task_marker = d.task_mark_offset;
+            } else if (!p.ordered.empty() && p.ordered.back())
                 p.append(std::to_string(*p.ordered.back()) + ". ");
             else
                 p.append("• ");
@@ -198,6 +212,9 @@ int leave_block(MD_BLOCKTYPE kind, void*, void* user) {
 int enter_span(MD_SPANTYPE kind, void* detail, void* user) {
     auto& p = *static_cast<Parser*>(user);
     auto s = p.spans.back();
+    s.begin.reset();
+    s.end = 0;
+    s.kind = kind;
     switch (kind) {
         case MD_SPAN_EM:
             s.flags |= emphasis;
@@ -237,23 +254,96 @@ int leave_span(MD_SPANTYPE kind, void*, void* user) {
         auto alt = std::move(p.image_text);
         p.append(alt);
     }
-    if (p.spans.size() > 1)
+    if (p.spans.size() > 1) {
+        const auto span = p.spans.back();
         p.spans.pop_back();
+        if (span.begin) {
+            auto begin = *span.begin, end = span.end;
+            auto outer_begin = begin, outer_end = end;
+            if (kind == MD_SPAN_EM || kind == MD_SPAN_STRONG || kind == MD_SPAN_DEL ||
+                kind == MD_SPAN_CODE) {
+                std::size_t count = kind == MD_SPAN_STRONG || kind == MD_SPAN_DEL ? 2 : 1;
+                if (kind == MD_SPAN_CODE)
+                    while (begin > count && p.source[begin - count - 1] == '`' &&
+                           end + count < p.source.size() && p.source[end + count] == '`')
+                        ++count;
+                if (begin >= count && end + count <= p.source.size()) {
+                    const auto opening = p.source.substr(begin - count, count);
+                    const auto closing = p.source.substr(end, count);
+                    if (opening == closing && (opening[0] == '*' || opening[0] == '_' ||
+                                               opening[0] == '~' || opening[0] == '`')) {
+                        outer_begin -= count;
+                        outer_end += count;
+                    }
+                }
+            } else if (kind == MD_SPAN_A && begin && p.source[begin - 1] == '[' &&
+                       end < p.source.size() && p.source[end] == ']') {
+                outer_begin = begin - 1;
+                outer_end = end + 1;
+                if (outer_end < p.source.size() && p.source[outer_end] == '(') {
+                    unsigned depth = 1;
+                    for (auto at = outer_end + 1; at < p.source.size(); ++at) {
+                        if (p.source[at] == '\\') {
+                            ++at;
+                            continue;
+                        }
+                        if (p.source[at] == '(')
+                            ++depth;
+                        else if (p.source[at] == ')' && --depth == 0) {
+                            outer_end = at + 1;
+                            break;
+                        }
+                    }
+                } else if (outer_end < p.source.size() && p.source[outer_end] == '[') {
+                    const auto close = p.source.find(']', outer_end + 1);
+                    if (close != p.source.npos)
+                        outer_end = close + 1;
+                }
+            }
+            if (outer_begin != begin && outer_end != end)
+                p.doc.inline_sources.push_back({outer_begin, begin, end, outer_end});
+            if (!p.spans.back().begin)
+                p.spans.back().begin = outer_begin;
+            p.spans.back().end = outer_end;
+        }
+    }
     return 0;
 }
 
 int text_callback(MD_TEXTTYPE kind, const MD_CHAR* text, MD_SIZE size, void* user) {
     auto& p = *static_cast<Parser*>(user);
+    std::optional<std::size_t> begin;
+    std::size_t end = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(text);
+    const auto base = reinterpret_cast<std::uintptr_t>(p.source.data());
+    if (address >= base && address - base <= p.source.size() &&
+        size <= p.source.size() - (address - base)) {
+        begin = address - base;
+        end = *begin + size;
+        // MD4C reports the escaped punctuation without its backslash.
+        if (kind == MD_TEXT_NORMAL && size == 1 && *begin > 0 && p.source[*begin - 1] == '\\' &&
+            std::ispunct(static_cast<unsigned char>(*text)))
+            --*begin;
+    }
+    if ((kind == MD_TEXT_SOFTBR || kind == MD_TEXT_BR) && (!begin || size == 0) &&
+        p.active < p.doc.blocks.size()) {
+        const auto previous = p.doc.blocks[p.active].source_end;
+        const auto newline = p.source.find('\n', previous);
+        if (newline != p.source.npos) {
+            begin = previous;
+            end = newline + 1;
+        }
+    }
     if (kind == MD_TEXT_NULLCHAR)
-        p.append("\xef\xbf\xbd");
+        p.append("\xef\xbf\xbd", begin, end);
     else if (kind == MD_TEXT_ENTITY)
-        p.append(entity(std::string_view(text, size)));
+        p.append(entity(std::string_view(text, size)), begin, end);
     else if (kind == MD_TEXT_BR)
-        p.append("\n");
+        p.append("\n", begin, end);
     else if (kind == MD_TEXT_SOFTBR)
-        p.append(" ");
+        p.append(" ", begin, end);
     else
-        p.append(std::string_view(text, size));
+        p.append(std::string_view(text, size), begin, end);
     return 0;
 }
 
@@ -807,6 +897,7 @@ MarkdownDocument parse_markdown(std::string_view source) {
     if (source.size() > std::numeric_limits<MD_SIZE>::max())
         throw std::length_error("Markdown document exceeds parser limit");
     Parser p;
+    p.source = source;
     MD_PARSER parser{};
     parser.flags = MD_FLAG_TABLES | MD_FLAG_TASKLISTS | MD_FLAG_STRIKETHROUGH |
                    MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_NOHTML;
@@ -832,6 +923,15 @@ MarkdownDocument parse_markdown(std::string_view source) {
         block.id = std::move(id);
     }
     p.doc.fences = code_fences(source);
+    for (auto& block : p.doc.blocks)
+        if (block.kind == BlockKind::code && block.source_begin)
+            for (const auto& fence : p.doc.fences)
+                if (*block.source_begin >= fence.content_begin &&
+                    *block.source_begin <= fence.content_end) {
+                    block.source_begin = fence.open_begin;
+                    block.source_end = fence.close_end;
+                    break;
+                }
     return std::move(p.doc);
 }
 }  // namespace notaker

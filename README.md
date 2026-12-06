@@ -59,6 +59,9 @@ New notes get a suggested title from their first line. Click the title or **Edit
 | New embedded task | Ctrl+Alt+T, or `::task` then Space |
 | Task list / calendar | Ctrl+Shift+T / Ctrl+Shift+D |
 | Source/Markdown preview | Ctrl+P |
+| Edit formatted / read-only preview | Ctrl+Shift+P |
+| Bold / italic selected formatted text | Ctrl+B / Ctrl+I |
+| Add, edit or remove a selected text link | Ctrl+K |
 | Search all notes / find in current note | Ctrl+F / Ctrl+Shift+F |
 | Replace all in current note | Ctrl+Shift+H |
 | Close window / quit application | Ctrl+W / Ctrl+Q |
@@ -80,7 +83,11 @@ The editor supports selection, drag autoscroll, copy/cut/paste, grouped undo/red
 
 Preview follows heading fragments within a note and across local notes, including percent-encoded Unicode headings. Repeated headings receive numeric suffixes. Home/End, Page Up/Down and arrow keys scroll preview.
 
-Markdown checklists use `- [ ]` for pending items and `- [x]` for completed items. Preview displays checkbox markers with separate rows, nested indentation and aligned wrapped text. These markers are read-only; change the brackets in source mode to update them. Embedded `task` blocks are managed separately in the Tasks view.
+Markdown checklists use `- [ ]` for pending items and `- [x]` for completed items. Click their boxes in preview or formatted editing to toggle them; undo restores the previous state. Nested items and wrapped text retain their indentation.
+
+Press **Ctrl+Shift+P**, or choose **Edit formatted** beside the preview toggle, to type directly into formatted Markdown. This works in main and scratch windows. Prose, headings, lists, inline formatting, link labels and code text edit the original Markdown through the same autosave and undo history as source mode. Enter starts a paragraph or continues a list; Enter on an empty list item exits it. Select text and use **B**, **I**, or **Link** (Ctrl+B, Ctrl+I, Ctrl+K) to format it; an empty link destination removes the link. Formatting commands apply within one paragraph. Images and tables provide an **Edit in Source** control; the read-only preview still displays them normally. Ctrl+P returns to the source with the corresponding selection.
+
+Valid embedded `task` blocks appear as task buttons in both preview and formatted editing, showing their title, completion state, date and blocked state. Click a button to open the existing task modal; Save updates that block and Cancel leaves it untouched. Tab selects embedded controls in formatted editing and Enter activates them. Malformed task blocks remain visible as code so their source can be repaired. The editable files and task format are unchanged.
 
 F6 formats every labelled code fence on the page, using each block’s language, and opens a change preview. It also formats standalone source files. Apply accepts all changes as one undoable edit. The first-run scan offer and Settings → Code → Scan for formatters add installed tools to an initially empty list. You can also add a stdin/stdout formatter command for any language; scans preserve your existing choices. Built-in formatter adapters cover JavaScript/TypeScript (including JSX/TSX), Rust, C/C++, Zig, Nix, Bash, Lua and Python. Unlabelled or unsupported blocks, and blocks whose formatter fails, remain unchanged with an explanation; other blocks can still format. Checks and formatting also work inside fenced blocks nested in lists and quotes, preserving the surrounding Markdown. Diagnostics jump to their source positions and show details on hover. Code tools never execute the pasted program. See [tool configuration](src/tools/README.md) for adapters, servers and project context.
 
@@ -156,4 +163,4 @@ cmake --build build-asan -j 4
 ctest --test-dir build-asan --output-on-failure
 ```
 
-This is an initial implementation. Linux/Wayland is the implemented backend; Windows, macOS and X11 require additional platform work. Source editing plus preview is the initial editing model. No cloud service or proprietary note database is required.
+This is an initial implementation. Linux/Wayland is the implemented backend; Windows, macOS and X11 require additional platform work. Source mode, preview and formatted text editing share ordinary Markdown files. No cloud service or proprietary note database is required.

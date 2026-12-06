@@ -13,7 +13,13 @@ The implementation and gap-completion work are present. The design and acceptanc
 - Code tools: formatter adapters for JavaScript/TypeScript/JSX/TSX, Rust, C/C++, Zig, Nix, Bash, Lua and Python; whole-page mixed-language fence formatting, opt-in formatting after a typing pause, visible diagnostics and previews, persistent stdio language servers, cancellation/restart and Unicode coordinates. The application package includes no code formatter executables; adapters invoke system tools. Markdown parsing/preview/highlighting remain built in. Zsh and Lisp are outside the default formatter set.
 - Validation: release/sanitizer suites, native compositor workflows, real IBus composition and Orca navigation/typing pass the recorded checks. One upstream Orca/libatspi initiating-shortcut leak remains an explicit release limitation; physical-desktop and human accessibility acceptance remain separate. See [validation notes](docs/validation.md) for evidence and reproducible commands.
 
-Completed gap work covers Markdown heading navigation, nested-fence tool editing, attachment-import cancellation, editor hover/autoscroll and portable scratch preferences. Release checks include fault injection, upgrade and relocation from the initial package, real clipboard and drag/drop producers, fractional-scale protocol/buffer checks, stock niri routing, and a fully discovered 10,000-note library with compositor presentation feedback. See the validation record for input-method and screen-reader interoperability and the limits of isolated desktop testing. Source editing plus preview remains the selected implementation; rich formatted editing and other OS backends are future work.
+Completed gap work covers Markdown heading navigation, nested-fence tool editing, attachment-import cancellation, editor hover/autoscroll and portable scratch preferences. Release checks include fault injection, upgrade and relocation from the initial package, real clipboard and drag/drop producers, fractional-scale protocol/buffer checks, stock niri routing, and a fully discovered 10,000-note library with compositor presentation feedback. See the validation record for input-method and screen-reader interoperability and the limits of isolated desktop testing. The formatted editing extension below adds an editable projection; other OS backends remain future work.
+
+## Formatted editing extension — 2026-12-06
+
+Source mode remains authoritative. An opt-in formatted text editor maps rendered prose, headings, lists, inline styles, Markdown links and code text back to source ranges and uses the source document's undo/save history. Task fences render as buttons in both preview and formatted editing, opening the existing guarded task modal. Ordinary checklist controls update only their source marker. Tables and images retain explicit source-edit controls in the editable projection and normal rendering in preview.
+
+Acceptance includes exact preservation of unrelated Markdown and unknown task fields; source/format mode round trips; task modal save/cancel and stale-source protection; checkbox undo; grapheme-boundary edits, escaped text, input-method composition, list continuation and aligned wrapping. Formatting commands initially operate within one paragraph. See `formatted_editor`, the offscreen editor test, and `tests/formatted_smoke.py` for automated coverage.
 
 ## Task prototype extension — 2026-12-04
 
@@ -28,7 +34,7 @@ The agreed constraints are no TypeScript, Electron, Qt, or GTK; ordinary portabl
 Proposed defaults for the first version:
 
 - C++20, CMake, Ninja, and a reproducible Nix development environment.
-- Markdown source editing with optional rendered preview. Formatted editing remains an open product choice; the document source stays authoritative either way.
+- Markdown source editing, rendered preview and opt-in formatted text editing; the document source stays authoritative.
 - One library directory, containing a journal, notebook folders, attachments, and readable revision history.
 - One Markdown file per journal entry, grouped by day in the interface. Notebook notes are separate documents. An aggregate timeline can show both without duplicating files.
 - A single process owns a library's write operations. Main and scratch windows share document state.
@@ -174,7 +180,7 @@ These remain reference targets, with current observations in [validation notes](
 
 Version one excludes built-in cloud sync, collaboration, mobile clients, plugins, code execution, PDF editing and encryption management. Ordinary folders remain compatible with the user's backup and sync tools, with conflicts handled as external edits. Windows/macOS implementations and an X11 backend are later work; keeping interfaces portable does not make the first build cross-platform.
 
-The implemented editing model is source plus preview. A later product decision can add formatted editing. A formatted editor adds source-to-display mapping, syntax hiding, image/block selection and lossless edits to the same source model; if selected, it must be included in editor milestones and acceptance checks rather than appended as superficial styling.
+The formatted editing extension uses source-to-display mapping and syntax hiding on the same document model. Tables, image manipulation and arbitrary multi-paragraph style changes remain source-mode operations; they are not silently reserialized through a separate rich-text format.
 
 Other implementation choices have explicit decision points: Markdown and Unicode libraries in milestone 0, checkpoint timing after normal usage in milestone 3, and SQLite indexing only after search measurements. Do not introduce a general-purpose GUI framework or plugin system while building the first application.
 

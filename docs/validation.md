@@ -189,7 +189,21 @@ An AddressSanitizer/UndefinedBehaviorSanitizer build uses `-DNOTAKER_SANITIZERS=
 
 ## Scope of the evidence
 
-Headless software rendering is not representative of hardware GPU latency, physical output behavior or every desktop configuration. Window discovery includes compositor IPC polling. Human IME usability, audible screen-reader behavior and physical mixed-DPI monitor movement still merit daily-use acceptance. These checks establish specific tested workflows, not universal accessibility or input-method certification. Linux/Wayland is the implemented backend; Windows, macOS and X11 remain outside this version's scope. Formatted rich editing remains a future product choice; the current model is source editing plus preview.
+Headless software rendering is not representative of hardware GPU latency, physical output behavior or every desktop configuration. Window discovery includes compositor IPC polling. Human IME usability, audible screen-reader behavior and physical mixed-DPI monitor movement still merit daily-use acceptance. These checks establish specific tested workflows, not universal accessibility or input-method certification. Linux/Wayland is the implemented backend; Windows, macOS and X11 remain outside this version's scope.
+
+## Formatted editing and embedded tasks
+
+The December 6, 2026 formatted-editing validation passed all 18 CTest suites and the offscreen editor render test. The new `formatted_editor` suite checks source-preserving edits, Unicode and escaped characters, inline formatting and links, paragraph/list continuation, multiline paste, undo/redo, composition, external changes and protected task metadata. The offscreen check also exercises wrapped checklist indentation and pointer activation of task buttons and checkboxes.
+
+The isolated desktop scenario opens and cancels a task modal from preview, saves a changed task title while retaining an unknown metadata field, toggles and undoes a checkbox, edits bold text and a link in formatted mode, opens a task with the keyboard, and returns to source. It also edits the same note in formatted scratch and undoes that edit from the main window:
+
+```sh
+python3 tests/formatted_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-formatted
+```
+
+Source remains authoritative. Images and tables use an Edit in Source control in formatted mode; read-only preview still renders them. Formatting commands currently operate within a single paragraph. The new embedded controls expose accessibility actions, but this run does not establish human screen-reader acceptance of formatted editing.
 
 ## Settings dialog
 

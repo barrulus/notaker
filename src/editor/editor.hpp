@@ -31,6 +31,11 @@ struct Palette {
 // Bounded UTF-8 display text; the original Diagnostic retains its full message.
 std::string diagnostic_tooltip_text(const Diagnostic& diagnostic);
 
+struct EditorFormat {
+    std::size_t begin{}, end{};
+    unsigned flags{};
+};
+
 class Editor {
 public:
     explicit Editor(std::shared_ptr<Document> document);
@@ -43,6 +48,12 @@ public:
     std::function<bool()> can_edit;
     std::function<void(std::string)> copy_text;
     std::function<void()> paste_text;
+    // Rendered text uses the source document's undo history and precise edits.
+    std::function<std::optional<std::size_t>(std::size_t, std::size_t, const std::string&, bool)>
+        replace_text;
+    std::function<std::optional<std::size_t>(bool)> undo_text;
+    bool formatted{};
+    std::vector<EditorFormat> formats;
     std::size_t cursor{}, anchor{};
     float font_size{16}, scroll{};
     bool focused{true};
@@ -69,6 +80,8 @@ public:
     void find(const std::string& query);
     ui::TextInputState input_state() const;
     void ensure_visible();
+    std::vector<ui::Rect> range_rects(std::size_t begin, std::size_t end);
+    void invalidate_layout();
 
 private:
     struct Stop {
@@ -86,6 +99,7 @@ private:
         std::optional<ui::TextLayout> shape;
         std::vector<Stop> stops;
         std::vector<Segment> segments;
+        float indent{};
     };
 
     std::vector<Row> rows_;
@@ -106,13 +120,14 @@ private:
 
     float line_height() const { return font_size * 1.55F; }
 
-    float text_x() const { return bounds_.x + 58; }
+    float text_x() const { return bounds_.x + (formatted ? 30 : 58); }
 
     void layout(ui::Renderer&);
     void rebuild();
     Row& shape_row(std::size_t);
     std::size_t row_at(std::size_t) const;
     float width(std::string_view) const;
+    ui::TextLayout shape(std::size_t begin, std::size_t end) const;
     float caret_x(std::size_t row);
     std::size_t hit(float, float);
     void move(std::size_t, bool, bool vertical = false);
