@@ -1,0 +1,88 @@
+# Writing and editing
+
+[Documentation](README.md) · [Project README](../README.md)
+
+## Source, preview and formatted editing
+
+Your Markdown source remains the document in all three modes. Preview does not rewrite it into a different format.
+
+| Mode | How to use it |
+| --- | --- |
+| Source | Edit Markdown directly. **Ctrl+P** switches between source and preview. |
+| Preview | Read rendered Markdown, follow links and interact with checklists and embedded tasks. |
+| Formatted editing | Choose **Edit formatted**, or press **Ctrl+Shift+P**, to type into rendered text. The same shortcut toggles read-only preview. |
+
+Formatted editing works in both the main and scratch windows. You can edit prose, headings, lists, inline formatting, link labels and code text. Enter starts a paragraph or continues a list; Enter on an empty list item exits the list. **Ctrl+P** returns to source with the corresponding selection.
+
+Select text within one paragraph, then use **B**, **I**, or **Link** (**Ctrl+B**, **Ctrl+I**, **Ctrl+K**) to format it. An empty link destination removes the link. Images and tables provide **Edit in Source**; they still display normally in read-only preview.
+
+Source and formatted editing share autosave and undo history. The editor supports grouped undo/redo, selection, drag autoscroll, copy/cut/paste, indentation, wrapping, Unicode navigation, bidirectional text and input-method composition.
+
+## Checklists and links
+
+Write a checklist in source like this:
+
+```markdown
+Things to do today:
+
+- [ ] Get milk
+- [ ] Feed the pets
+- [x] Water the plants
+```
+
+Click a checkbox in preview or formatted editing to toggle it. Undo restores its previous state. Nested and wrapped items keep their indentation.
+
+These are ordinary Markdown checklists. To add dates, prerequisites or an item to the library-wide task views, create an [embedded task](tasks.md).
+
+Preview follows heading links within a note and across local notes, including percent-encoded Unicode headings. Repeated headings receive numeric suffixes. Home/End, Page Up/Down and arrow keys scroll the preview.
+
+## Attachments
+
+Paste an image or file from the clipboard, or drop local files into the note, to import attachments. NoTaker inserts relative Markdown links and leaves the original files unchanged. PNG and JPEG images display in preview.
+
+Imports show progress. Press **Escape** or choose **Cancel import** to stop an import; completed files remain linked and partial copies are removed. Keep the library's directory structure when copying notes and attachments. See [Attachments and relative links](storage.md#attachments-and-relative-links).
+
+## Code blocks and source files
+
+Use labelled Markdown fences for code:
+
+````markdown
+```python
+print("Hello from NoTaker")
+```
+````
+
+**Ctrl+Shift+V** pastes text as a labelled code block. **Ctrl+Alt+N** creates a standalone source file. Markdown rendering and syntax highlighting are built in; formatting and language-server checks use separately installed tools.
+
+To configure formatting:
+
+1. Install the formatter for your language; see the [formatter table](../src/tools/README.md).
+2. Open **Settings → Code**, choose **Scan for formatters**, then **Save settings**. Scanning finds installed tools and preserves existing choices. You can also add a custom command with **Add language…**.
+3. Press **F6** to format all labelled code fences on the page, or the current standalone source file.
+4. Review the change preview and choose **Apply** (**Ctrl+Enter**) to accept it as one undoable edit.
+
+![Code settings after scanning for installed formatters](screenshots/settings-formatters.png)
+
+*The available languages and executable paths depend on the tools installed on your system.*
+
+Unlabelled or unsupported blocks, and blocks whose formatter fails, remain unchanged with an explanation; other blocks can still format. Fences nested in lists and quotes retain their surrounding Markdown. Code tools do not execute the pasted program.
+
+**F5** checks the current block. Diagnostics jump to source positions and show details on hover. **Ctrl+Alt+C** copies the current block without its fences. Configured language servers support **Ctrl+F5** for checks, **Ctrl+F6** for formatting and **Ctrl+F7** to toggle automatic diagnostics. See [Code tool configuration](../src/tools/README.md) for adapters, servers and project context.
+
+### Format as you type
+
+Enable **Settings → Style → Format as you type** to format automatically after a one-second typing pause. It is off by default and remembered per library.
+
+The main and scratch windows share one formatting job when editing the same note. Newer edits discard stale results, and caret and selection positions are remapped. Undo/redo does not immediately trigger formatting again. Input-method composition and mouse selection defer formatting. **Ctrl+F6** remains the explicit language-server action for the block at the cursor.
+
+## Revision history
+
+Notes autosave as you write. Press **Ctrl+S** to request a revision checkpoint; identical checkpoints are omitted.
+
+1. Open a note and press **Ctrl+H** for **Revision history**.
+2. Select a revision to compare it with the current source.
+3. Choose **Apply** (**Ctrl+Enter**) to restore the selected body. Restoring creates a new revision.
+
+Restoring a note also restores the embedded tasks in that version. Title edits are separate from the note body: click the title or **Edit title**, or press **F2**, to change the title.
+
+History is unlimited by default. [History settings](settings.md#history) can limit it by count, age or both. For external edits, save failures and recovery copies, see [Storage and recovery](storage.md).

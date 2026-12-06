@@ -1,0 +1,34 @@
+# Scratch captures
+
+[Documentation](README.md) · [Project README](../README.md)
+
+Scratch is a small window for quick notes in your existing library. Click **Scratch** in the main window, press **Ctrl+J**, or launch it directly:
+
+```sh
+notaker --scratch
+```
+
+From a local build, with a specific library:
+
+```sh
+./build/notaker --library ~/Notes --scratch
+```
+
+![Scratch window showing a journal capture and the Save to notebook selector](screenshots/scratch-window.png)
+
+## Capture a note
+
+1. Choose a destination with **Save to**. Journal is the default.
+2. Type your note. Scratch autosaves like the main editor; check the status bar for **Saved**.
+3. Use **Edit title** (**F2**) to change the title. Enter accepts and Escape cancels.
+4. Choose **New** to start another entry in the selected notebook.
+
+Changing **Save to** on an existing capture saves and moves that entry, preserving its identity and relative links. Source, Markdown preview and formatted editing work in scratch too; use **Ctrl+P** and **Ctrl+Shift+P** as in the main window.
+
+Closing flushes pending edits. Reopening resumes the last scratch entry, including after moving the complete library. Save errors keep the window open and visible, and conflicts preserve local content in recovery files. See [Storage and recovery](storage.md).
+
+## Put scratch on its own workspace
+
+Main and scratch windows remain independent even when they share one process for a library. Their stable Wayland app IDs are `notaker` and `notaker-scratch`. Match the app ID when configuring window rules.
+
+See [Compositor rules](compositor-rules.md) for Umbriel and niri examples, including launch and focus commands.
