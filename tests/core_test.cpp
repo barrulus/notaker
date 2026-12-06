@@ -50,6 +50,49 @@ int main() {
     fs::remove_all(directory);
     try {
         {
+            const auto root = directory / "readme";
+            const auto readme = root / "README.md";
+            {
+                Library library(root);
+                check(read(readme).starts_with("# Reading this NoTaker library\n"),
+                      "new library includes a readable format guide");
+                check(library.list_notes().empty(), "root README is not discovered as a note");
+                const auto copy = directory / "readme-copy";
+                library.copy_library(copy);
+                check(read(copy / "README.md") == read(readme),
+                      "library transfer preserves the portable guide");
+            }
+            write(readme, "# My library\nPersonal documentation.\n");
+            {
+                Library reopened(root);
+                check(read(readme) == "# My library\nPersonal documentation.\n",
+                      "reopening preserves edited documentation");
+            }
+            fs::remove(readme);
+            {
+                Library reopened(root);
+                check(!fs::exists(readme), "existing libraries do not gain or recreate a README");
+            }
+            const auto existing = directory / "existing-readme";
+            fs::create_directories(existing);
+            write(existing / "README.md", "Existing repository documentation\n");
+            {
+                Library adopted(existing);
+                check(read(existing / "README.md") == "Existing repository documentation\n",
+                      "initializing an existing folder preserves its README");
+            }
+            const auto linked = directory / "linked-readme";
+            const auto target = directory / "missing-readme-target";
+            fs::create_directories(linked);
+            fs::create_symlink(target, linked / "README.md");
+            {
+                Library adopted(linked);
+                check(fs::is_symlink(fs::symlink_status(linked / "README.md")) &&
+                          fs::read_symlink(linked / "README.md") == target && !fs::exists(target),
+                      "initialization preserves dangling README links without following them");
+            }
+        }
+        {
             Library concurrent(directory / "concurrent");
             auto target = concurrent.create_source("Work", "target.cpp", "initial\n");
             for (int i = 0; i < 80; ++i)

@@ -2,10 +2,13 @@
 
 A library is an ordinary directory. Back up the entire directory, including `.notaker`, to retain revision history and recovery copies. NoTaker needs no server or Git repository to read or save notes.
 
+New libraries include a root `README.md` containing a self-contained [format and recovery guide](library-readme.md), embedded in the application at build time. It explains note metadata, tasks, sidecars, history, attachments, settings, recovery and Git backup boundaries without requiring NoTaker. Initialization preserves any existing `README.md`; reopening an existing library does not add, recreate or update it.
+
 ## Files and identity
 
 ```text
 Notes/
+  README.md
   Journal/YYYY/MM/<timestamp>-<id-prefix>.md
   Notebooks/<notebook>/<title>.md
   attachments/<uuid>/<original-name>

@@ -1,0 +1,6 @@
+#pragma once
+#include <string_view>
+
+namespace notaker {
+inline constexpr std::string_view library_readme = R"notaker_readme(@NOTAKER_LIBRARY_README@)notaker_readme";
+}

@@ -1,4 +1,5 @@
 #include "notaker/library.hpp"
+#include "library_readme.hpp"
 
 #include <algorithm>
 #include <array>
@@ -513,11 +514,17 @@ Library::Library(fs::path root, bool acquire_lock) {
         for (const auto& relative : {"Journal", "Notebooks", "attachments", ".notaker/metadata",
                                      ".notaker/history", ".notaker/recovery", ".notaker/trash"})
             durable_directories(checked(root_ / relative));
-        if (!fs::exists(state_ / "library.json"))
+        if (!fs::exists(state_ / "library.json")) {
+            // Seed documentation only on initialization. Any existing entry (including
+            // a dangling symlink) belongs to the user and must not be followed/replaced.
+            const auto readme = root_ / "README.md";
+            if (!fs::exists(fs::symlink_status(readme)))
+                atomic_write(readme, library_readme, true);
             atomic_write(
                 state_ / "library.json",
                 Json{{"format_version", 1}, {"id", new_id()}, {"created", timestamp()}}.dump(2) +
                     '\n');
+        }
         // These rules belong to the library, never to its enclosing repository.
         // Existing user rules are authoritative and must not be overwritten.
         for (const auto& [relative, bytes] :
