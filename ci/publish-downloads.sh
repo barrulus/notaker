@@ -42,14 +42,19 @@ PY
     gh release edit development --title 'Latest development build' --prerelease --latest=false \
         --notes-file "$assets/release-notes.md" --draft=false
 elif grep -Fq '(HTTP 404)' "$work/error"; then
+    # GitHub creates a missing tag at --target. An existing orphaned tag must
+    # already name this build; do not silently attach packages to another source.
+    existing_commit=$(gh api "repos/$GH_REPO/git/matching-refs/tags/development" \
+        --jq '.[] | select(.ref == "refs/tags/development") | .object.sha')
+    if [[ -n "$existing_commit" && "$existing_commit" != "$commit" ]]; then
+        echo 'Existing development tag does not match the tested build.' >&2
+        exit 1
+    fi
     paths=()
     for file in "${files[@]}"; do paths+=("$assets/$file"); done
     gh release create development "${paths[@]}" --target "$commit" \
         --title 'Latest development build' --prerelease --latest=false \
         --notes-file "$assets/release-notes.md"
-    # Recover a tag left behind by an interrupted first publication.
-    gh api --method PATCH "repos/$GH_REPO/git/refs/tags/development" \
-        -f sha="$commit" -F force=true > /dev/null
 else
     cat "$work/error" >&2
     exit 1

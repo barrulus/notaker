@@ -101,12 +101,14 @@ with open(os.environ['GH_TEST_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\\n')
 mode = os.environ['GH_TEST_MODE']
 if args[0] == 'api' and args[1].endswith('/releases/tags/development'):
-    if mode in ('missing', 'error'):
-        print('gh: Not Found (HTTP 404)' if mode == 'missing' else 'gh: Forbidden (HTTP 403)', file=sys.stderr)
+    if mode in ('missing', 'orphaned', 'error'):
+        print('gh: Forbidden (HTTP 403)' if mode == 'error' else 'gh: Not Found (HTTP 404)', file=sys.stderr)
         sys.exit(1)
     print(json.dumps({'immutable': mode == 'immutable'}))
 elif args[0] == 'api' and '/compare/' in args[1]:
     print(mode)
+elif args[0] == 'api' and '/matching-refs/' in args[1] and mode == 'orphaned':
+    print('b' * 40)
 ''')
         gh.chmod(0o755)
         log = self.root / 'gh.log'
@@ -135,6 +137,12 @@ elif args[0] == 'api' and '/compare/' in args[1]:
         self.assertTrue(uploads[-1][3].endswith('/SHA256SUMS'))
         patch = next(call for call in calls if call[:3] == ['api', '--method', 'PATCH'])
         self.assertGreater(calls.index(patch), calls.index(uploads[-1]))
+
+    def test_orphaned_tag_cannot_mislabel_first_release(self):
+        self.prepare()
+        result, calls = self.publish('orphaned')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(all(call[0] == 'api' and '--method' not in call for call in calls))
 
     def test_old_rerun_does_not_mutate_release(self):
         self.prepare()
