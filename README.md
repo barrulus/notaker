@@ -20,11 +20,18 @@ No cloud service or proprietary note database is required. The application uses 
 
 ## Download and install
 
-**[Download packages from GitHub Actions](https://github.com/barrulus/notaker/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess)** — open the newest successful run and scroll to **Artifacts**. You must be signed into GitHub to download them. Extract the downloaded ZIP before installing.
+**[Latest development build](https://github.com/barrulus/notaker/releases/tag/development)** — download a package directly, with no GitHub sign-in required. Builds are updated after all packages pass CI on `main`.
 
-Prebuilt x86_64 packages are available for Fedora 45, Ubuntu 26.04 LTS, Arch Linux, Debian 13 and openSUSE Tumbleweed, plus a Nix store export for NixOS. The [installation guide](docs/installing.md) lists the exact artifact to choose and the install command for each distribution, including Nix import instructions.
+| System | Direct download |
+| --- | --- |
+| Fedora 45 | [RPM](https://github.com/barrulus/notaker/releases/download/development/notaker-fedora-45-x86_64.rpm) |
+| Ubuntu 26.04 LTS | [DEB](https://github.com/barrulus/notaker/releases/download/development/notaker-ubuntu-26.04-x86_64.deb) |
+| Arch Linux | [Package](https://github.com/barrulus/notaker/releases/download/development/notaker-arch-x86_64.pkg.tar.zst) |
+| Debian 13 | [DEB](https://github.com/barrulus/notaker/releases/download/development/notaker-debian-13-x86_64.deb) |
+| openSUSE Tumbleweed | [RPM](https://github.com/barrulus/notaker/releases/download/development/notaker-opensuse-tumbleweed-x86_64.rpm) |
+| NixOS / Nix | [Store closure](https://github.com/barrulus/notaker/releases/download/development/notaker-nixos-x86_64.tar) |
 
-These are development builds retained for 14 days, not GitHub Releases. NoTaker requires a Wayland compositor and OpenGL ES 3.0. After installation, launch **NoTaker** from your application menu or run `notaker`.
+See the [installation guide](docs/installing.md) for checksums and install commands. Packages target x86_64 and the distribution versions listed above. NoTaker requires a Wayland compositor and OpenGL ES 3.0. After installation, launch **NoTaker** from your application menu or run `notaker`.
 
 ## Build and run
 
@@ -63,7 +70,7 @@ Use **Settings → Library** to change the default notes folder. Back up the ent
 
 | Guide | What it covers |
 | --- | --- |
-| [Installation](docs/installing.md) | Package downloads, distribution install commands and Nix imports |
+| [Installation](docs/installing.md) | Direct downloads, distribution install commands and Nix imports |
 | [Getting started](docs/getting-started.md) | Libraries, notebooks, first notes and backups |
 | [Writing and editing](docs/editing.md) | Markdown, attachments, code formatting and revision history |
 | [Scratch captures](docs/scratch.md) | Quick notes and notebook destinations |

@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: packages-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Do not interrupt a rolling release while its assets are being replaced.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   nix:
@@ -34,6 +35,8 @@ jobs:
       - name: Cachix setup reminder
         if: vars.CACHIX_CACHE == ''
         run: echo '::notice::Set CACHIX_CACHE and CACHIX_AUTH_TOKEN to enable Cachix publishing. The Nix build and artifact still run.'
+      - name: Check release tooling
+        run: python3 -m unittest discover -s ci/tests -v
       - name: Build and test
         run: nix build --print-build-logs
       - name: Export Nix binary closure
@@ -51,6 +54,36 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+  publish:
+    name: Publish latest development build
+    needs: [nix, linux]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download tested packages from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh run download "$GITHUB_RUN_ID" --pattern 'notaker-*-x86_64' --dir "$RUNNER_TEMP/package-artifacts"
+      - name: Prepare direct downloads
+        run: >-
+          python3 ci/prepare-downloads.py "$RUNNER_TEMP/package-artifacts" "$RUNNER_TEMP/downloads"
+          --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID"
+      - name: Update rolling development prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash ci/publish-downloads.sh "$RUNNER_TEMP/downloads" "$GITHUB_SHA"
 
   linux:
     name: ${{ matrix.name }} (x86_64)

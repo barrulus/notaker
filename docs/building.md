@@ -46,7 +46,16 @@ For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Rust/Ca
 | Debian 13 | `debian:trixie-slim` | `.deb` |
 | openSUSE Tumbleweed | `opensuse/tumbleweed:latest` | `.rpm` |
 
-Download packages from the successful run's **Artifacts** section in [GitHub Actions](https://github.com/barrulus/notaker/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess). See [Installation](installing.md) for artifact names, GitHub sign-in requirements, extraction and install commands. Artifacts are kept for 14 days; native package artifacts include `SHA256SUMS`. Packages use the version declared in `CMakeLists.txt`. They are CI artifacts, not signed distribution repositories or automatic GitHub Releases. Install a package only on its matching distribution/version.
+Successful pushes and manual runs on `main` publish the complete set to the **[Latest development build](https://github.com/barrulus/notaker/releases/tag/development)** prerelease. It provides stable, distribution-specific direct download links, checksums and the tested source commit. See [Installation](installing.md) for downloads and install commands. The publishing job waits for both Nix and every native package job to succeed; pull requests and version-tag builds do not update the development release. An older rerun cannot replace a newer published commit.
+
+[Actions artifacts](https://github.com/barrulus/notaker/actions/workflows/build.yml) are also retained for 14 days for debugging, including pull-request builds. The development release assets remain available until replaced by a newer successful build. Packages use the version declared in `CMakeLists.txt` and are unsigned development snapshots, not distribution package repositories.
+
+The release scripts can be checked without building the application:
+
+```sh
+python3 -m unittest discover -s ci/tests -v
+shellcheck ci/publish-downloads.sh
+```
 
 Ubuntu 26.04 and Debian 13 provide the required sdbus-c++ 2.x development API in their repositories; see the [Ubuntu package](https://packages.ubuntu.com/source/resolute/sdbus-cpp) and [Debian package](https://packages.debian.org/trixie/libsdbus-c++-dev). Arch and Tumbleweed follow their rolling repositories. The Nix job builds and tests the flake package; it does not boot a NixOS VM.
 
@@ -61,7 +70,7 @@ Create a Cachix cache, then add these under **Settings → Secrets and variables
 
 The workflow still builds and exports the Nix closure without Cachix configuration. With the settings present, trusted pushes and manual runs on `main` upload binaries. Pull requests use the public cache read-only and receive no Cachix write token. See the [Cachix setup guide](https://docs.cachix.org/continuous-integration-setup/) for creating the cache and token.
 
-Users can enable that cache with `cachix use CACHE_NAME`, then run `nix build` normally. To use the exported closure without a cache, follow [Install the Nix artifact](installing.md#install-the-nix-artifact).
+Users can enable that cache with `cachix use CACHE_NAME`, then run `nix build` normally. To use the exported closure without a cache, follow [Install the Nix bundle](installing.md#install-the-nix-bundle).
 
 ### Reproduce a Linux package build
 
