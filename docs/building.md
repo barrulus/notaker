@@ -4,6 +4,8 @@
 
 Run commands from the repository root. The graphical application requires Linux, a Wayland compositor and OpenGL ES 3.0.
 
+To use a prebuilt package, see [Installation](installing.md) for download links and install commands.
+
 ## Build and run
 
 ```sh
@@ -44,7 +46,7 @@ For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Rust/Ca
 | Debian 13 | `debian:trixie-slim` | `.deb` |
 | openSUSE Tumbleweed | `opensuse/tumbleweed:latest` | `.rpm` |
 
-Download packages from the successful run's **Artifacts** section in GitHub Actions. Artifacts are kept for 14 days; native package artifacts include `SHA256SUMS`. Packages use the version declared in `CMakeLists.txt`. They are CI artifacts, not signed distribution repositories or automatic GitHub Releases. Install a package only on its matching distribution/version.
+Download packages from the successful run's **Artifacts** section in [GitHub Actions](https://github.com/barrulus/notaker/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess). See [Installation](installing.md) for artifact names, GitHub sign-in requirements, extraction and install commands. Artifacts are kept for 14 days; native package artifacts include `SHA256SUMS`. Packages use the version declared in `CMakeLists.txt`. They are CI artifacts, not signed distribution repositories or automatic GitHub Releases. Install a package only on its matching distribution/version.
 
 Ubuntu 26.04 and Debian 13 provide the required sdbus-c++ 2.x development API in their repositories; see the [Ubuntu package](https://packages.ubuntu.com/source/resolute/sdbus-cpp) and [Debian package](https://packages.debian.org/trixie/libsdbus-c++-dev). Arch and Tumbleweed follow their rolling repositories. The Nix job builds and tests the flake package; it does not boot a NixOS VM.
 
@@ -59,12 +61,7 @@ Create a Cachix cache, then add these under **Settings → Secrets and variables
 
 The workflow still builds and exports the Nix closure without Cachix configuration. With the settings present, trusted pushes and manual runs on `main` upload binaries. Pull requests use the public cache read-only and receive no Cachix write token. See the [Cachix setup guide](https://docs.cachix.org/continuous-integration-setup/) for creating the cache and token.
 
-Users can enable that cache with `cachix use CACHE_NAME`, then run `nix build` normally. The downloaded Nix artifact is a portable store export, including runtime dependencies; it is not a standalone executable tarball. On a machine with Nix installed, import a trusted artifact with:
-
-```sh
-zstd -dc notaker-x86_64-linux.nar.zst | nix-store --import
-"$(cat store-path.txt)/bin/notaker"
-```
+Users can enable that cache with `cachix use CACHE_NAME`, then run `nix build` normally. To use the exported closure without a cache, follow [Install the Nix artifact](installing.md#install-the-nix-artifact).
 
 ### Reproduce a Linux package build
 

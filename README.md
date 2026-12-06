@@ -18,7 +18,13 @@ A native, local-first notebook and journal for Linux/Wayland. Keep notes, code s
 
 No cloud service or proprietary note database is required. The application uses C++20 and a custom Rummage-derived interface, without Electron, Qt or GTK. Linux/Wayland is the implemented backend; Windows, macOS and X11 are not currently supported.
 
-CI builds installable packages for NixOS, Fedora 45, Ubuntu, Arch, Debian and openSUSE Tumbleweed. See [CI packages and Cachix setup](docs/building.md#continuous-integration).
+## Download and install
+
+**[Download packages from GitHub Actions](https://github.com/barrulus/notaker/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess)** — open the newest successful run and scroll to **Artifacts**. You must be signed into GitHub to download them. Extract the downloaded ZIP before installing.
+
+Prebuilt x86_64 packages are available for Fedora 45, Ubuntu 26.04 LTS, Arch Linux, Debian 13 and openSUSE Tumbleweed, plus a Nix store export for NixOS. The [installation guide](docs/installing.md) lists the exact artifact to choose and the install command for each distribution, including Nix import instructions.
+
+These are development builds retained for 14 days, not GitHub Releases. NoTaker requires a Wayland compositor and OpenGL ES 3.0. After installation, launch **NoTaker** from your application menu or run `notaker`.
 
 ## Build and run
 
@@ -47,8 +53,8 @@ The initial library is `~/Documents/NoTaker`. Select **Journal**, press **Ctrl+N
 Open a particular library, or its scratch window:
 
 ```sh
-./build/notaker --library ~/Notes
-./build/notaker --library ~/Notes --scratch
+notaker --library ~/Notes
+notaker --library ~/Notes --scratch
 ```
 
 Use **Settings → Library** to change the default notes folder. Back up the entire library, including the hidden `.notaker` directory, to preserve metadata and history. Git users should read the [Git compatibility notes](docs/storage.md#git-repositories) before changing branches in a library.
@@ -57,6 +63,7 @@ Use **Settings → Library** to change the default notes folder. Back up the ent
 
 | Guide | What it covers |
 | --- | --- |
+| [Installation](docs/installing.md) | Package downloads, distribution install commands and Nix imports |
 | [Getting started](docs/getting-started.md) | Libraries, notebooks, first notes and backups |
 | [Writing and editing](docs/editing.md) | Markdown, attachments, code formatting and revision history |
 | [Scratch captures](docs/scratch.md) | Quick notes and notebook destinations |

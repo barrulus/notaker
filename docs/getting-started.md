@@ -6,18 +6,20 @@ NoTaker stores notes in a local folder called a **library**. Notebook tabs group
 
 ## Launch NoTaker
 
+If you do not have NoTaker yet, [download and install a prebuilt package](installing.md). NoTaker currently requires Linux/Wayland and OpenGL ES 3.0.
+
 If you have an installed copy, run `notaker` or use its desktop entry. From a local build, run:
 
 ```sh
 ./build/notaker
 ```
 
-See [Building and development](building.md) if you have not built the application yet. NoTaker currently requires Linux/Wayland and OpenGL ES 3.0.
+See [Building and development](building.md) if you prefer to build from source.
 
 The initial library is `~/Documents/NoTaker`. To open a particular folder:
 
 ```sh
-./build/notaker --library ~/Notes
+notaker --library ~/Notes
 ```
 
 `--library` chooses a folder for this launch. To change the default for future launches, use **Settings → Library → Open another library…**, then **Save settings**. You can open existing notes or start an empty library. [Library settings](settings.md#library) also let you move a complete library.

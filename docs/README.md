@@ -2,10 +2,11 @@
 
 [Project README](../README.md)
 
-Start with [Getting started](getting-started.md) to create a notebook and your first note.
+Start with [Installation](installing.md) to download a package, then [Getting started](getting-started.md) to create a notebook and your first note.
 
 | Guide | What it covers |
 | --- | --- |
+| [Installation](installing.md) | Package downloads, distribution install commands and Nix imports |
 | [Getting started](getting-started.md) | Launching, libraries, notebooks, saving and backups |
 | [Writing and editing](editing.md) | Markdown, formatted editing, attachments, code and revision history |
 | [Scratch captures](scratch.md) | Quick notes, destinations and compositor integration |
