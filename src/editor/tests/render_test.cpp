@@ -24,6 +24,84 @@ int main(int argc, char** argv) {
         ui::FontSystem fonts;
         ui::Renderer renderer(fonts);
         {
+            auto source = std::make_shared<Document>("First");
+            FormattedEditor rich(source);
+            auto draw = [&] {
+                renderer.begin_frame(800, 500, 1, Palette{}.background);
+                rich.draw(renderer, {0, 0, 800, 500}, Palette{});
+                renderer.end_frame();
+            };
+            rich.select_source(5, 5);
+            for (int i = 0; i < 3; ++i)
+                rich.key({.keysym = XKB_KEY_Return});
+            draw();
+            const auto caret = rich.editor.input_state().cursor_rect;
+            rich.key({.text = "Second"});
+            draw();
+            const auto text = rich.editor.document->text();
+            const auto second = text.find("Second");
+            const auto typed = rich.editor.range_rects(second, second + 6).front();
+            require(std::abs(typed.y - caret.y) < 1 && std::abs(typed.x - caret.x) < 1,
+                    "Typing after multiple blank lines appears at the rendered caret");
+
+            rich.pointer({.kind = ui::PointerEvent::Kind::press,
+                          .x = caret.x + 1,
+                          .y = caret.y - 3 * caret.height + 5,
+                          .button = ui::PointerButton::left});
+            rich.pointer({.kind = ui::PointerEvent::Kind::release});
+            draw();
+            const auto clicked = rich.editor.input_state().cursor_rect;
+            rich.key({.text = "Middle"});
+            draw();
+            const auto middle = rich.editor.document->text().find("Middle");
+            const auto inserted = rich.editor.range_rects(middle, middle + 6).front();
+            require(std::abs(inserted.y - clicked.y) < 1 && std::abs(inserted.x - clicked.x) < 1,
+                    "Typing on a clicked blank line stays at that line's rendered caret");
+            const auto after = rich.editor.document->text().find("Second");
+            require(std::abs(rich.editor.range_rects(after, after + 6).front().y - typed.y) < 1,
+                    "Inserting in a blank gap retains the following paragraph's position");
+        }
+        {
+            const std::string original = "Before\n\n![Test image](picture.png)\n\nAfter";
+            auto source = std::make_shared<Document>(original);
+            FormattedEditor rich(source);
+            ui::Rect image_rect;
+            rich.draw_image = [&](ui::Renderer& r, const MarkdownRun& run, ui::Rect rect) {
+                require(run.target == "picture.png", "Live image uses parsed attachment target");
+                image_rect = rect;
+                r.fill_rect(rect, Palette{}.accent);
+            };
+            auto draw = [&] {
+                renderer.begin_frame(800, 500, 1, Palette{}.background);
+                rich.draw(renderer, {0, 0, 320, 500}, Palette{});
+                renderer.end_frame();
+            };
+            draw();
+            require(image_rect.width > 0 && image_rect.right() <= 320 && image_rect.height > 100,
+                    "Live images reserve visible space within a narrow editor");
+            const auto after = rich.editor.document->text().find("After");
+            require(rich.editor.range_rects(after, after + 5).front().y >= image_rect.bottom(),
+                    "Text following an image cannot overlap it");
+            rich.pointer({.kind = ui::PointerEvent::Kind::press,
+                          .x = image_rect.x + 10,
+                          .y = image_rect.y + 10,
+                          .button = ui::PointerButton::left});
+            rich.pointer({.kind = ui::PointerEvent::Kind::release});
+            require(rich.selected() == "![Test image](picture.png)",
+                    "Copying a selected image copies its Markdown, not its action labels");
+            draw();
+            const auto remove = rich.editor.document->text().find("Remove");
+            const auto button = rich.editor.range_rects(remove, remove + 6).front();
+            rich.pointer({.kind = ui::PointerEvent::Kind::press,
+                          .x = button.x + 5,
+                          .y = button.y + 5,
+                          .button = ui::PointerButton::left});
+            require(source->text() == "Before\n\n\n\nAfter",
+                    "Image Remove control preserves surrounding note text");
+            rich.key({.keysym = XKB_KEY_z, .modifiers = {.ctrl = true}});
+            require(source->text() == original, "Image removal undoes exactly");
+        }
+        {
             auto source = std::make_shared<Document>(
                 "- [ ] A long checklist item with **bold text** that wraps across several lines "
                 "while its continuation stays aligned beside the checkbox.\n\n"

@@ -86,6 +86,115 @@ struct Span {
     MD_SPANTYPE kind{};
 };
 
+struct ImageToken {
+    std::size_t begin{}, alt_begin{}, alt_end{}, end{};
+    std::optional<std::size_t> destination;
+};
+
+// MD4C supplies source pointers for image text/destinations, but not the image
+// delimiters. Recover only tokens anchored to those pointers; do not match an
+// image merely by its label or URL (both may occur elsewhere in the note).
+std::optional<ImageToken> image_token(std::string_view source, std::size_t begin) {
+    if (source.substr(begin, 2) != "![")
+        return {};
+    auto at = begin + 2;
+    unsigned depth = 1;
+    for (; at < source.size(); ++at) {
+        if (source[at] == '\\' && at + 1 < source.size()) {
+            ++at;
+        } else if (source[at] == '`') {
+            auto stop = at;
+            while (stop < source.size() && source[stop] == '`')
+                ++stop;
+            const auto marker = source.substr(at, stop - at);
+            auto close = source.find(marker, stop);
+            while (close != source.npos &&
+                   ((close && source[close - 1] == '`') || (close + marker.size() < source.size() &&
+                                                            source[close + marker.size()] == '`')))
+                close = source.find(marker, close + marker.size());
+            if (close != source.npos)
+                at = close + marker.size() - 1;
+        } else if (source[at] == '[') {
+            ++depth;
+        } else if (source[at] == ']' && --depth == 0) {
+            break;
+        }
+    }
+    if (at == source.size())
+        return {};
+    ImageToken token{begin, begin + 2, at, at + 1, {}};
+    auto suffix = at + 1;
+    if (suffix < source.size() && source[suffix] == '(') {
+        ++suffix;
+        auto skip_space = [&] {
+            while (suffix < source.size() &&
+                   std::string_view(" \t\r\n").find(source[suffix]) != std::string_view::npos)
+                ++suffix;
+        };
+        skip_space();
+        token.destination = suffix;
+        if (suffix < source.size() && source[suffix] == '<') {
+            token.destination = ++suffix;
+            while (suffix < source.size() && source[suffix] != '>' && source[suffix] != '\n') {
+                if (source[suffix] == '\\' && suffix + 1 < source.size())
+                    ++suffix;
+                ++suffix;
+            }
+            if (suffix == source.size() || source[suffix] != '>')
+                return {};
+            ++suffix;
+        } else {
+            unsigned parentheses = 0;
+            while (suffix < source.size()) {
+                const auto c = source[suffix];
+                if (c == '\\' && suffix + 1 < source.size()) {
+                    suffix += 2;
+                    continue;
+                }
+                if (c == '(')
+                    ++parentheses;
+                else if (c == ')') {
+                    if (!parentheses)
+                        break;
+                    --parentheses;
+                } else if (std::string_view(" \t\r\n").find(c) != std::string_view::npos)
+                    break;
+                ++suffix;
+            }
+        }
+        skip_space();
+        if (suffix < source.size() &&
+            (source[suffix] == '"' || source[suffix] == '\'' || source[suffix] == '(')) {
+            const char close = source[suffix] == '(' ? ')' : source[suffix];
+            ++suffix;
+            while (suffix < source.size() && source[suffix] != close) {
+                if (source[suffix] == '\\' && suffix + 1 < source.size())
+                    ++suffix;
+                ++suffix;
+            }
+            if (suffix == source.size())
+                return {};
+            ++suffix;
+            skip_space();
+        }
+        if (suffix < source.size() && source[suffix] == ')')
+            token.end = suffix + 1;
+        else
+            return {};
+    } else if (suffix < source.size() && source[suffix] == '[') {
+        for (++suffix; suffix < source.size(); ++suffix) {
+            if (source[suffix] == '\\' && suffix + 1 < source.size())
+                ++suffix;
+            else if (source[suffix] == ']') {
+                token.end = suffix + 1;
+                break;
+            } else if (source[suffix] == '[')
+                break;
+        }
+    }
+    return token;
+}
+
 struct Parser {
     std::string_view source;
     MarkdownDocument doc;
@@ -95,6 +204,8 @@ struct Parser {
     bool item_pending{};
     unsigned image_depth{};
     std::string image_text;
+    std::size_t source_cursor{}, image_search_begin{};
+    std::optional<std::size_t> image_first{}, image_last{}, image_destination{};
     std::size_t active{std::numeric_limits<std::size_t>::max()};
 
     void block(BlockKind kind, unsigned level = 0) {
@@ -107,6 +218,10 @@ struct Parser {
         item_pending = false;
         if (image_depth) {
             image_text.append(text);
+            if (begin) {
+                image_first = image_first ? std::min(*image_first, *begin) : *begin;
+                image_last = image_last ? std::max(*image_last, end) : end;
+            }
             return;
         }
         if (active >= doc.blocks.size())
@@ -115,6 +230,19 @@ struct Parser {
         const auto& s = spans.back();
         b.text.append(text);
         if (begin) {
+            if (!b.runs.empty()) {
+                auto& previous = b.runs.back();
+                if ((previous.flags & image) && previous.source_begin &&
+                    *begin >= *previous.source_begin && *begin < previous.source_end) {
+                    // An unresolved suffix can follow a valid shortcut image.
+                    // MD4C's next text callback proves the suffix is ordinary
+                    // text; discard the candidate rather than consuming it.
+                    previous.source_begin.reset();
+                    previous.source_end = 0;
+                    source_cursor = *begin;
+                }
+            }
+            source_cursor = std::max(source_cursor, end);
             if (!b.source_begin)
                 b.source_begin = *begin;
             b.source_end = end;
@@ -122,11 +250,39 @@ struct Parser {
                 spans.back().begin = *begin;
             spans.back().end = end;
         }
-        if (!begin && !b.runs.empty() && !b.runs.back().source_begin &&
+        if (!begin && !(s.flags & image) && !b.runs.empty() && !b.runs.back().source_begin &&
             b.runs.back().flags == s.flags && b.runs.back().target == s.target)
             b.runs.back().text.append(text);
         else
             b.runs.push_back({std::string(text), s.flags, s.target, begin, end});
+    }
+
+    std::optional<ImageToken> image_source() const {
+        std::optional<ImageToken> found;
+        const auto limit = image_first.value_or(image_destination.value_or(image_search_begin));
+        for (auto at = source.find("![", image_search_begin); at != source.npos && at <= limit;
+             at = source.find("![", at + 2)) {
+            std::size_t slashes = 0;
+            for (auto before = at; before && source[before - 1] == '\\'; --before)
+                ++slashes;
+            if (slashes % 2)
+                continue;
+            const auto token = image_token(source, at);
+            if (!token)
+                continue;
+            if (image_first && (*image_first < token->alt_begin || *image_last > token->alt_end))
+                continue;
+            const bool destination_matches =
+                token->destination && image_destination && token->destination == image_destination;
+            if (token->destination && image_destination && !destination_matches)
+                continue;
+            if (!image_first && !destination_matches)
+                continue;
+            if (found)
+                return {};  // Ambiguous nested markup stays protected in Source mode.
+            found = token;
+        }
+        return found;
     }
 };
 
@@ -235,8 +391,19 @@ int enter_span(MD_SPANTYPE kind, void* detail, void* user) {
         case MD_SPAN_IMG:
             s.flags |= image;
             s.target = attribute(static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src);
-            if (p.image_depth++ == 0)
+            if (p.image_depth++ == 0) {
                 p.image_text.clear();
+                p.image_search_begin = p.source_cursor;
+                p.image_first.reset();
+                p.image_last.reset();
+                p.image_destination.reset();
+                const auto& src = static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src;
+                const auto address = reinterpret_cast<std::uintptr_t>(src.text);
+                const auto base = reinterpret_cast<std::uintptr_t>(p.source.data());
+                if (address >= base && address - base <= p.source.size() &&
+                    src.size <= p.source.size() - (address - base))
+                    p.image_destination = address - base;
+            }
             break;
         default:
             break;
@@ -252,7 +419,10 @@ int leave_span(MD_SPANTYPE kind, void*, void* user) {
     auto& p = *static_cast<Parser*>(user);
     if (kind == MD_SPAN_IMG && p.image_depth && --p.image_depth == 0) {
         auto alt = std::move(p.image_text);
-        p.append(alt);
+        if (const auto token = p.image_source())
+            p.append(alt, token->begin, token->end);
+        else
+            p.append(alt);
     }
     if (p.spans.size() > 1) {
         const auto span = p.spans.back();

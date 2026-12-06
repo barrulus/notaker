@@ -16,7 +16,7 @@ The selected mode is highlighted above the page. A window remembers your explici
 
 Formatted editing works in both the main and scratch windows. You can edit prose, headings, lists, inline formatting, link labels and code text. Enter starts a paragraph or continues a list; Enter on an empty list item exits the list. **Ctrl+P** returns to source with the corresponding selection.
 
-Select text within one paragraph, then use **B**, **I**, or **Link** (**Ctrl+B**, **Ctrl+I**, **Ctrl+K**) to format it. An empty link destination removes the link. Images provide **Edit in Source**; they still display normally in read-only preview.
+Select text within one paragraph, then use **B**, **I**, or **Link** (**Ctrl+B**, **Ctrl+I**, **Ctrl+K**) to format it. An empty link destination removes the link. Local images appear directly in Live edit with **Open image**, **Remove** and **Source** actions. Some unusual image syntax retains an **Edit in Source** fallback.
 
 Source and formatted editing share autosave and undo history. The editor supports grouped undo/redo, selection, drag autoscroll, copy/cut/paste, indentation, wrapping, Unicode navigation, bidirectional text and input-method composition.
 
@@ -27,6 +27,8 @@ Choose **Table** in the live toolbar, or press **Ctrl+Alt+I**, to choose the tab
 Regular Markdown tables support direct cell editing in a grid, with a shaded header and a visible active cell. Click or select a cell's text and type normally. **Tab** or **Enter** selects the next cell; **Shift+Tab** selects the previous one. Advancing past the final cell adds a body row. Undo and redo use the same document history as source editing.
 
 Wide tables scroll horizontally with a trackpad or **Shift+wheel**; keyboard navigation reveals the active cell. Long cell contents stay within their table row.
+
+With a cell selected, the **Table** button opens row and column actions: insert, delete, or move a row or column. The header stays at the top and the final column cannot be deleted. New cells are selected ready for typing; each operation is one undo step. **Insert new table…** in the menu opens the size picker. Use Up/Down and Enter to choose an action, or Escape to cancel; the menu scrolls in small windows.
 
 See the [live editor and table grid](screenshots/live-edit.png) and the [table-size picker](screenshots/insert-table.png).
 
@@ -55,6 +57,8 @@ Preview follows heading links within a note and across local notes, including pe
 ## Attachments
 
 Paste an image or file from the clipboard, or drop local files into the note, to import attachments. NoTaker inserts relative Markdown links and leaves the original files unchanged. PNG and JPEG images display in preview.
+
+In Live edit, click an image to select it, **Open image** to open its local file, or **Remove** to remove its reference from the note. Removing an image leaves the attachment file intact and can be undone. **Source** selects its Markdown for editing. Tab and Enter reach these actions from the keyboard. Copying a selected image copies its Markdown reference; paste in Source mode to preserve the image. Remote images are not downloaded automatically.
 
 Imports show progress. Press **Escape** or choose **Cancel import** to stop an import; completed files remain linked and partial copies are removed. Keep the library's directory structure when copying notes and attachments. See [Attachments and relative links](storage.md#attachments-and-relative-links).
 

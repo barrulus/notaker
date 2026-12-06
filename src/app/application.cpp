@@ -331,8 +331,10 @@ struct View {
     std::vector<std::pair<ui::Rect, std::function<void()>>> buttons;
     std::unique_ptr<ui::TextField> prompt;
     std::uint64_t prompt_generation{};
-    enum class Menu { none, scratch_notebooks, sections, pages };
+    enum class Menu { none, scratch_notebooks, sections, pages, table };
     Menu menu{Menu::none};
+    std::shared_ptr<Session> table_menu_session;
+    std::uint64_t table_menu_version{};
     std::size_t menu_index{}, menu_first_button{}, menu_scroll{};
     ui::Rect menu_rect{}, tab_strip{};
     float tab_scroll{}, tab_extent{}, pointer_x{}, pointer_y{};
@@ -1852,6 +1854,30 @@ private:
         v.formatted->edit_source = [this, ptr] {
             select_page_mode(*ptr, View::PageMode::source);
         };
+        v.formatted->tooltip = [ptr](ui::Rect rect, const std::string& label) {
+            ptr->tooltips.emplace_back(rect, label);
+        };
+        v.formatted->draw_image = [this, ptr](ui::Renderer& r, const MarkdownRun& run,
+                                              ui::Rect rect) {
+            r.push_clip(rect);
+            float y = rect.y + 8;
+            image(*ptr, r, run, rect.x + 8, y, std::max(1.F, rect.width - 16),
+                  std::max(1.F, rect.height - 16));
+            r.pop_clip();
+        };
+        v.formatted->open_image = [this, ptr](const std::string& target) {
+            const auto path = image_path(*ptr, target);
+            if (!path) {
+                ptr->status = "Only local image attachments can be opened here.";
+                return;
+            }
+            tool_worker_.post([path = path->string()] {
+                ProcessRequest request;
+                request.argv = {"xdg-open", path};
+                request.timeout = 5s;
+                run_process(request);
+            });
+        };
         if (auto it = v.positions.find(v.session.get()); it != v.positions.end()) {
             v.editor->cursor = std::min(it->second.cursor, v.session->document->size());
             v.editor->anchor = std::min(it->second.anchor, v.session->document->size());
@@ -3077,10 +3103,24 @@ private:
             }
             if (as_code) {
                 auto text = *bytes;
+                if (ptr->preview && ptr->editing_formatted)
+                    ptr->editor->select(ptr->formatted->source_anchor(),
+                                        ptr->formatted->source_cursor());
+                const auto selection = ptr->editor->selection();
+                const auto version = s->document->version();
                 prompt(*ptr, "Code language (cpp, python, …)", "cpp",
-                       [this, ptr, s, text](std::string language) {
-                           if (live(ptr) && ptr->session == s && !s->operation)
+                       [this, ptr, s, text, selection, version](std::string language) {
+                           if (live(ptr) && ptr->session == s && !s->operation) {
+                               if (s->document->version() != version) {
+                                   ptr->status = "The note changed. Paste the code again.";
+                                   return;
+                               }
+                               ptr->editor->select(selection.first, selection.second);
                                ptr->editor->insert(fenced_code(text, language));
+                               if (ptr->preview && ptr->editing_formatted)
+                                   ptr->formatted->select_source(ptr->editor->cursor,
+                                                                 ptr->editor->anchor);
+                           }
                        });
             } else if (ptr->preview && ptr->editing_formatted) {
                 ptr->formatted->insert(*bytes);
@@ -3107,6 +3147,10 @@ private:
         auto note = s->note;
         const auto version = s->document->version();
         const auto body = s->document->text();
+        if (v.preview && v.editing_formatted) {
+            v.formatted->refresh();
+            v.editor->select(v.formatted->source_anchor(), v.formatted->source_cursor());
+        }
         const auto [first, last] = v.editor->selection();
         v.status = "Importing attachment…";
         s->saving = true;
@@ -3194,8 +3238,12 @@ private:
                         s->document->replace(first, last - first, insertion);
                     else
                         s->document->insert(s->document->size(), insertion);
-                    if (live(ptr) && ptr->session == s)
+                    if (live(ptr) && ptr->session == s) {
                         ptr->editor->select(s->document->edit_caret(), s->document->edit_caret());
+                        if (ptr->preview && ptr->editing_formatted)
+                            ptr->formatted->select_source(s->document->edit_caret(),
+                                                          s->document->edit_caret());
+                    }
                     edited(s);
                     save(s, "attachment");
                 } else if (s->dirty() || s->save_again) {
@@ -4801,13 +4849,16 @@ private:
             (ctrl && !e.modifiers.alt && !e.modifiers.super &&
              (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_x || sym == XKB_KEY_X))) {
             const bool formatted = v.preview && v.editing_formatted;
-            auto text = formatted ? v.formatted->editor.selected() : v.editor->selected();
+            auto text = formatted ? v.formatted->selected() : v.editor->selected();
             if (action == "copy_code" && markdown_path(v.session->note.path)) {
                 const auto source = v.session->document->text();
                 if (const auto block = code_fence_at(source, v.editor->cursor))
                     text = fence_text(source, *block);
             }
             if (!text.empty()) {
+                if (formatted && text != v.formatted->editor.selected())
+                    v.status =
+                        "Copied image Markdown. Paste in Source to keep the image reference.";
                 clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}},
                                  seat_.input_serial());
                 if (action != "copy_code" && (sym == XKB_KEY_x || sym == XKB_KEY_X)) {
@@ -5265,6 +5316,11 @@ private:
     }
 
     std::vector<std::string> menu_labels(const View& v) const {
+        if (v.menu == View::Menu::table)
+            return {"Insert row above",    "Insert row below", "Delete row",
+                    "Move row up",         "Move row down",    "Insert column left",
+                    "Insert column right", "Delete column",    "Move column left",
+                    "Move column right",   "Insert new table…"};
         if (v.menu == View::Menu::pages)
             return {"New page", "New subpage", "Make subpage of previous page", "Promote page",
                     "Move page up", "Move page down", "Move to section…", "Move to notebook…"};
@@ -5284,6 +5340,10 @@ private:
     void toggle_menu(View& v, View::Menu menu) {
         v.menu = v.menu == menu ? View::Menu::none : menu;
         v.menu_index = v.menu_scroll = 0;
+        if (v.menu == View::Menu::table) {
+            v.table_menu_session = v.session;
+            v.table_menu_version = v.session->document->version();
+        }
         if (menu == View::Menu::scratch_notebooks) {
             const auto it = std::find(notebooks_.begin(), notebooks_.end(), v.notebook);
             if (it != notebooks_.end())
@@ -5305,7 +5365,30 @@ private:
     }
 
     void activate_menu(View& v, std::size_t index) {
-        if (v.menu == View::Menu::scratch_notebooks && index < notebooks_.size()) {
+        if (v.menu == View::Menu::table) {
+            close_menu(v);
+            if (v.session != v.table_menu_session ||
+                v.session->document->version() != v.table_menu_version) {
+                v.status = "The note changed. Select the table cell again.";
+            } else if (index == 10) {
+                open_table_picker(v);
+            } else {
+                const TableOperation operations[]{
+                    TableOperation::insert_row_above,    TableOperation::insert_row_below,
+                    TableOperation::delete_row,          TableOperation::move_row_up,
+                    TableOperation::move_row_down,       TableOperation::insert_column_left,
+                    TableOperation::insert_column_right, TableOperation::delete_column,
+                    TableOperation::move_column_left,    TableOperation::move_column_right};
+                if (index < std::size(operations)) {
+                    v.formatted->edit_table(operations[index]);
+                    v.status = v.formatted->error;
+                    seat_.update_text_input();
+                    trace_event(
+                        {{"event", "table_action"}, {"action", index}, {"error", v.status}});
+                }
+            }
+            v.table_menu_session.reset();
+        } else if (v.menu == View::Menu::scratch_notebooks && index < notebooks_.size()) {
             const auto book = notebooks_[index];
             close_menu(v);
             select_scratch_book(v, book);
@@ -5398,8 +5481,10 @@ private:
             close_menu(v);
             return;
         }
-        const float top = v.menu == View::Menu::scratch_notebooks ? 88.F
-                        : v.menu == View::Menu::sections ? 162.F : 200.F;
+        const float top = v.menu == View::Menu::table ? std::min(v.editor_rect.y, height - 80)
+                          : v.menu == View::Menu::scratch_notebooks ? 88.F
+                          : v.menu == View::Menu::sections          ? 162.F
+                                                                    : 200.F;
         const float menu_width = std::min(v.menu == View::Menu::pages ? 280.F : 260.F, width - 32);
         const auto labels = menu_labels(v);
         const auto visible = std::min(
@@ -5409,10 +5494,16 @@ private:
             v.menu_scroll = v.menu_index;
         if (v.menu_index >= v.menu_scroll + visible)
             v.menu_scroll = v.menu_index + 1 - visible;
-        v.menu_rect = {16, top, menu_width, 16 + static_cast<float>(visible) * 34};
+        const float left = v.menu == View::Menu::table
+                               ? std::min(v.editor_rect.x + 16, width - menu_width - 16)
+                               : 16;
+        v.menu_rect = {left, top, menu_width, 16 + static_cast<float>(visible) * 34};
         if (auto* frame = ui::AccessibleFrame::current())
             frame->dialog(v.menu == View::Menu::scratch_notebooks ? "Save scratch to notebook"
-                          : v.menu == View::Menu::sections ? "Sections" : "Page actions", v.menu_rect);
+                          : v.menu == View::Menu::sections        ? "Sections"
+                          : v.menu == View::Menu::table           ? "Table actions"
+                                                                  : "Page actions",
+                          v.menu_rect);
         r.draw_shadow(v.menu_rect, ui::Corners::all(9), 8, palette_.background.with_alpha(.8F));
         r.draw_box(v.menu_rect, {.fill = palette_.panel,
                                  .radius = ui::Corners::all(9),
@@ -5482,7 +5573,8 @@ private:
         return (v.session->note.path.parent_path() / decode_uri(target)).lexically_normal();
     }
 
-    void image(View& v, ui::Renderer& r, const MarkdownRun& run, float x, float& y, float width) {
+    void image(View& v, ui::Renderer& r, const MarkdownRun& run, float x, float& y, float width,
+               float maximum_height = 360) {
         auto path = image_path(v, run.target);
         if (!path) {
             r.draw_text("Image: " + run.text + " (external resource)", x, y, 13, palette_.muted,
@@ -5535,9 +5627,9 @@ private:
         }
         float w = std::min(width, static_cast<float>(p.w)),
               h = w * static_cast<float>(p.h) / static_cast<float>(p.w);
-        if (h > 360) {
-            w *= 360 / h;
-            h = 360;
+        if (h > maximum_height) {
+            w *= maximum_height / h;
+            h = maximum_height;
         }
         if (!p.texture) {
             p.texture = std::make_shared<ui::Texture>(p.w, p.h, p.rgba);
@@ -5916,8 +6008,21 @@ private:
         button(v, r, {x, y, 30, 30}, action_label("edit_link", "Edit link"),
                [this, ptr] { formatted_link(*ptr); }, false, Icon::link);
         x += 36;
-        button(v, r, {x, y, 30, 30}, action_label("insert_table", "Insert table"),
-               [this, ptr] { open_table_picker(*ptr); }, false, Icon::table);
+        const bool table = v.formatted && v.formatted->in_table();
+        button(
+            v, r, {x, y, 30, 30},
+            table ? "Table rows and columns" : action_label("insert_table", "Insert table"),
+            [this, ptr] {
+                if (ptr->formatted && ptr->formatted->editor.composing()) {
+                    ptr->status = "Finish composing text before changing a table.";
+                    return;
+                }
+                if (ptr->formatted && ptr->formatted->in_table())
+                    toggle_menu(*ptr, View::Menu::table);
+                else
+                    open_table_picker(*ptr);
+            },
+            v.menu == View::Menu::table, Icon::table);
     }
 
     void formatted_link(View& v) {

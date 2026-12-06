@@ -1,10 +1,13 @@
 #include "formatted_editor.hpp"
-#include "app/task_card.hpp"
 
 #include <algorithm>
 #include <numeric>
 #include <regex>
+#include <tuple>
 #include <xkbcommon/xkbcommon-keysyms.h>
+
+#include "app/task_card.hpp"
+#include "prose_paste.hpp"
 
 namespace notaker {
 namespace {
@@ -171,6 +174,17 @@ FormattedEditor::FormattedEditor(std::shared_ptr<Document> source)
     refresh();
 }
 
+std::size_t FormattedEditor::whitespace_offset(const Mapping& map, std::size_t at) const {
+    auto source = map.source_begin;
+    for (auto visible = map.begin; visible < at && source < map.source_end; ++visible) {
+        if (original_[source] == '\r' && source + 1 < map.source_end &&
+            original_[source + 1] == '\n')
+            ++source;
+        ++source;
+    }
+    return source;
+}
+
 std::size_t FormattedEditor::source_offset(std::size_t at, bool right) const {
     std::optional<std::size_t> edge;
     for (const auto& map : mappings_)
@@ -179,6 +193,8 @@ std::size_t FormattedEditor::source_offset(std::size_t at, bool right) const {
                 edge = map.source_end;
                 continue;
             }
+            if (map.whitespace)
+                return whitespace_offset(map, at);
             if (map.end - map.begin == map.source_end - map.source_begin)
                 return map.source_begin + at - map.begin;
             return at == map.end ? map.source_end : map.source_begin;
@@ -192,13 +208,26 @@ std::size_t FormattedEditor::visible_offset(std::size_t at) const {
         if (at < map.source_begin)
             return map.begin;
         if (at <= map.source_end) {
-            if (!map.editable)
+            if (map.whitespace) {
+                auto visible = map.begin;
+                for (auto source = map.source_begin; source < at; ++source, ++visible)
+                    if (original_[source] == '\r' && source + 1 < map.source_end &&
+                        original_[source + 1] == '\n')
+                        ++source;
+                return visible;
+            }
+            if (!map.editable) {
+                if (at == map.source_end)
+                    for (const auto& cell : cells_)
+                        if (cell.begin == map.end)
+                            return cell.begin;
                 for (const auto& cell : cells_) {
                     if (cell.begin == map.end)
                         return cell.begin;
                     if (cell.end == map.begin)
                         return cell.end;
                 }
+            }
             if (map.end - map.begin == map.source_end - map.source_begin)
                 return map.begin + at - map.source_begin;
             return at == map.source_end ? map.end : map.begin;
@@ -245,6 +274,8 @@ void FormattedEditor::build() {
     visible_.clear();
     mappings_.clear();
     controls_.clear();
+    images_.clear();
+    image_hits_.clear();
     cells_.clear();
     tables_.clear();
     table_rows_.clear();
@@ -311,7 +342,30 @@ void FormattedEditor::build() {
         auto line_begin = line_start == std::string::npos ? 0 : line_start + 1;
         if (block.kind == BlockKind::code)
             line_begin = raw_begin;
-        if (!visible_.empty()) {
+        const auto gap_end = std::max(previous_end, line_begin);
+        const auto gap = std::string_view(original_).substr(previous_end, gap_end - previous_end);
+        const auto minimum_breaks =
+            (previous_kind == BlockKind::list_item && block.kind == BlockKind::list_item) ||
+                    previous_kind == BlockKind::heading || block.kind == BlockKind::heading
+                ? 1
+                : 2;
+        if (gap.find_first_not_of(" \t\r\n") == std::string_view::npos &&
+            (visible_.empty() || std::count(gap.begin(), gap.end(), '\n') >= minimum_breaks)) {
+            // Blank source lines remain editable space. Collapsing them as in
+            // a read-only Markdown view makes text jump up as soon as it is typed.
+            std::string spacing;
+            for (std::size_t i = 0; i < gap.size(); ++i) {
+                if (gap[i] == '\r' && i + 1 < gap.size() && gap[i + 1] == '\n')
+                    ++i;
+                spacing += gap[i];
+            }
+            const bool between_blocks = !visible_.empty();
+            append(spacing, previous_end, gap_end);
+            mappings_.back().whitespace = true;
+            mappings_.back().separator = between_blocks;
+            mappings_.back().previous_heading = previous_kind == BlockKind::heading;
+            mappings_.back().next_heading = block.kind == BlockKind::heading;
+        } else if (!visible_.empty()) {
             const auto separator =
                 (previous_kind == BlockKind::list_item && block.kind == BlockKind::list_item)
                     ? "\n"
@@ -371,8 +425,9 @@ void FormattedEditor::build() {
             table_rows_.push_back({at, table.end, table_row->table, first_cell, cells_.size(),
                                    table_row->header});
         } else if (block.kind == BlockKind::table_row ||
-                   std::any_of(block.runs.begin(), block.runs.end(),
-                               [](const MarkdownRun& run) { return run.flags & image; })) {
+                   std::any_of(block.runs.begin(), block.runs.end(), [](const MarkdownRun& run) {
+                       return (run.flags & image) && !run.source_begin;
+                   })) {
             append(block.kind == BlockKind::table_row ? "[Table — edit in Source]"
                                                       : "[Image — edit in Source]",
                    raw_begin, raw_end, link, false);
@@ -399,6 +454,37 @@ void FormattedEditor::build() {
             for (const auto& run : block.runs) {
                 if (!run.source_begin)
                     continue;
+                if (run.flags & image) {
+                    const auto first = visible_.size();
+                    const auto prefix = first > at ? "\n" : "";
+                    std::string placeholder = std::string(prefix) + "Open image   Remove   Source";
+                    const auto buttons = first + std::string_view(prefix).size();
+                    const auto picture_begin = first + placeholder.size() + 1;
+                    // Reserve a stable image area, so asynchronous decoding never
+                    // moves the caret or changes the source-to-text mapping.
+                    for (int row = 0; row < 8; ++row)
+                        placeholder += "\n ";
+                    const auto picture_end = first + placeholder.size();
+                    placeholder += '\n';
+                    append(placeholder, *run.source_begin, run.source_end, 0, false);
+                    const auto image_index = images_.size();
+                    images_.push_back({picture_begin, picture_end, run});
+                    for (const auto [begin, end, action] :
+                         {std::tuple<std::size_t, std::size_t, unsigned>{0, 10, 0},
+                          {13, 19, 1},
+                          {22, 28, 2}}) {
+                        Control control{buttons + begin,
+                                        buttons + end,
+                                        {},
+                                        action == 0   ? "Open image: " + run.text
+                                        : action == 1 ? "Remove image from note"
+                                                      : "Edit image in Source"};
+                        control.image = image_index;
+                        control.image_action = action;
+                        controls_.push_back(std::move(control));
+                    }
+                    continue;
+                }
                 unsigned flags = run.flags;
                 if (block.kind == BlockKind::heading)
                     flags |= strong | link;
@@ -465,7 +551,8 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
     const auto end = at + count;
     if (count && at == 0 && end == visible_.size() &&
         (parsed_.blocks.size() > 1 || !cells_.empty())) {
-        const auto next = escaped(value);
+        const auto next = formatted_prose_paste(
+            value, original_.find("\r\n") == std::string::npos ? "\n" : "\r\n");
         error.clear();
         source_->break_undo_group();
         publish(next, false);
@@ -489,11 +576,24 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
             verbatim = map.verbatim;
         if (end <= map.begin || at >= map.end)
             continue;
+        if (map.whitespace) {
+            deletions.emplace_back(whitespace_offset(map, std::max(at, map.begin)),
+                                   whitespace_offset(map, std::min(end, map.end)));
+            continue;
+        }
         if (map.separator) {
             deletions.emplace_back(map.source_begin, map.source_end);
             continue;
         }
         if (!map.editable) {
+            const bool image = std::any_of(images_.begin(), images_.end(), [&](const auto& item) {
+                return item.run.source_begin == map.source_begin &&
+                       item.run.source_end == map.source_end;
+            });
+            if (image && (at > map.begin || end < map.end)) {
+                error = "Use Remove to remove an image, or select the complete image.";
+                return {};
+            }
             const auto control = std::find_if(
                 controls_.begin(), controls_.end(),
                 [&](const Control& c) { return c.begin == map.begin && c.end <= map.end; });
@@ -519,8 +619,8 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
     if (!count)
         for (const auto& map : mappings_)
             if ((!map.editable && at >= map.begin && at < map.end && !cell) ||
-                (map.editable && !map.separator && at > map.begin && at < map.end &&
-                 map.end - map.begin != map.source_end - map.source_begin)) {
+                (map.editable && !map.separator && !map.whitespace && at > map.begin &&
+                 at < map.end && map.end - map.begin != map.source_end - map.source_begin)) {
                 error = "Use the task button or Source mode to edit this item.";
                 return {};
             }
@@ -550,17 +650,41 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
         const auto& active = cells_[*cell];
         if (active.source_begin == active.source_end)
             insertion = active.source_begin;
-    } else if (!verbatim && value != "\n" && value.find('\n') != std::string::npos) {
-        std::string multiline;
-        for (std::size_t i = 0; i < inserted.size(); ++i) {
-            if (inserted[i] == '\r' && i + 1 < inserted.size() && inserted[i + 1] == '\n')
-                continue;
-            if (inserted[i] == '\n')
-                multiline += original_.find("\r\n") == std::string::npos ? "  \n" : "  \r\n";
-            else
-                multiline += inserted[i];
+    } else if (!verbatim && value != "\n" && value.find_first_of("\r\n") != std::string::npos) {
+        const auto before = at ? visible_.rfind('\n', at - 1) : std::string::npos;
+        const auto line_begin = before == std::string::npos ? 0 : before + 1;
+        const auto after = visible_.find('\n', end);
+        const auto line_end = after == std::string::npos ? visible_.size() : after;
+        inserted = formatted_prose_paste(
+            value, original_.find("\r\n") == std::string::npos ? "\n" : "\r\n",
+            std::string_view(visible_).substr(line_begin, at - line_begin),
+            std::string_view(visible_).substr(end, line_end - end));
+        // Markdown inline formatting cannot cross a paragraph boundary. Close
+        // and reopen the containing spans while preserving the pasted spacing.
+        std::vector<MarkdownInlineSource> inside;
+        for (const auto& span : parsed_.inline_sources)
+            if (insertion >= span.content_begin && insertion <= span.content_end)
+                inside.push_back(span);
+        std::sort(inside.begin(), inside.end(),
+                  [](const auto& a, const auto& b) { return a.begin < b.begin; });
+        std::string close, open;
+        for (const auto& span : inside) {
+            close = original_.substr(span.content_end, span.end - span.content_end) + close;
+            open += original_.substr(span.begin, span.content_begin - span.begin);
         }
-        inserted = std::move(multiline);
+        if (!inside.empty()) {
+            static const std::regex paragraph(R"(\r?\n(?:[ \t]*\r?\n)+)");
+            std::string split;
+            std::size_t copied = 0;
+            for (std::sregex_iterator it(inserted.begin(), inserted.end(), paragraph), last;
+                 it != last; ++it) {
+                split +=
+                    inserted.substr(copied, it->position() - copied) + close + it->str() + open;
+                copied = it->position() + it->length();
+            }
+            split += inserted.substr(copied);
+            inserted = std::move(split);
+        }
     }
     std::size_t caret_trailing = 0;
     if (!count && !value.empty() && value.find('\n') == std::string::npos)
@@ -568,6 +692,30 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
             if (map.separator && at > map.begin && at < map.end) {
                 const std::string newline =
                     original_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+                if (map.whitespace) {
+                    // Keep both sides of the blank gap. A single remaining
+                    // newline needs Markdown's hard-break spaces to stay visible
+                    // when typing turns the adjacent lines into one paragraph.
+                    auto before = original_.substr(map.source_begin, insertion - map.source_begin);
+                    auto after = original_.substr(insertion, map.source_end - insertion);
+                    auto keep_line_break = [](std::string& spacing) {
+                        if (std::count(spacing.begin(), spacing.end(), '\n') != 1)
+                            return;
+                        auto at = spacing.find('\n');
+                        if (at && spacing[at - 1] == '\r')
+                            --at;
+                        spacing.insert(at, "  ");
+                    };
+                    if (!map.previous_heading)
+                        keep_line_break(before);
+                    if (!map.next_heading)
+                        keep_line_break(after);
+                    deletions.emplace_back(map.source_begin, map.source_end);
+                    insertion = map.source_begin;
+                    caret_trailing = after.size();
+                    inserted = before + inserted + after;
+                    break;
+                }
                 deletions.emplace_back(map.source_begin, map.source_end);
                 insertion = map.source_begin;
                 inserted = newline + newline + inserted + newline + newline;
@@ -680,6 +828,12 @@ void FormattedEditor::select_source(std::size_t cursor, std::size_t anchor) {
     source_->break_undo_group();
     insertion_caret_.reset();
     editor.select(visible_offset(anchor), visible_offset(cursor));
+    if (cursor == anchor && cursor <= original_.size())
+        for (const auto& map : mappings_)
+            if (map.editable && cursor >= map.source_begin && cursor <= map.source_end) {
+                insertion_caret_ = std::pair{editor.cursor, cursor};
+                break;
+            }
 }
 
 std::size_t FormattedEditor::source_cursor() const {
@@ -688,7 +842,32 @@ std::size_t FormattedEditor::source_cursor() const {
                : source_offset(editor.cursor);
 }
 
-std::size_t FormattedEditor::source_anchor() const { return source_offset(editor.anchor); }
+std::size_t FormattedEditor::source_anchor() const {
+    return editor.anchor == editor.cursor ? source_cursor() : source_offset(editor.anchor);
+}
+
+std::string FormattedEditor::selected() const {
+    const auto [begin, end] = editor.selection();
+    auto at = begin;
+    std::string result;
+    for (const auto& map : mappings_) {
+        if (map.editable || map.end <= begin || map.begin >= end)
+            continue;
+        const bool image = std::any_of(images_.begin(), images_.end(), [&](const auto& item) {
+            return item.run.source_begin == map.source_begin &&
+                   item.run.source_end == map.source_end;
+        });
+        if (!image)
+            continue;
+        if (at < map.begin)
+            result += visible_.substr(at, map.begin - at);
+        result += original_.substr(map.source_begin, map.source_end - map.source_begin);
+        at = std::min(end, map.end);
+    }
+    if (at < end)
+        result += visible_.substr(at, end - at);
+    return result;
+}
 
 void FormattedEditor::insert(const std::string& value) {
     refresh();
@@ -788,6 +967,44 @@ std::optional<std::size_t> FormattedEditor::cell_at(std::size_t begin, std::size
         if (begin >= cells_[i].begin && end <= cells_[i].end)
             return i;
     return {};
+}
+
+bool FormattedEditor::in_table() const {
+    const auto [begin, end] = editor.selection();
+    return cell_at(begin, end).has_value();
+}
+
+void FormattedEditor::edit_table(TableOperation operation) {
+    if (version_ != source_->version()) {
+        refresh();
+        error = "The note changed. Select the table cell again.";
+        return;
+    }
+    if (can_edit && !can_edit())
+        return;
+    if (editor.composing()) {
+        error = "Finish composing text before changing the table.";
+        return;
+    }
+    const auto [begin, end] = editor.selection();
+    const auto current = cell_at(begin, end);
+    if (!current) {
+        error = "Select a table cell first.";
+        return;
+    }
+    const auto result = edit_markdown_table(original_, cells_[*current].source_begin, operation);
+    if (!result) {
+        error = result.error;
+        return;
+    }
+    source_->break_undo_group();
+    publish(result.source, false);
+    for (const auto& cell : cells_)
+        if (cell.source_begin == result.selection_begin && cell.source_end == result.selection_end) {
+            editor.select(cell.begin, cell.end);
+            return;
+        }
+    select_source(result.selection_end, result.selection_begin);
 }
 
 bool FormattedEditor::next_cell(bool backwards) {
@@ -1181,7 +1398,29 @@ void FormattedEditor::draw(ui::Renderer& renderer, ui::Rect bounds, const Palett
     layout_tables(renderer, bounds);
     editor.draw(renderer, bounds, palette, [&] { draw_tables(renderer, bounds, palette); });
     hits_.clear();
+    image_hits_.clear();
     renderer.push_clip(bounds);
+    for (std::size_t index = 0; index < images_.size(); ++index) {
+        const auto& image = images_[index];
+        const auto rows = editor.range_rects(image.begin, image.end);
+        if (rows.empty())
+            continue;
+        const ui::Rect rect{bounds.x + 30, rows.front().y, std::max(1.F, bounds.width - 60),
+                            rows.back().bottom() - rows.front().y};
+        if (rect.intersect(bounds).empty())
+            continue;
+        image_hits_.emplace_back(rect.intersect(bounds), index);
+        renderer.draw_box(rect, {.fill = palette.panel, .radius = ui::Corners::all(6)});
+        if (draw_image)
+            draw_image(renderer, image.run, rect);
+        else
+            renderer.draw_text("Image: " + image.run.text, rect.x + 8, rect.y + 8, 13,
+                               palette.muted, rect.width - 16);
+        const auto [begin, end] = editor.selection();
+        if (begin <= image.begin && end >= image.end)
+            renderer.draw_box(
+                rect, {.fill = ui::Color::rgba(0), .border_width = 2, .border = palette.accent});
+    }
     for (std::size_t i = 0; i < controls_.size(); ++i) {
         const auto& control = controls_[i];
         auto rectangles = editor.range_rects(control.begin, control.end);
@@ -1220,6 +1459,17 @@ void FormattedEditor::draw(ui::Renderer& renderer, ui::Rect bounds, const Palett
             rect = rect.intersect(bounds);
             if (rect.empty())
                 continue;
+            if (control.image) {
+                renderer.draw_box({rect.x - 4, rect.y - 2, rect.width + 8, rect.height + 4},
+                                  {.fill = palette.raised, .radius = ui::Corners::all(4),
+                                   .border_width = 1,
+                                   .border = focused_control_ == i ? palette.accent
+                                                                  : palette.muted.with_alpha(.4F)});
+                renderer.draw_text(visible_.substr(control.begin, control.end - control.begin),
+                                   rect.x, rect.y, editor.font_size, palette.text, rect.width + 1);
+            }
+            if (tooltip)
+                tooltip(rect, control.label);
             hits_.emplace_back(rect, i);
             rummage::core::AccessibleNode node;
             node.id = "formatted-control-" + std::to_string(i);
@@ -1277,6 +1527,17 @@ bool FormattedEditor::pointer(const ui::PointerEvent& event) {
                 activate(controls_[index], version_);
                 return true;
             }
+        for (const auto& [rect, index] : image_hits_)
+            if (contains(rect)) {
+                const auto& run = images_[index].run;
+                for (const auto& map : mappings_)
+                    if (!map.editable && map.source_begin == *run.source_begin &&
+                        map.source_end == run.source_end) {
+                        editor.select(map.begin, map.end);
+                        focused_control_.reset();
+                        return true;
+                    }
+            }
     }
     auto adjusted = event;
     if (dragging_cell_ && *dragging_cell_ < cells_.size() &&
@@ -1315,7 +1576,21 @@ void FormattedEditor::activate(const Control& control, std::uint64_t version) {
         error = "Finish composing text before activating this control.";
         return;
     }
-    if (control.task_toggle) {
+    if (control.image && *control.image < images_.size()) {
+        const auto run = images_[*control.image].run;
+        if (control.image_action == 0 && open_image)
+            open_image(run.target);
+        else if (control.image_action == 1 && (!can_edit || can_edit())) {
+            auto next = original_;
+            next.erase(*run.source_begin, run.source_end - *run.source_begin);
+            source_->break_undo_group();
+            publish(next, false);
+            select_source(*run.source_begin, *run.source_begin);
+        } else if (control.image_action == 2 && edit_source) {
+            select_source(run.source_end, *run.source_begin);
+            edit_source();
+        }
+    } else if (control.task_toggle) {
         if (toggle_task && (!can_edit || can_edit()))
             toggle_task(control.task_id);
     } else if (!control.task_id.empty() && edit_task)

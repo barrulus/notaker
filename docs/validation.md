@@ -253,3 +253,17 @@ python3 tests/live_edit_smoke.py --binary build/notaker \
 ```
 
 Screenshots show the [live editor](screenshots/live-edit.png), [dimension picker](screenshots/insert-table.png), and [narrow table layout](screenshots/formatted-tables.png). Tooltips explain controls and disappear while typing. The title-edit button and F2 remain; the duplicate toolbar Rename action is removed.
+
+## Dependable writing — 2026-12-06
+
+The integrated build passes all **25 CTest suites**, the offscreen editor render check, and `tests/dependable_writing_smoke.py` on an isolated software-rendered Umbriel desktop. The new suites cover ordinary writing sessions, paragraph paste, line-ending preservation, heading-adjacent blank lines, list continuation, source/live selection affinity, image source ranges and actions, and table operations with source undo/redo. Table workflow tests include new-cell typing, moved/deleted cell selection, stale source, read-only notes and input-method composition guards.
+
+The rendering checks verify that text typed after repeated Enter or a click in blank space appears at the caret's screen position. Live image checks cover narrow layouts, text below images, pointer removal, source undo and copying the image's Markdown instead of its control labels. The desktop scenario exercises paragraph paste, table menus, adding/moving/deleting columns, local image display, image removal without deleting the file, undo, and source/live round trips. Its screenshots were inspected.
+
+```sh
+python3 tests/dependable_writing_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-dependable-writing
+```
+
+Images use a bounded preview area to keep asynchronous loading from shifting the caret. Unverified image syntax and complex tables retain Source-mode fallback. Image copy/cut uses a Markdown reference; rich image clipboard round trips and image resizing are not implemented. These checks do not replace physical-desktop or human accessibility acceptance.

@@ -15,6 +15,12 @@ The implementation and gap-completion work are present. The design and acceptanc
 
 Completed gap work covers Markdown heading navigation, nested-fence tool editing, attachment-import cancellation, editor hover/autoscroll and portable scratch preferences. Release checks include fault injection, upgrade and relocation from the initial package, real clipboard and drag/drop producers, fractional-scale protocol/buffer checks, stock niri routing, and a fully discovered 10,000-note library with compositor presentation feedback. See the validation record for input-method and screen-reader interoperability and the limits of isolated desktop testing. The formatted editing extension below adds an editable projection; other OS backends remain future work.
 
+## Dependable writing priority — 2026-12-06
+
+The active direction is a dependable native notebook for ordinary files: capture, write, and retrieve notes without surprises. Broad OneNote feature parity is no longer the target. Freeform canvases, handwriting, OCR, PDF annotation and additional task-system features are outside the active writing milestone.
+
+The first writing pass preserves blank-line/caret positions, multiline paste and formatting across pasted paragraphs, and source/live link affinity. Regular tables expose row/column insertion, deletion and movement with source undo and stable cell selection. Verified image syntax renders local images in Live edit with open/remove/source actions, while surrounding prose stays editable. The new writing, table and image workflows supplement the existing unit tests with pointer/render checks and an isolated desktop scenario; see the validation record.
+
 ## Formatted editing extension — 2026-12-06
 
 Source mode remains authoritative. An opt-in formatted text editor maps rendered prose, headings, lists, inline styles, Markdown links and code text back to source ranges and uses the source document's undo/save history. Task fences render as buttons in both preview and formatted editing, opening the existing guarded task modal. Ordinary checklist controls update only their source marker. Regular Markdown tables support cell editing, keyboard navigation and row insertion; images and unsupported table structures retain explicit source-edit controls and normal rendering in preview.
@@ -25,7 +31,7 @@ Acceptance includes exact preservation of unrelated Markdown and unknown task fi
 
 Notebook folders now expose sections, manually ordered pages and collapsible subpages. Parent relationships use stable note IDs in existing metadata sidecars; section membership follows the file's folder. Explicit notebook/section creation writes small hidden markers so empty folders survive Git. Notebook tab order is portable content metadata, with legacy window-state order read as a fallback.
 
-The interface supports creating sections and subpages, promoting/nesting pages, moving siblings, and moving whole page subtrees between sections/notebooks. Missing parents and externally introduced cycles remain visible in the tree. Reorganisation preserves note text; subtree moves retain relative links through the existing recoverable move transaction. No cloud service or built-in Git transport is introduced. Freeform canvases, image manipulation and PDF annotation remain later milestones.
+The interface supports creating sections and subpages, promoting/nesting pages, moving siblings, and moving whole page subtrees between sections/notebooks. Missing parents and externally introduced cycles remain visible in the tree. Reorganisation preserves note text; subtree moves retain relative links through the existing recoverable move transaction. No cloud service or built-in Git transport is introduced. Freeform canvases, image manipulation and PDF annotation remain outside the active roadmap.
 
 ## Task prototype extension — 2026-12-04
 

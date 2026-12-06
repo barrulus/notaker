@@ -79,6 +79,70 @@ int main() {
         e.key(key(XKB_KEY_Return));
         e.insert("Second");
         require(source->text() == "First\n\nSecond", "Enter starts an editable paragraph");
+        for (const std::string newline : {"\n", "\r\n"}) {
+            source->reset("First" + newline);
+            e.refresh();
+            e.select_source(5, 5);
+            for (int i = 0; i < 3; ++i)
+                e.key(key(XKB_KEY_Return));
+            const auto before_typing = e.editor.document->text();
+            const auto caret = e.editor.cursor;
+            const auto source_caret = e.source_cursor();
+            const auto source_before = source->text();
+            e.key({.text = "S"});
+            auto expected = before_typing;
+            expected.insert(caret, "S");
+            require(e.editor.document->text() == expected && e.editor.cursor == caret + 1,
+                    "Typing after repeated Enter keeps the text on the caret's blank line");
+            require(source->text() == source_before.substr(0, source_caret) + "S" +
+                                          source_before.substr(source_caret),
+                    "Repeated Enter typing inserts at the matching source offset");
+            e.key({.text = "econd"});
+            e.key(key(XKB_KEY_z, true));
+            require(source->text() == source_before && e.editor.document->text() == before_typing,
+                    "Undo restores all blank lines before typing");
+            e.key(key(XKB_KEY_z, true, true));
+            FormattedEditor reopened(source);
+            require(reopened.editor.document->text() == e.editor.document->text(),
+                    "Reopening Live edit preserves blank-line spacing");
+
+            const auto gap = newline + newline + newline + newline + newline + newline;
+            source->reset("First" + gap + "Last");
+            e.refresh();
+            require(e.editor.document->text() == "First\n\n\n\n\n\nLast",
+                    "Existing blank lines remain visible between paragraphs");
+            e.select_source(5 + newline.size() * 3, 5 + newline.size() * 3);
+            require(e.editor.cursor == 8 && e.source_cursor() == 5 + newline.size() * 3,
+                    "Source selection maps to the corresponding blank line");
+            e.key({.input_edit = ui::TextInputEdit{.commit = std::string("日本")}});
+            require(e.editor.document->text() == "First\n\n\n日本\n\n\nLast",
+                    "Composition inserts into a blank line without collapsing either gap");
+            e.key(key(XKB_KEY_z, true));
+            require(source->text() == "First" + gap + "Last",
+                    "Undo restores exact blank-line bytes");
+            e.editor.select(8, 8);
+            e.key(key(XKB_KEY_BackSpace));
+            require(source->text() == "First" + gap.substr(newline.size()) + "Last" &&
+                        e.editor.document->text() == "First\n\n\n\n\nLast",
+                    "Backspace removes only the selected blank line");
+
+            source->reset(gap);
+            e.refresh();
+            e.select_source(source->size(), source->size());
+            e.key({.text = "First"});
+            require(
+                source->text() == gap + "First" && e.editor.document->text() == "\n\n\n\n\n\nFirst",
+                "Typing into a blank note retains leading blank lines");
+            for (std::size_t line = 1; line < 6; ++line) {
+                source->reset("First" + gap + "Last");
+                e.refresh();
+                e.editor.select(5 + line, 5 + line);
+                e.key({.text = "Middle"});
+                require(e.editor.document->text() == "First" + std::string(line, '\n') + "Middle" +
+                                                         std::string(6 - line, '\n') + "Last",
+                        "Typing on any blank line preserves its row and both neighbours");
+            }
+        }
         source->reset("Before ");
         e.refresh();
         e.editor.select(e.editor.document->size(), e.editor.document->size());
@@ -456,10 +520,7 @@ int main() {
                 e.editor.select(at, at);
                 e.insert("Z");
                 auto expected = view;
-                expected.insert(
-                    at, at > 0 && at < view.size() && view[at - 1] == '\n' && view[at] == '\n'
-                            ? "\nZ\n"
-                            : "Z");
+                expected.insert(at, "Z");
                 if (e.editor.document->text() != expected)
                     throw std::runtime_error("Boundary insertion in " + fixture + " at " +
                                              std::to_string(at) + " produced " +
