@@ -8,16 +8,21 @@ These are the default bindings. Open **Settings → Keys** (F1) to change them. 
 | --- | --- |
 | New entry in the selected notebook | Ctrl+N |
 | New notebook | Ctrl+Shift+N |
+| New section / choose section | Ctrl+Alt+S / Ctrl+Alt+O |
+| New subpage beneath the selected page | Ctrl+Shift+Enter |
+| Page actions | Ctrl+Alt+P |
 | New standalone source file | Ctrl+Alt+N |
 | Next/previous notebook | Ctrl+Tab / Ctrl+Shift+Tab |
 | Save a revision checkpoint | Ctrl+S |
 | Open scratch | Ctrl+J |
 | New embedded task | Ctrl+Alt+T, or `::task` then Space |
 | Task list / calendar | Ctrl+Shift+T / Ctrl+Shift+D |
-| Source/Markdown preview | Ctrl+P |
-| Edit formatted / read-only preview | Ctrl+Shift+P |
+| Source / last rendered mode | Ctrl+P |
+| Live edit / Read | Ctrl+Shift+P |
 | Bold / italic selected formatted text | Ctrl+B / Ctrl+I |
 | Add, edit or remove a selected text link | Ctrl+K |
+| Next/previous formatted table cell | Tab / Shift+Tab |
+| Insert table with chosen dimensions | Ctrl+Alt+I |
 | Search all notes / find in current note | Ctrl+F / Ctrl+Shift+F |
 | Replace all in current note | Ctrl+Shift+H |
 | Close window / quit application | Ctrl+W / Ctrl+Q |

@@ -46,7 +46,7 @@
             ctest --output-on-failure
             runHook postCheck
           '';
-          meta = { description = "Native notebook and journal"; mainProgram = "notaker"; platforms = pkgs.lib.platforms.linux; };
+          meta = { license = pkgs.lib.licenses.mit; description = "Native notebook and journal"; mainProgram = "notaker"; platforms = pkgs.lib.platforms.linux; };
         };
         minimal = default;
       });

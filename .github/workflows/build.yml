@@ -1,0 +1,97 @@
+name: Build packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix:
+    name: NixOS / Cachix (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Configure Cachix
+        if: vars.CACHIX_CACHE != ''
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: ${{ vars.CACHIX_CACHE }}
+          authToken: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && secrets.CACHIX_AUTH_TOKEN || '' }}
+          skipPush: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') || secrets.CACHIX_AUTH_TOKEN == '' }}
+      - name: Cachix setup reminder
+        if: vars.CACHIX_CACHE == ''
+        run: echo '::notice::Set CACHIX_CACHE and CACHIX_AUTH_TOKEN to enable Cachix publishing. The Nix build and artifact still run.'
+      - name: Build and test
+        run: nix build --print-build-logs
+      - name: Export Nix binary closure
+        shell: bash
+        run: |
+          mkdir -p dist
+          ./result/bin/notaker --version
+          mapfile -t closure < <(nix-store --query --requisites ./result)
+          nix-store --export "${closure[@]}" | zstd -T0 -o dist/notaker-x86_64-linux.nar.zst
+          readlink -f result > dist/store-path.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notaker-nixos-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  linux:
+    name: ${{ matrix.name }} (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 45
+            id: fedora-45
+            image: fedora:45
+          - name: Ubuntu 26.04 LTS
+            id: ubuntu-26.04
+            image: ubuntu:26.04
+          - name: Arch Linux
+            id: arch
+            image: archlinux:base-devel
+          - name: Debian 13
+            id: debian-13
+            image: debian:trixie-slim
+          - name: openSUSE Tumbleweed
+            id: opensuse-tumbleweed
+            image: opensuse/tumbleweed:latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test and package
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$GITHUB_WORKSPACE/dist:/out" \
+            "$BUILD_IMAGE" bash /src/ci/build-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notaker-${{ matrix.id }}-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

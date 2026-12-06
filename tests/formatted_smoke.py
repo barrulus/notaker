@@ -39,7 +39,7 @@ def run(args):
             s.launch([args.binary.resolve(), "--library", s.library], "app")
             s.focus("notaker")
             wait_for("loaded note", lambda: any(e.get("event") == "document_loaded" for e in events(trace)))
-            s.key("p", ctrl=True)
+            s.click("notaker", 388, 216)
             wait_for("preview", lambda: any(e.get("event") == "preview_ready" for e in events(trace)))
             s.screenshot("01-task-button-preview")
             s.click("notaker", 400, 385)

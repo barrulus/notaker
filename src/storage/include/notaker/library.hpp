@@ -14,6 +14,10 @@
 namespace notaker {
 struct Note {
     std::string id, title, kind, notebook, created, modified;
+    // Sections are notebook-relative directories. Parent IDs and sibling order are
+    // portable content metadata; Journal remains a chronological, flat collection.
+    std::string section, parent_id;
+    std::int64_t order{};
     std::filesystem::path path;  // absolute
     std::string body;
     // Save guards and preserved front matter; applications should not modify these.
@@ -60,6 +64,10 @@ public:
 
     [[nodiscard]] std::vector<std::string> notebooks() const;  // includes Journal
     void create_notebook(const std::string& name);
+    [[nodiscard]] std::vector<std::string> notebook_order() const;
+    void set_notebook_order(const std::vector<std::string>& order);
+    [[nodiscard]] std::vector<std::string> sections(const std::string& notebook) const;
+    void create_section(const std::string& notebook, const std::string& section);
     // Loads lock individually, allowing saves between files. The returned collection
     // is not a transaction snapshot; callers must discard it after concurrent writes.
     // Concurrent filesystem removals may throw and should trigger a discovery retry.
@@ -67,9 +75,11 @@ public:
                                                std::stop_token stop = {});
     [[nodiscard]] Note load(const std::filesystem::path& path);
     [[nodiscard]] Note create_note(const std::string& notebook, const std::string& title,
-                                   const std::string& body = {});
+                                   const std::string& body = {}, const std::string& section = {},
+                                   const std::string& parent_id = {});
     [[nodiscard]] Note create_source(const std::string& notebook, const std::string& filename,
-                                     const std::string& body = {});
+                                     const std::string& body = {}, const std::string& section = {});
+    void set_page_hierarchy(Note& note, const std::string& parent_id, std::int64_t order);
     void save(Note& note, const std::string& body, const std::string& reason = "autosave");
     [[nodiscard]] std::vector<Revision> history(const Note& note) const;
     void checkpoint(const Note& note, const std::string& reason = "save");
@@ -82,7 +92,8 @@ public:
     [[nodiscard]] std::string revision_body(const Note& note, const Revision& revision) const;
     void restore(Note& note, const Revision& revision);
     void rename(Note& note, const std::string& title);
-    void move(Note& note, const std::string& notebook);
+    // Moves the complete subtree and rewrites incoming/outgoing local links.
+    void move(Note& note, const std::string& notebook, const std::string& section = {});
     [[nodiscard]] std::filesystem::path trash(const Note& note);
     // Returned path is percent-encoded, relative to the note, ready for Markdown links.
     [[nodiscard]] std::string import_attachment(const Note& note, const std::filesystem::path& file,
@@ -112,6 +123,8 @@ private:
     void ensure_metadata();
     void verify_writer_lock() const;
     bool disk_matches(const Note& note);
+    void validate_parent(const Note& note, const std::string& parent_id);
+    [[nodiscard]] std::int64_t next_page_order(const Note& note);
     std::string serialize(const Note& note, const std::string& body) const;
     void snapshot(const Note& note, const std::string& bytes, const std::string& reason);
     void prune_history(const Note& note);

@@ -23,7 +23,7 @@ From a local build, with a specific library:
 3. Use **Edit title** (**F2**) to change the title. Enter accepts and Escape cancels.
 4. Choose **New** to start another entry in the selected notebook.
 
-Changing **Save to** on an existing capture saves and moves that entry, preserving its identity and relative links. Source, Markdown preview and formatted editing work in scratch too; use **Ctrl+P** and **Ctrl+Shift+P** as in the main window.
+Changing **Save to** on an existing capture saves and moves that entry, preserving its identity and relative links. Scratch opens Markdown notes in **Live edit**, with the same **Live edit / Read / Source** controls as the main window. Use **Ctrl+P** and **Ctrl+Shift+P** to switch modes, or **Ctrl+Alt+I** to choose dimensions for a new table.
 
 Closing flushes pending edits. Reopening resumes the last scratch entry, including after moving the complete library. Save errors keep the window open and visible, and conflicts preserve local content in recovery files. See [Storage and recovery](storage.md).
 

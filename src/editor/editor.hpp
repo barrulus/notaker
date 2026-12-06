@@ -36,6 +36,20 @@ struct EditorFormat {
     unsigned flags{};
 };
 
+// Rendered projections can reserve measured horizontal space without inserting
+// padding characters into their editable content.
+struct EditorSpacer {
+    std::size_t begin{}, end{};
+    float width{};
+    bool operator==(const EditorSpacer&) const = default;
+};
+
+struct EditorUnwrappedLine {
+    std::size_t begin{}, end{};
+    float offset{};
+    bool operator==(const EditorUnwrappedLine&) const = default;
+};
+
 class Editor {
 public:
     explicit Editor(std::shared_ptr<Document> document);
@@ -54,12 +68,15 @@ public:
     std::function<std::optional<std::size_t>(bool)> undo_text;
     bool formatted{};
     std::vector<EditorFormat> formats;
+    std::vector<EditorSpacer> spacers;
+    std::vector<EditorUnwrappedLine> unwrapped_lines;
     std::size_t cursor{}, anchor{};
     float font_size{16}, scroll{};
     bool focused{true};
     std::string language{"markdown"};
     std::vector<Diagnostic> diagnostics;
-    void draw(ui::Renderer&, ui::Rect, const Palette&);
+    void draw(ui::Renderer&, ui::Rect, const Palette&,
+              const std::function<void()>& before_text = {});
     bool key(const ui::KeyEvent&);
     bool pointer(const ui::PointerEvent&);
 
@@ -100,6 +117,7 @@ private:
         std::vector<Stop> stops;
         std::vector<Segment> segments;
         float indent{};
+        bool unwrapped{};
     };
 
     std::vector<Row> rows_;

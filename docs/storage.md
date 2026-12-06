@@ -11,8 +11,10 @@ Notes/
   README.md
   Journal/YYYY/MM/<timestamp>-<id-prefix>.md
   Notebooks/<notebook>/<title>.md
+  Notebooks/<notebook>/<section>/<title>.md
   attachments/<uuid>/<original-name>
   .notaker/library.json
+  .notaker/notebooks.json
   .notaker/metadata/<document-id>.json
   .notaker/history/<document-id>/
   .notaker/recovery/
@@ -23,6 +25,12 @@ Notes/
 ```
 
 Journal is a reserved notebook name. Other notebooks are non-hidden folders immediately below `Notebooks`; notes can also be discovered in their subdirectories. New journal entries use UTC-based paths. The interface displays timestamps in the local timezone; changing a title does not change its file path or identity.
+
+Notebook subdirectories are sections. The notebook root appears as **Unfiled pages**; nested folder names are shown relative to the notebook. Explicit creation writes a hidden `.notaker-section.json` marker so an empty section survives Git. Explicit notebook creation similarly writes `.notaker-notebook.json`. Discovery of existing folders does not add markers.
+
+Page hierarchy is separate from folder hierarchy: optional `parent_id` and `order` fields in each document's metadata sidecar define its parent and sibling order. The default is no parent and order 0. Parents must belong to the same notebook and section; application changes reject cycles. Missing or invalid relationships from external edits remain visible as roots in the page list. Journal keeps chronological ordering. Nesting and reordering change metadata, not note bodies or file paths. Moving a parent between sections or notebooks moves its descendants and updates links in the same recoverable move transaction. A parent with subpages must have them promoted before it can move into Journal.
+
+`.notaker/notebooks.json` stores `{"version": 1, "order": ["Journal", "Projects"]}` after explicit tab reordering. Existing `ui.json` notebook order is read as a fallback until the portable file exists; simply opening a library does not migrate or rewrite it.
 
 New Markdown notes contain YAML front matter with string fields `id`, `title`, `kind`, `created`, and `modified`. `kind` is `journal` or `note`. IDs are UUIDs; timestamps use UTC ISO 8601 with millisecond precision. Values written by NoTaker are JSON-quoted strings, which are valid YAML scalars. Unknown front matter fields are preserved. Existing notes without NoTaker metadata are adopted using sidecars; their content is not rewritten merely by opening them. Front matter is not added to source code.
 
@@ -73,13 +81,13 @@ Trash moves a note into `.notaker/trash/<document-id>-<uuid>/` with a JSON manif
 
 ## Settings and backup boundaries
 
-`ui.json` records light/dark preference, window sizes, dragged notebook order (`notebook_order`), and the last scratch entry path, relative to the library root. The app accepts older absolute scratch preferences and resolves their Journal- or Notebooks-relative suffix after a library move; the next settings write stores the relative form. Moving the complete library preserves scratch identity, note links, attachment bytes and revision history. Cancelling an import into a new draft can leave an empty journal entry, but never inserts links to incomplete files. `theme.json` contains named user colour sets, the selected set, and per-set background opacity. The app accepts older flat colour overrides and imports them as a Custom set; the next explicit theme save writes the named format. Colour and opacity previews do not modify saved settings; Save commits them, while Cancel discards them. Custom sets can be explicitly deleted. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
+`ui.json` records light/dark preference, window sizes, and the last scratch entry path, relative to the library root. The app accepts older absolute scratch preferences and resolves their Journal- or Notebooks-relative suffix after a library move; the next settings write stores the relative form. Moving the complete library preserves scratch identity, note links, attachment bytes and revision history. Cancelling an import into a new draft can leave an empty journal entry, but never inserts links to incomplete files. `theme.json` contains named user colour sets, the selected set, and per-set background opacity. The app accepts older flat colour overrides and imports them as a Custom set; the next explicit theme save writes the named format. Colour and opacity previews do not modify saved settings; Save commits them, while Cancel discards them. Custom sets can be explicitly deleted. These are readable application settings; neither stores note bodies. The app IDs `notaker` and `notaker-scratch` are independent of document storage and remain stable for compositor rules.
 
 Do not back up only visible `.md` files if history, source-file identity, attachments, or recovery matter. A normal complete folder backup is sufficient. Built-in cloud synchronization, encryption, and multi-writer merging are outside the current implementation.
 
 ## Git repositories
 
-A library can be committed, cloned, and checked out with ordinary Git commands. Native history remains the snapshot files described above; NoTaker does not create Git commits, run checkout/merge commands, or modify `.git`. Git is optional at runtime. Commit the notes, attachments, `.notaker/library.json`, `.notaker/metadata`, and `.notaker/history` together to retain identities and native history after cloning. Git does not preserve empty notebook directories.
+A library can be committed, cloned, and checked out with ordinary Git commands. Native history remains the snapshot files described above; NoTaker does not create Git commits, run checkout/merge commands, or modify `.git`. Git is optional at runtime. Commit the notes, attachments, `.notaker/library.json`, `.notaker/metadata`, and `.notaker/history` together to retain identities and native history after cloning. Commit `.notaker/notebooks.json` and the hidden notebook/section markers too; these preserve tab order and explicitly created empty folders.
 
 On first opening a library with this version, NoTaker creates these support files **only if absent**:
 

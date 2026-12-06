@@ -331,6 +331,49 @@ void notebook_name(const std::string& name) {
             throw std::invalid_argument("Notebook name contains a control character");
 }
 
+void section_name(const std::string& notebook, const std::string& section) {
+    notebook_name(notebook);
+    if (section.empty())
+        return;
+    if (notebook == "Journal")
+        throw std::invalid_argument("Journal does not have sections");
+    const fs::path path(section);
+    if (path.is_absolute() || path.generic_string() != section || section.back() == '/')
+        throw std::invalid_argument("Section must be a relative folder path");
+    for (const auto& part : path)
+        notebook_name(part.string());
+}
+
+std::int64_t page_order(const Json& metadata) {
+    const auto found = metadata.find("order");
+    if (found == metadata.end())
+        return 0;
+    if (!found->is_number_integer() ||
+        (found->is_number_unsigned() &&
+         found->get<std::uint64_t>() >
+             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+        throw std::runtime_error("Invalid page ordering value");
+    return found->get<std::int64_t>();
+}
+
+Json note_metadata(const Note& note, const fs::path& root, const fs::path& meta_path) {
+    Json data = fs::exists(meta_path) ? Json::parse(read_file(meta_path)) : Json::object();
+    data["id"] = note.id;
+    data["title"] = note.title;
+    data["kind"] = note.kind;
+    data["created"] = note.created;
+    data["modified"] = note.modified;
+    data["path"] = note.path.lexically_relative(root).generic_string();
+    data["managed_front_matter"] = note.managed_front_matter;
+    // Do not add defaults while adopting an older library. Existing optional
+    // fields (and unknown extension fields) retain their representation.
+    if (!note.parent_id.empty() || data.contains("parent_id"))
+        data["parent_id"] = note.parent_id;
+    if (note.order != 0 || data.contains("order"))
+        data["order"] = note.order;
+    return data;
+}
+
 std::string url_path(const fs::path& path) {
     const auto raw = path.generic_string();
     std::ostringstream out;
@@ -370,7 +413,7 @@ std::string decode_url_path(std::string_view value) {
 }
 
 std::string relocate_links(const Note& note, const fs::path& destination,
-                           const fs::path& moved_source, const fs::path& moved_destination) {
+                           const std::map<fs::path, fs::path>& moves) {
     if (note.path.extension() != ".md" && note.path.extension() != ".markdown")
         return note.body;
 
@@ -382,11 +425,10 @@ std::string relocate_links(const Note& note, const fs::path& destination,
     struct Context {
         const Note& note;
         const fs::path& destination;
-        const fs::path& moved_source;
-        const fs::path& moved_destination;
+        const std::map<fs::path, fs::path>& moves;
         std::map<std::size_t, Replacement> replacements;
         std::string error;
-    } context{note, destination, moved_source, moved_destination, {}, {}};
+    } context{note, destination, moves, {}, {}};
 
     MD_PARSER parser{};
     parser.flags = MD_DIALECT_GITHUB;
@@ -406,10 +448,11 @@ std::string relocate_links(const Note& note, const fs::path& destination,
         const auto tail = url.find_first_of("?#");
         const auto raw_path = url.substr(0, tail);
         auto target = (c.note.path.parent_path() / decode_url_path(raw_path)).lexically_normal();
-        if (c.note.path == c.destination && target != c.moved_source)
+        const auto moved = c.moves.find(target);
+        if (c.note.path == c.destination && moved == c.moves.end())
             return 0;
-        if (target == c.moved_source)
-            target = c.moved_destination;
+        if (moved != c.moves.end())
+            target = moved->second;
         const auto replacement = url_path(target.lexically_relative(c.destination.parent_path())) +
                                  (tail == std::string::npos ? "" : url.substr(tail));
         if (replacement == url)
@@ -442,6 +485,11 @@ std::string relocate_links(const Note& note, const fs::path& destination,
     for (auto it = context.replacements.rbegin(); it != context.replacements.rend(); ++it)
         result.replace(it->second.offset, it->second.length, it->second.value);
     return result;
+}
+
+std::string relocate_links(const Note& note, const fs::path& destination,
+                           const fs::path& moved_source, const fs::path& moved_destination) {
+    return relocate_links(note, destination, {{moved_source, moved_destination}});
 }
 
 bool is_note(const fs::path& path) {
@@ -609,7 +657,85 @@ void Library::create_notebook(const std::string& name) {
     if (name == "Journal")
         return;
     durable_directories(checked(root_ / "Notebooks" / name));
+    const auto marker = checked(root_ / "Notebooks" / name / ".notaker-notebook.json");
+    if (!fs::exists(marker))
+        atomic_write(marker, "{\"version\": 1}\n", true);
     sync_directory(root_ / "Notebooks");
+}
+
+std::vector<std::string> Library::notebook_order() const {
+    std::lock_guard lock(mutex_);
+    const auto path = checked(state_ / "notebooks.json");
+    const auto legacy = checked(state_ / "ui.json");
+    if (!fs::exists(path) && !fs::exists(legacy))
+        return {};
+    const auto data = Json::parse(read_file(fs::exists(path) ? path : legacy));
+    if (fs::exists(path) && data.value("version", 0) != 1)
+        throw std::runtime_error("Unsupported notebook order format");
+    const auto key = fs::exists(path) ? "order" : "notebook_order";
+    std::vector<std::string> result;
+    for (const auto& item : data.value(key, Json::array())) {
+        const auto name = item.get<std::string>();
+        notebook_name(name);
+        if (std::find(result.begin(), result.end(), name) == result.end())
+            result.push_back(name);
+    }
+    return result;
+}
+
+void Library::set_notebook_order(const std::vector<std::string>& order) {
+    std::lock_guard lock(mutex_);
+    verify_writer_lock();
+    std::set<std::string> seen;
+    for (const auto& name : order) {
+        notebook_name(name);
+        if (!seen.insert(name).second)
+            throw std::invalid_argument("Duplicate notebook in ordering");
+    }
+    const auto path = checked(state_ / "notebooks.json");
+    Json data = fs::exists(path) ? Json::parse(read_file(path)) : Json{{"version", 1}};
+    if (data.value("version", 0) != 1)
+        throw std::runtime_error("Unsupported notebook order format");
+    data["order"] = order;
+    if (!fs::exists(path) || Json::parse(read_file(path)) != data)
+        atomic_write(path, data.dump(2) + '\n');
+}
+
+std::vector<std::string> Library::sections(const std::string& notebook) const {
+    std::lock_guard lock(mutex_);
+    notebook_name(notebook);
+    std::vector<std::string> result{std::string{}};
+    if (notebook == "Journal")
+        return result;
+    const auto base = checked(root_ / "Notebooks" / notebook);
+    if (!fs::exists(base))
+        return result;
+    for (auto iter = fs::recursive_directory_iterator(base);
+         iter != fs::recursive_directory_iterator{}; ++iter) {
+        if (iter->is_symlink() || iter->path().filename().string().starts_with('.')) {
+            if (iter->is_directory())
+                iter.disable_recursion_pending();
+            continue;
+        }
+        if (iter->is_directory())
+            result.push_back(iter->path().lexically_relative(base).generic_string());
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+void Library::create_section(const std::string& notebook, const std::string& section) {
+    std::lock_guard lock(mutex_);
+    verify_writer_lock();
+    section_name(notebook, section);
+    create_notebook(notebook);
+    if (section.empty())
+        return;
+    const auto dir = checked(root_ / "Notebooks" / notebook / section);
+    durable_directories(dir);
+    const auto marker = checked(dir / ".notaker-section.json");
+    if (!fs::exists(marker))
+        atomic_write(marker, "{\"version\": 1}\n", true);
 }
 
 void Library::ensure_metadata() {
@@ -636,6 +762,14 @@ void Library::ensure_metadata() {
 bool Library::disk_matches(const Note& note) {
     ensure_metadata();
     const auto known = path_ids_.find(note.path.lexically_relative(root_).generic_string());
+    const auto meta_path = checked(state_ / "metadata" / (note.id + ".json"));
+    if (fs::exists(meta_path)) {
+        const auto meta = Json::parse(read_file(meta_path));
+        if (meta.value("parent_id", "") != note.parent_id ||
+            page_order(meta) != note.order)
+            return false;
+    } else if (!note.parent_id.empty() || note.order != 0)
+        return false;
     return (known == path_ids_.end() || known->second == note.id) && fs::exists(note.path) &&
            read_file(note.path) == note.disk_content;
 }
@@ -652,14 +786,8 @@ void Library::metadata(const Note& note) {
     if (!valid_id(note.id))
         throw std::invalid_argument("Invalid document identity");
     const auto relative = checked(note.path).lexically_relative(root_).generic_string();
-    Json data{{"id", note.id},
-              {"title", note.title},
-              {"kind", note.kind},
-              {"created", note.created},
-              {"modified", note.modified},
-              {"path", relative},
-              {"managed_front_matter", note.managed_front_matter}};
     const auto meta_path = checked(state_ / "metadata" / (note.id + ".json"));
+    const auto data = note_metadata(note, root_, meta_path);
     const auto encoded = data.dump(2) + '\n';
     // Git may convert JSON line endings. Equivalent sidecars need no rewrite.
     if (!fs::exists(meta_path) || Json::parse(read_file(meta_path)) != data)
@@ -678,6 +806,11 @@ Note Library::load(const fs::path& input) {
     if (it == relative.end() || (*it != "Journal" && *it != "Notebooks"))
         throw std::invalid_argument("Notes must live in Journal or Notebooks");
     note.notebook = *it == "Journal" ? "Journal" : (++it != relative.end() ? it->string() : "");
+    if (note.notebook != "Journal") {
+        const auto section = note.path.parent_path().lexically_relative(root_ / "Notebooks" /
+                                                                        note.notebook);
+        note.section = section == "." ? "" : section.generic_string();
+    }
     note.kind = note.notebook == "Journal" ? "journal" : "note";
     note.disk_content = read_file(note.path);
     if (!Document::valid_utf8(note.disk_content) ||
@@ -717,6 +850,10 @@ Note Library::load(const fs::path& input) {
         if (note.modified.empty())
             note.modified = meta.value("modified", "");
         note.managed_front_matter = meta.value("managed_front_matter", false);
+        note.parent_id = meta.value("parent_id", "");
+        note.order = page_order(meta);
+        if (!note.parent_id.empty() && !valid_id(note.parent_id))
+            throw std::runtime_error("Invalid parent page identity");
     }
     if (note.managed_front_matter) {
         std::istringstream header(note.front_matter);
@@ -828,15 +965,21 @@ std::string Library::serialize(const Note& note, const std::string& body) const 
 }
 
 Note Library::create_note(const std::string& notebook, const std::string& title,
-                          const std::string& body) {
+                          const std::string& body, const std::string& section,
+                          const std::string& parent_id) {
     std::lock_guard lock(mutex_);
-    create_notebook(notebook);
+    section_name(notebook, section);
     if (!Document::valid_utf8(body) || body.find('\0') != std::string::npos)
         throw std::invalid_argument("Note body must be UTF-8 text without NUL bytes");
     Note note;
     note.id = new_id();
     note.title = title.empty() ? "Untitled" : title;
     note.notebook = notebook;
+    note.section = section;
+    note.parent_id = parent_id;
+    validate_parent(note, parent_id);
+    note.order = notebook == "Journal" ? 0 : next_page_order(note);
+    create_section(notebook, section);
     note.created = note.modified = timestamp();
     note.kind = notebook == "Journal" ? "journal" : "note";
     note.managed_front_matter = true;
@@ -846,7 +989,7 @@ Note Library::create_note(const std::string& notebook, const std::string& title,
         note.path = root_ / "Journal" / note.created.substr(0, 4) / note.created.substr(5, 2) /
                     (name + "-" + note.id.substr(0, 8) + ".md");
     } else
-        note.path = root_ / "Notebooks" / notebook / (filename(note.title) + ".md");
+        note.path = root_ / "Notebooks" / notebook / section / (filename(note.title) + ".md");
     note.path = checked(note.path);
     if (fs::exists(note.path))
         note.path = note.path.parent_path() /
@@ -861,7 +1004,7 @@ Note Library::create_note(const std::string& notebook, const std::string& title,
 }
 
 Note Library::create_source(const std::string& notebook, const std::string& name,
-                            const std::string& body) {
+                            const std::string& body, const std::string& section) {
     std::lock_guard lock(mutex_);
     if (notebook == "Journal")
         throw std::invalid_argument("Source files belong in a notebook, not Journal");
@@ -873,16 +1016,18 @@ Note Library::create_source(const std::string& notebook, const std::string& name
             "Choose a source or plain text extension, such as .cpp, .py or .txt");
     if (!Document::valid_utf8(body) || body.find('\0') != std::string::npos)
         throw std::invalid_argument("Source must be UTF-8 text without NUL bytes");
-    create_notebook(notebook);
+    create_section(notebook, section);
     Note note;
     note.id = new_id();
     note.title = name;
     note.kind = "note";
     note.notebook = notebook;
+    note.section = section;
+    note.order = next_page_order(note);
     note.created = note.modified = timestamp();
     note.body = body;
     note.disk_content = body;
-    note.path = checked(root_ / "Notebooks" / notebook / file);
+    note.path = checked(root_ / "Notebooks" / notebook / section / file);
     if (fs::exists(note.path))
         note.path = note.path.parent_path() /
                     (file.stem().string() + "-" + note.id.substr(0, 8) + file.extension().string());
@@ -890,6 +1035,54 @@ Note Library::create_source(const std::string& notebook, const std::string& name
     metadata(note);
     snapshot(note, body, "created");
     return note;
+}
+
+void Library::validate_parent(const Note& note, const std::string& parent_id) {
+    if (parent_id.empty())
+        return;
+    if (note.notebook == "Journal")
+        throw std::invalid_argument("Journal entries cannot be subpages");
+    if (!valid_id(parent_id))
+        throw std::invalid_argument("Invalid parent page identity");
+    ensure_metadata();
+    std::set<std::string> seen{note.id};
+    auto current = parent_id;
+    while (!current.empty()) {
+        if (!seen.insert(current).second)
+            throw std::invalid_argument("A page cannot be nested inside itself or its subpages");
+        const auto found = id_paths_.find(current);
+        if (found == id_paths_.end() || !fs::exists(checked(found->second)))
+            throw std::invalid_argument("Parent page no longer exists");
+        const auto parent = load(found->second);
+        if (parent.notebook != note.notebook || parent.section != note.section)
+            throw std::invalid_argument("Parent page must be in the same notebook and section");
+        current = parent.parent_id;
+    }
+}
+
+std::int64_t Library::next_page_order(const Note& note) {
+    std::int64_t maximum{};
+    for (const auto& sibling : list_notes(note.notebook))
+        if (sibling.section == note.section && sibling.parent_id == note.parent_id)
+            maximum = std::max(maximum, sibling.order);
+    if (maximum > std::numeric_limits<std::int64_t>::max() - 1024)
+        throw std::runtime_error("Page ordering is exhausted; reorder existing pages first");
+    return maximum + 1024;
+}
+
+void Library::set_page_hierarchy(Note& note, const std::string& parent_id, std::int64_t order) {
+    std::lock_guard lock(mutex_);
+    verify_writer_lock();
+    if (note.notebook == "Journal")
+        throw std::invalid_argument("Journal entries use chronological ordering");
+    if (!disk_matches(note))
+        throw std::runtime_error("Page changed externally; reload before organising");
+    validate_parent(note, parent_id);
+    Note next = note;
+    next.parent_id = parent_id;
+    next.order = order;
+    metadata(next);
+    note = std::move(next);
 }
 
 void Library::snapshot(const Note& note, const std::string& bytes, const std::string& reason) {
@@ -1253,7 +1446,7 @@ void Library::recover_moves() {
         struct Change {
             fs::path source, destination;
             std::string before, after;
-            Json metadata;
+            Json metadata, metadata_before;
         };
 
         std::vector<Change> changes;
@@ -1267,7 +1460,19 @@ void Library::recover_moves() {
                 throw std::runtime_error("Invalid move recovery file");
             Change change{checked(record.at("source").get<std::string>()),
                           checked(record.at("destination").get<std::string>()),
-                          read_file(before_file), read_file(after_file), record.at("metadata")};
+                          read_file(before_file), read_file(after_file), record.at("metadata"),
+                          record.value("metadata_before", Json{})};
+            if (!change.metadata_before.is_null()) {
+                const auto id = change.metadata.at("id").get<std::string>();
+                if (!valid_id(id))
+                    throw std::runtime_error("Invalid recovered document identity");
+                const auto path = checked(state_ / "metadata" / (id + ".json"));
+                const auto current = fs::exists(path) ? Json::parse(read_file(path)) : Json{};
+                if (current != change.metadata_before && current != change.metadata)
+                    throw std::runtime_error(
+                        "Move recovery conflicts with external page metadata; originals are "
+                        "preserved in " + entry.path().string());
+            }
             if (fs::exists(change.source)) {
                 const auto actual = read_file(change.source);
                 if (actual != change.before &&
@@ -1321,40 +1526,66 @@ void Library::recover_moves() {
     }
 }
 
-void Library::move(Note& note, const std::string& notebook) {
+void Library::move(Note& note, const std::string& notebook, const std::string& section) {
     std::lock_guard lock(mutex_);
     verify_writer_lock();
-    if (note.notebook == notebook)
+    section_name(notebook, section);
+    if (note.notebook == notebook && note.section == section)
         return;
-    create_notebook(notebook);
-    const auto source = checked(note.path);
     if (!disk_matches(note))
         throw std::runtime_error("Note changed externally; reload before moving");
-    const auto date = note.created.size() >= 7 ? note.created : timestamp();
-    auto destination = notebook == "Journal" ? root_ / "Journal" / date.substr(0, 4) /
-                                                   date.substr(5, 2) / source.filename()
-                                             : root_ / "Notebooks" / notebook / source.filename();
-    destination = checked(destination);
-    if (fs::exists(destination))
-        throw std::runtime_error("Destination already exists");
+    const auto notes = list_notes();
+    std::set<std::string> subtree{note.id};
+    bool added = true;
+    while (added) {
+        added = false;
+        for (const auto& other : notes)
+            if (other.notebook == note.notebook && other.section == note.section &&
+                subtree.contains(other.parent_id))
+                added = subtree.insert(other.id).second || added;
+    }
+    if (notebook == "Journal" && subtree.size() > 1)
+        throw std::invalid_argument("Promote subpages before moving their parent to Journal");
+    std::map<fs::path, fs::path> moves;
+    for (const auto& other : notes) {
+        if (!subtree.contains(other.id))
+            continue;
+        const auto date = other.created.size() >= 7 ? other.created : timestamp();
+        const auto destination = checked(
+            notebook == "Journal" ? root_ / "Journal" / date.substr(0, 4) / date.substr(5, 2) /
+                                        other.path.filename()
+                                  : root_ / "Notebooks" / notebook / section / other.path.filename());
+        if (fs::exists(destination))
+            throw std::runtime_error("Destination already exists");
+        moves.emplace(other.path, destination);
+    }
+    if (!moves.contains(checked(note.path)))
+        throw std::runtime_error("Source note is missing from the library");
+    create_section(notebook, section);
 
     struct Pending {
         Note before, after;
     };
 
     std::vector<Pending> pending;
-    for (const auto& other : list_notes()) {
-        const auto target = other.id == note.id ? destination : other.path;
-        const auto body = relocate_links(other, target, source, destination);
-        if (other.id != note.id && body == other.body)
+    for (const auto& other : notes) {
+        const auto moved = moves.find(other.path);
+        const auto target = moved == moves.end() ? other.path : moved->second;
+        const auto body = relocate_links(other, target, moves);
+        if (moved == moves.end() && body == other.body)
             continue;
         Note updated = other;
         updated.path = target;
         updated.body = body;
         updated.modified = timestamp();
-        if (other.id == note.id) {
+        if (moved != moves.end()) {
             updated.notebook = notebook;
+            updated.section = section;
             updated.kind = notebook == "Journal" ? "journal" : "note";
+            if (other.id == note.id) {
+                updated.parent_id.clear();
+                updated.order = notebook == "Journal" ? 0 : next_page_order(updated);
+            }
         }
         updated.disk_content = serialize(updated, body);
         if (!updated.front_matter.empty() || updated.managed_front_matter)
@@ -1364,7 +1595,7 @@ void Library::move(Note& note, const std::string& notebook) {
     if (pending.empty())
         throw std::runtime_error("Source note is missing from the library");
     for (const auto& change : pending) {
-        if (read_file(change.before.path) != change.before.disk_content)
+        if (!disk_matches(change.before))
             throw std::runtime_error("A linked note changed during move preparation");
         snapshot(change.before, change.before.disk_content, "before move");
     }
@@ -1377,18 +1608,15 @@ void Library::move(Note& note, const std::string& notebook) {
         const auto before = std::to_string(i) + ".before", after = std::to_string(i) + ".after";
         atomic_write(dir / before, change.before.disk_content);
         atomic_write(dir / after, next.disk_content);
-        Json meta{{"id", next.id},
-                  {"title", next.title},
-                  {"kind", next.kind},
-                  {"created", next.created},
-                  {"modified", next.modified},
-                  {"path", next.path.lexically_relative(root_).generic_string()},
-                  {"managed_front_matter", next.managed_front_matter}};
+        const auto meta = note_metadata(next, root_,
+                                        checked(state_ / "metadata" / (next.id + ".json")));
         transaction["changes"].push_back(
             {{"source", change.before.path.lexically_relative(root_).generic_string()},
              {"destination", next.path.lexically_relative(root_).generic_string()},
              {"before_file", before},
              {"after_file", after},
+             {"metadata_before", Json::parse(read_file(
+                                     checked(state_ / "metadata" / (next.id + ".json"))))},
              {"metadata", meta}});
     }
     atomic_write(dir / "transaction.json", transaction.dump(2) + '\n');

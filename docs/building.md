@@ -31,6 +31,57 @@ cmake --install build --prefix ~/.local
 
 For a non-Nix build, install CMake, Ninja, pkg-config, a C++20 compiler, Rust/Cargo (for the built-in Syntect highlighter), Wayland development libraries/protocols/scanner, EGL/GLES, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, utf8proc, MD4C (including its md4c-html development library), nlohmann-json, libpng, libjpeg and sdbus-c++ 2.x. Cargo downloads pinned highlighting dependencies on the first non-Nix build. For code formatting, install the relevant tools from the [formatter table](../src/tools/README.md). Language servers are optional external tools.
 
+## Continuous integration
+
+[Build packages](../.github/workflows/build.yml) runs on pushes to `main`, `v*` tags, pull requests and manual dispatch. Every job targets x86_64 and builds the graphical application. Linux package jobs run in their distribution's container, test as an unprivileged user with software rendering, create a native package, and install it before uploading it.
+
+| Target | Build environment | Download |
+| --- | --- | --- |
+| NixOS | The locked Nix flake on an Ubuntu runner | Nix store closure (`.nar.zst`) and optional Cachix upload |
+| Fedora 45 | `fedora:45` | `.rpm` |
+| Ubuntu 26.04 LTS | `ubuntu:26.04` | `.deb` |
+| Arch Linux | `archlinux:base-devel` | `.pkg.tar.zst` |
+| Debian 13 | `debian:trixie-slim` | `.deb` |
+| openSUSE Tumbleweed | `opensuse/tumbleweed:latest` | `.rpm` |
+
+Download packages from the successful run's **Artifacts** section in GitHub Actions. Artifacts are kept for 14 days; native package artifacts include `SHA256SUMS`. Packages use the version declared in `CMakeLists.txt`. They are CI artifacts, not signed distribution repositories or automatic GitHub Releases. Install a package only on its matching distribution/version.
+
+Ubuntu 26.04 and Debian 13 provide the required sdbus-c++ 2.x development API in their repositories; see the [Ubuntu package](https://packages.ubuntu.com/source/resolute/sdbus-cpp) and [Debian package](https://packages.debian.org/trixie/libsdbus-c++-dev). Arch and Tumbleweed follow their rolling repositories. The Nix job builds and tests the flake package; it does not boot a NixOS VM.
+
+### Enable Cachix
+
+Create a Cachix cache, then add these under **Settings → Secrets and variables → Actions** in the GitHub repository:
+
+| Setting | Kind | Value |
+| --- | --- | --- |
+| `CACHIX_CACHE` | Repository variable | Your public Cachix cache name |
+| `CACHIX_AUTH_TOKEN` | Repository secret | A token with write access to that cache |
+
+The workflow still builds and exports the Nix closure without Cachix configuration. With the settings present, trusted pushes and manual runs on `main` upload binaries. Pull requests use the public cache read-only and receive no Cachix write token. See the [Cachix setup guide](https://docs.cachix.org/continuous-integration-setup/) for creating the cache and token.
+
+Users can enable that cache with `cachix use CACHE_NAME`, then run `nix build` normally. The downloaded Nix artifact is a portable store export, including runtime dependencies; it is not a standalone executable tarball. On a machine with Nix installed, import a trusted artifact with:
+
+```sh
+zstd -dc notaker-x86_64-linux.nar.zst | nix-store --import
+"$(cat store-path.txt)/bin/notaker"
+```
+
+### Reproduce a Linux package build
+
+From the repository root, with Docker running:
+
+```sh
+mkdir -p dist
+docker run --rm \
+  --volume "$PWD:/src:ro" \
+  --volume "$PWD/dist:/out" \
+  debian:trixie-slim bash /src/ci/build-linux.sh
+```
+
+Substitute another image from the table to test that distribution. The container installs build dependencies, builds and tests in `/build`, and writes only the final package and checksums to `dist/`. No package managers run on the host. The scripts are intended for disposable containers.
+
+For an already configured native build, `cpack --config build/CPackConfig.cmake -G DEB` or `-G RPM` packages its install tree. Debian packaging needs `dpkg-dev`; RPM packaging needs `rpmbuild`. Arch uses the generated `build/arch/PKGBUILD` with the staged install tree, as shown in [the packaging script](../ci/package-linux.sh).
+
 ## Development
 
 [PLAN.md](../PLAN.md) records the architecture, milestones and acceptance criteria. The modules isolate storage, documents and tools from the native platform. [THIRD_PARTY.md](../THIRD_PARTY.md) records Rummage provenance and dependencies; vendored source retains its original license.

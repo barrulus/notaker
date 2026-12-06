@@ -113,12 +113,18 @@ int main() {
             "/.notaker/history/** working-tree-encoding=UTF-16LE\n"
             "/attachments/** working-tree-encoding=UTF-16LE\n";
         write(root / ".gitattributes", root_attributes);
-        Note note, source;
+        Note note, source, section_parent, section_child;
         std::string attachment;
         {
             Library library(root);
             note = library.create_note("Work", "Notes", "initial\n");
             source = library.create_source("Work", "code.cpp", "same\n");
+            library.create_section("Work", "Projects/Empty");
+            section_parent = library.create_note("Work", "Project", "overview\n", "Projects");
+            section_child = library.create_note("Work", "Details", "details\n", "Projects",
+                                                section_parent.id);
+            library.set_page_hierarchy(section_child, section_parent.id, -1024);
+            library.set_notebook_order({"Work", "Journal"});
             attachment = library.import_bytes(note, "text.txt", "exact\r\nbytes\n$Id$\n");
             library.save(note, "[asset](" + attachment + ")\n", "save");
             write(root / ".notaker/ui.json", "{}\n");
@@ -159,6 +165,16 @@ int main() {
                     "cloned source history is intact");
             require(fs::exists((copied.path.parent_path() / attachment).lexically_normal()),
                     "relative attachment link resolves in clone");
+            const auto child = library.load(section_child.path.lexically_relative(root));
+            require(child.parent_id == section_parent.id && child.order == -1024 &&
+                        child.section == "Projects",
+                    "cloned sections retain stable nested page identities and order");
+            const auto sections = library.sections("Work");
+            require(std::find(sections.begin(), sections.end(), "Projects/Empty") != sections.end(),
+                    "empty section survives a Git clone");
+            require(library.notebook_order() == std::vector<std::string>{"Work", "Journal"},
+                    "notebook order survives a clone without local ui.json");
+            (void)library.list_notes();
         }
         require(contents(clone / ".git") == original_git,
                 "Library reads never mutate Git internals");

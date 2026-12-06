@@ -15,8 +15,10 @@ edit it. The library's format version is recorded in `.notaker/library.json`.
 | --- | --- |
 | `Journal/YYYY/MM/<timestamp>-<id-prefix>.md` | Journal entries, filed by UTC creation year and month. |
 | `Notebooks/<notebook>/` | Notes and source files, possibly in subfolders. |
+| `Notebooks/<notebook>/<section>/` | Section pages; `.notaker-section.json` preserves an explicitly created empty section in Git. |
 | `attachments/<uuid>/<filename>` | Imported files in their original formats; each import has its own directory. |
 | `.notaker/library.json` | Library identity, creation date and format version. |
+| `.notaker/notebooks.json` | Portable notebook tab order, written when tabs are reordered. |
 | `.notaker/metadata/<document-id>.json` | Document identities and descriptive metadata. |
 | `.notaker/history/<document-id>/` | Historical file snapshots and revision manifests. |
 | `.notaker/recovery/` | Previous saved versions, unsaved/conflicting local copies and interrupted moves. |
@@ -28,6 +30,12 @@ edit it. The library's format version is recorded in `.notaker/library.json`.
 Some files appear only after the relevant feature is used. The root README is
 documentation, not an indexed note. `Journal` is a reserved notebook name; other
 notebook names come from folders immediately under `Notebooks/`.
+
+Explicitly created notebooks contain `.notaker-notebook.json`; explicitly created
+sections contain `.notaker-section.json`. These hidden version-1 marker files
+preserve empty folders in Git. Commit them along with `.notaker/notebooks.json`,
+whose `version: 1` and `order` array record portable notebook tab order. Older
+`ui.json` notebook order remains a read-only fallback until tabs are reordered.
 
 ## Note metadata and identity
 
@@ -63,6 +71,15 @@ Every discovered document also has a JSON sidecar at
 - `managed_front_matter`: boolean indicating whether NoTaker maintains its own
   fields in the Markdown header. False means metadata is maintained in the sidecar
   while existing front matter, if any, is preserved.
+- `parent_id`: optional parent page ID within the same notebook and section; an
+  empty string denotes a top-level page.
+- `order`: optional signed integer controlling sibling page order.
+
+The containing folder determines a page's section. Existing subfolders are
+available as sections without rewriting their files. Page nesting is independent
+of folder nesting: a subpage remains a normal file beside its parent, related by
+stable ID. Missing parent references are displayed as top-level pages so their
+content remains accessible. Journal entries retain chronological organisation.
 
 Existing Markdown and source files can have their identity only in the sidecar.
 Opening an imported file does not add a header to it. When interpreting Markdown,

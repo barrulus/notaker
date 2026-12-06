@@ -66,6 +66,10 @@ def png_fixture():
 
 
 class Scenario:
+    # Legacy workflows exercise Markdown source explicitly. Scenarios that test
+    # the product's live-edit default override this with None.
+    initial_editor_mode = "source"
+
     def __init__(self, args, runtime):
         self.args = args
         self.root = args.artifacts.resolve()
@@ -117,6 +121,7 @@ class Scenario:
         self.metrics = {}
         self.runtime = Path(runtime)
         self.compositor = None
+        self.initialized_windows = set()
 
     def record(self, message):
         print(message, flush=True)
@@ -164,6 +169,11 @@ class Scenario:
             app_id + " keyboard focus",
             lambda: (self.window(app_id) or {}).get("active"),
         )
+        identity = (window.get("pid"), window["id"])
+        if identity not in self.initialized_windows:
+            self.initialized_windows.add(identity)
+            if self.initial_editor_mode == "source" and app_id in ("notaker", "notaker-scratch"):
+                self.key("p", ctrl=True)
         return window
 
     def type_text(self, text):

@@ -1,0 +1,20 @@
+# Packages the install tree built and tested by ci/package-linux.sh.
+# This is a CI binary package recipe, not an AUR source package.
+pkgname=notaker
+pkgver=@PROJECT_VERSION@
+pkgrel=1
+pkgdesc='Native local-first notebook and journal for Linux/Wayland'
+arch=('x86_64')
+url='https://github.com/barrulus/notaker'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'wayland' 'libglvnd' 'libxkbcommon' 'freetype2'
+         'harfbuzz' 'fontconfig' 'fribidi' 'libutf8proc' 'md4c' 'libpng'
+         'libjpeg-turbo' 'sdbus-cpp' 'ttf-dejavu')
+options=('!debug')
+source=('notaker-root.tar')
+sha256sums=('SKIP')
+noextract=('notaker-root.tar')
+
+package() {
+    bsdtar -xf "$srcdir/notaker-root.tar" -C "$pkgdir"
+}

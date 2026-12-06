@@ -115,8 +115,12 @@ ui::TextLayout Editor::shape(std::size_t begin, std::size_t end) const {
     const auto value = std::string_view(text_).substr(begin, end - begin);
     auto base = fonts_->layout_uncached(
         value, font_size, scale_, formatted ? ui::Typeface::proportional : ui::Typeface::monospace);
-    if (!formatted || formats.empty() ||
-        std::any_of(base.glyphs.begin(), base.glyphs.end(), [](const auto& g) { return g.rtl; }))
+    const bool reserved = std::any_of(spacers.begin(), spacers.end(), [&](const auto& spacer) {
+        return spacer.begin < end && spacer.end > begin;
+    });
+    if (!formatted || (formats.empty() && !reserved) ||
+        (!reserved &&
+         std::any_of(base.glyphs.begin(), base.glyphs.end(), [](const auto& g) { return g.rtl; })))
         return base;
     ui::TextLayout result;
     result.pixel_size = base.pixel_size;
@@ -126,12 +130,21 @@ ui::TextLayout Editor::shape(std::size_t begin, std::size_t end) const {
     while (at < end) {
         auto stop = end;
         unsigned flags = 0;
+        float reserved_width = -1;
         for (const auto& format : formats) {
             if (format.begin > at)
                 stop = std::min(stop, format.begin);
             if (format.begin <= at && format.end > at) {
                 flags |= format.flags;
                 stop = std::min(stop, format.end);
+            }
+        }
+        for (const auto& spacer : spacers) {
+            if (spacer.begin > at)
+                stop = std::min(stop, spacer.begin);
+            if (spacer.begin == at) {
+                stop = std::min(stop, spacer.end);
+                reserved_width = spacer.width;
             }
         }
         const auto face = flags & inline_code                      ? ui::Typeface::monospace
@@ -141,6 +154,14 @@ ui::TextLayout Editor::shape(std::size_t begin, std::size_t end) const {
                                                                    : ui::Typeface::proportional;
         auto part = fonts_->layout_uncached(std::string_view(text_).substr(at, stop - at),
                                             font_size, scale_, face);
+        if (reserved_width >= 0 && part.width > 0) {
+            const auto ratio = reserved_width * scale_ / part.width;
+            for (auto& glyph : part.glyphs) {
+                glyph.x *= ratio;
+                glyph.advance *= ratio;
+            }
+            part.width = reserved_width * scale_;
+        }
         for (auto glyph : part.glyphs) {
             glyph.x += result.width;
             glyph.cluster += static_cast<std::uint32_t>(at - begin);
@@ -203,7 +224,13 @@ void Editor::rebuild() {
         auto content_end = end;
         if (content_end > start && text_[content_end - 1] == '\r')
             --content_end;
-        if (start == content_end)
+        const auto unwrapped = std::find_if(unwrapped_lines.begin(), unwrapped_lines.end(),
+                                            [&](const auto& line) {
+                                                return line.begin == start && line.end == content_end;
+                                            });
+        if (formatted && unwrapped != unwrapped_lines.end())
+            rows_.push_back({start, content_end, {}, {}, {}, unwrapped->offset, true});
+        else if (start == content_end)
             rows_.push_back({start, content_end, {}, {}, {}});
         else if (const auto known = wraps_.find(
                      std::string(std::string_view(text_).substr(start, content_end - start)));
@@ -293,7 +320,7 @@ Editor::Row& Editor::shape_row(std::size_t i) {
     }
 
     struct Cluster {
-        float left = std::numeric_limits<float>::max(), right = 0;
+        float left = std::numeric_limits<float>::max(), right = -std::numeric_limits<float>::max();
         bool rtl = false;
     };
 
@@ -367,16 +394,21 @@ float Editor::caret_x(std::size_t row_index) {
     return result;
 }
 
-void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
+void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p,
+                  const std::function<void()>& before_text) {
     bounds_ = rect;
     layout(r);
     r.push_clip(rect);
+    if (before_text)
+        before_text();
     const auto first = static_cast<std::size_t>(std::max(0.F, std::floor(scroll / line_height())));
     const auto last =
         std::min(rows_.size(), first + static_cast<std::size_t>(rect.height / line_height()) + 3);
     const auto [sel0, sel1] = std::minmax(cursor, anchor);
     for (auto i = first; i < last; ++i) {
         auto& row = shape_row(i);
+        if (row.unwrapped)
+            r.push_clip({rect.x + 30, rect.y, std::max(1.F, rect.width - 60), rect.height});
         const float y = rect.y + 8 + static_cast<float>(i) * line_height() - scroll;
         const auto value = std::string_view(text_).substr(row.begin, row.end - row.begin);
         bool code = false;
@@ -488,6 +520,8 @@ void Editor::draw(ui::Renderer& r, ui::Rect rect, const Palette& p) {
                 }
             }
         }
+        if (row.unwrapped)
+            r.pop_clip();
     }
     if (static_cast<float>(rows_.size()) * line_height() > rect.height) {
         const float total = static_cast<float>(rows_.size()) * line_height();
@@ -645,7 +679,7 @@ std::vector<ui::Rect> Editor::range_rects(std::size_t begin, std::size_t end) {
         const auto& row = shape_row(i);
         if (row.begin >= end || row.end <= begin)
             continue;
-        float left = std::numeric_limits<float>::max(), right = 0;
+        float left = std::numeric_limits<float>::max(), right = -std::numeric_limits<float>::max();
         for (const auto& segment : row.segments)
             if (segment.begin < end && segment.end > begin) {
                 left = std::min(left, segment.left);

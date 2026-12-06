@@ -50,6 +50,7 @@
 #include "editor/editor.hpp"
 #include "editor/formatted_editor.hpp"
 #include "icons.hpp"
+#include "notebook_tree.hpp"
 #include "settings_view.hpp"
 #include "task_card.hpp"
 #include "task_form.hpp"
@@ -268,14 +269,36 @@ struct TaskUndoChange {
     std::size_t before_size{}, after_size{}, before_hash{}, after_hash{};
 };
 
+struct TablePicker {
+    ui::TextField columns{"2"}, rows{"3"};
+    int focus{};
+    std::shared_ptr<Session> session;
+    std::uint64_t version{}, generation{};
+    std::string error;
+    std::size_t first_button{};
+};
+
 struct View {
+    enum class PageMode { live, read, source };
+    PageMode markdown_mode{PageMode::live}, rendered_mode{PageMode::live};
     std::unique_ptr<ui::Window> window;
     bool scratch{}, preview{}, closing{}, help{}, awaiting_initial{};
     std::shared_ptr<Session> session;
     std::unique_ptr<Editor> editor;
     std::unique_ptr<FormattedEditor> formatted;
     bool editing_formatted{};
-    std::string notebook = "Journal", query, status;
+    std::optional<TablePicker> table_picker;
+    std::uint64_t table_picker_generation{};
+    std::string shown_tooltip;
+    bool tooltips_enabled{};
+    std::string notebook = "Journal", section, query, status;
+    std::map<std::string, std::string> selected_sections;
+    std::set<std::string> collapsed_pages;
+    ui::Rect page_list_rect{};
+    std::vector<std::pair<ui::Rect, std::string>> page_rows;
+    std::string pressed_page;
+    float page_press_x{}, page_press_y{};
+    bool page_dragging{};
     bool showing_tasks{}, theme_open{};
     bool settings_open{};
     SettingsViewState settings;
@@ -308,7 +331,7 @@ struct View {
     std::vector<std::pair<ui::Rect, std::function<void()>>> buttons;
     std::unique_ptr<ui::TextField> prompt;
     std::uint64_t prompt_generation{};
-    enum class Menu { none, scratch_notebooks };
+    enum class Menu { none, scratch_notebooks, sections, pages };
     Menu menu{Menu::none};
     std::size_t menu_index{}, menu_first_button{}, menu_scroll{};
     ui::Rect menu_rect{}, tab_strip{};
@@ -562,6 +585,8 @@ class Application {
     std::shared_ptr<const SearchIndex> search_index_ = std::make_shared<SearchIndex>();
     std::vector<std::string> notebooks_;
     std::vector<std::string> notebook_order_;
+    std::map<std::string, std::vector<std::string>> sections_;
+    unsigned pending_order_writes_{};
     std::map<std::string, Picture> images_;
     ThemeSettings themes_;
     float background_opacity_{1.F};
@@ -599,6 +624,11 @@ public:
         accessibility_.set_ready_handler([this] { redraw(); });
         notebooks_ = {"Journal"};
         try {
+            notebook_order_ = library_.notebook_order();
+        } catch (const std::exception& e) {
+            options_.startup_message = std::string("Notebook order: ") + e.what();
+        }
+        try {
             auto config =
                 nlohmann::json::parse(read_file(library_.root() / ".notaker" / "ui.json"));
             light_ = config.value("light", false);
@@ -606,10 +636,6 @@ public:
             formatter_offer_dismissed_ = config.value("formatter_offer_dismissed", false);
             if (config.contains("icon_style") && config["icon_style"].is_string())
                 icon_style_ = parse_icon_style(config["icon_style"].get<std::string>());
-            if (config.contains("notebook_order") && config["notebook_order"].is_array())
-                for (const auto& book : config["notebook_order"])
-                    if (book.is_string())
-                        notebook_order_.push_back(book.get<std::string>());
             scratch_path_ = scratch_location(library_.root(), config.value("scratch", "")).string();
             main_width_ = std::clamp(config.value("main_width", 1180), 760, 4096);
             main_height_ = std::clamp(config.value("main_height", 780), 460, 2160);
@@ -710,6 +736,11 @@ public:
         });
         seat_.set_text_input_provider([this] {
             if (auto* v = view_for(seat_.keyboard_surface())) {
+                if (v->table_picker) {
+                    const auto& picker = *v->table_picker;
+                    return picker.focus == 0 ? picker.columns.input_state()
+                         : picker.focus == 1 ? picker.rows.input_state() : ui::TextInputState{};
+                }
                 if (v->menu != View::Menu::none)
                     return ui::TextInputState{};
                 if (v->prompt)
@@ -733,7 +764,7 @@ public:
                 if (v->editor)
                     v->editor->focused = v->window->surface() == surface &&
                                          v->menu == View::Menu::none && !v->showing_tasks &&
-                                         !v->task_form && !v->theme_open && !v->settings_open;
+                                         !v->task_form && !v->theme_open && !v->settings_open && !v->table_picker;
                 v->window->request_redraw();
             }
         });
@@ -741,7 +772,7 @@ public:
             auto* v = view_for(clipboard_.drop_surface());
             if (!v)
                 return;
-            if (v->showing_tasks || v->task_form || v->theme_open || v->settings_open) {
+            if (v->showing_tasks || v->task_form || v->theme_open || v->settings_open || v->table_picker) {
                 if (e.kind == ui::DropEvent::Kind::enter)
                     clipboard_.accept_drop(std::nullopt, 0, 0);
                 return;
@@ -1357,7 +1388,7 @@ private:
                             watched != library_watch_paths_.end() &&
                             watched->second == library_.root() / ".notaker";
                         if (name.empty() ||
-                            (state_directory ? name == "metadata"
+                            (state_directory ? (name == "metadata" || name == "notebooks.json")
                                              : !name.starts_with('.') && name != "attachments"))
                             changed = true;
                     }
@@ -1474,6 +1505,10 @@ private:
         discovery_worker_.post([this, generation] {
             try {
                 auto books = library_.notebooks();
+                auto notebook_order = library_.notebook_order();
+                std::map<std::string, std::vector<std::string>> sections;
+                for (const auto& book : books)
+                    sections[book] = library_.sections(book);
                 loop_.post([this, generation, books] {
                     if (generation == discovery_generation_) {
                         notebooks_ = books;
@@ -1504,6 +1539,7 @@ private:
                     }
                 }
                 loop_.post([this, generation, notes = std::move(notes), books = std::move(books),
+                            notebook_order = std::move(notebook_order), sections = std::move(sections),
                             index, directories = std::move(directories)]() mutable {
                     if (generation != discovery_generation_) {
                         refreshing_ = false;
@@ -1528,7 +1564,8 @@ private:
                         }
                         if (found->disk_content == s->note.disk_content &&
                             found->path == s->note.path && found->title == s->note.title &&
-                            found->id == s->note.id)
+                            found->id == s->note.id && found->parent_id == s->note.parent_id &&
+                            found->order == s->note.order && found->section == s->note.section)
                             continue;
                         if (s->dirty() || s->conflict) {
                             external_conflict(s, false);
@@ -1547,10 +1584,20 @@ private:
                             remember_session(s);
                         for (auto& view : views_)
                             if (view->session == s) {
+                                view->notebook = found->notebook;
+                                view->section = found->section;
+                                view->selected_sections[found->notebook] = found->section;
+                                view->selected_sessions[found->notebook] = s;
+                                view->reveal_tab = true;
                                 release_language_server(*view);
                                 const auto language = language_for_path(s->note.path);
                                 view->editor->language = language.empty() ? "markdown" : language;
+                                const auto mode = markdown_path(s->note.path) ? view->markdown_mode : View::PageMode::source;
+                                view->preview = mode != View::PageMode::source;
+                                view->editing_formatted = mode == View::PageMode::live;
                                 view->editor->cursor = view->editor->anchor = 0;
+                                if (view->editing_formatted)
+                                    view->formatted->select_source(0, 0);
                                 view->editor->diagnostics.clear();
                                 view->preview_version = ~std::uint64_t{0};
                                 view->apply_pending = {};
@@ -1567,6 +1614,10 @@ private:
                     for (auto& view : views_)
                         search(*view);
                     notebooks_ = std::move(books);
+                    sections_ = std::move(sections);
+                    if (!pending_order_writes_ && std::none_of(views_.begin(), views_.end(),
+                        [](const auto& view) { return view->tab_dragging; }))
+                        notebook_order_ = std::move(notebook_order);
                     order_notebooks();
                     sync_library_watches(directories);
                     refreshing_ = false;
@@ -1636,7 +1687,7 @@ private:
                          {"format_as_you_type", format_as_you_type_},
                          {"formatter_offer_dismissed", formatter_offer_dismissed_},
                          {"icon_style", icon_style_choice(icon_style_).key},
-                         {"notebook_order", notebook_order_},
+                         {"notebook_order", notebook_order_}, // Preserve legacy order until explicitly reordered.
                          {"scratch", relative_scratch},
                          {"main_width", main_width_},
                          {"main_height", main_height_},
@@ -1703,9 +1754,12 @@ private:
         }
     }
 
-    std::shared_ptr<Session> blank(std::string notebook) {
+    std::shared_ptr<Session> blank(std::string notebook, std::string section = {},
+                                   std::string parent_id = {}) {
         auto s = std::make_shared<Session>();
         s->note.notebook = std::move(notebook);
+        s->note.section = std::move(section);
+        s->note.parent_id = std::move(parent_id);
         s->note.title = "Untitled";
         s->note.kind = s->note.notebook == "Journal" ? "journal" : "note";
         s->document = std::make_shared<Document>();
@@ -1722,16 +1776,30 @@ private:
         ++v.navigation_generation;
         v.pending_anchor.reset();
         release_language_server(v);
-        if (v.editor && v.session)
+        if (v.editor && v.session) {
+            if (v.preview && v.editing_formatted && v.formatted)
+                v.editor->select(v.formatted->source_anchor(), v.formatted->source_cursor());
             v.positions[v.session.get()] = {v.editor->cursor, v.editor->anchor, v.editor->scroll};
+        }
         if (v.session && v.session != s && v.session->dirty() && !v.session->deleted)
             save(v.session, "leave");
         v.awaiting_initial = false;
         v.session = std::move(s);
-        if (!markdown_path(v.session->note.path))
-            v.editing_formatted = false;
-        if (v.scratch)
-            v.notebook = v.session->note.notebook;
+        v.table_picker.reset();
+        const auto mode = markdown_path(v.session->note.path) ? v.markdown_mode : View::PageMode::source;
+        v.preview = mode != View::PageMode::source;
+        v.editing_formatted = mode == View::PageMode::live;
+        v.notebook = v.session->note.notebook;
+        v.section = v.session->note.section;
+        v.selected_sections[v.notebook] = v.section;
+        auto ancestor = v.session->note.parent_id;
+        std::set<std::string> visited;
+        while (!ancestor.empty() && visited.insert(ancestor).second) {
+            v.collapsed_pages.erase(ancestor);
+            const auto parent = std::find_if(notes_.begin(), notes_.end(),
+                [&](const Note& note) { return note.id == ancestor; });
+            ancestor = parent == notes_.end() ? "" : parent->parent_id;
+        }
         if (std::find(notebooks_.begin(), notebooks_.end(), v.session->note.notebook) ==
             notebooks_.end()) {
             notebooks_.push_back(v.session->note.notebook);
@@ -1782,10 +1850,7 @@ private:
             return entry != task_entries_.end() && entry->blocked ? " · Blocked" : "";
         };
         v.formatted->edit_source = [this, ptr] {
-            ptr->editor->select(ptr->formatted->source_anchor(), ptr->formatted->source_cursor());
-            ptr->preview = false;
-            seat_.update_text_input();
-            redraw();
+            select_page_mode(*ptr, View::PageMode::source);
         };
         if (auto it = v.positions.find(v.session.get()); it != v.positions.end()) {
             v.editor->cursor = std::min(it->second.cursor, v.session->document->size());
@@ -1793,6 +1858,9 @@ private:
             v.editor->scroll = it->second.scroll;
         }
         v.editor->normalize_selection();
+        if (v.preview && v.editing_formatted)
+            v.formatted->select_source(v.editor->cursor, v.editor->anchor);
+        trace_event({{"event", "page_mode"}, {"mode", mode_name(mode)}, {"scratch", v.scratch}});
         trace_event({{"event", "document_loaded"}, {"bytes", v.session->document->size()}});
         v.preview_version = v.preview_requested = v.preview_layout_version = ~std::uint64_t{0};
         v.preview_scroll = 0;
@@ -1818,7 +1886,7 @@ private:
             s->saved = s->document->version();
             sessions_[key] = s;
         }
-        v.selected_by_notebook[v.notebook] = key;
+        v.selected_by_notebook[note.notebook] = key;
         attach(v, s);
     }
 
@@ -2060,8 +2128,8 @@ private:
                             title.pop_back();
                     }
                     note = recreate_source.empty()
-                               ? library_.create_note(note.notebook, title, body)
-                               : library_.create_source(note.notebook, recreate_source, body);
+                               ? library_.create_note(note.notebook, title, body, note.section, note.parent_id)
+                               : library_.create_source(note.notebook, recreate_source, body, note.section);
                 } else
                     library_.save(note, body, reason);
                 if (reason != "autosave")
@@ -2183,7 +2251,274 @@ private:
         redraw();
     }
 
-    void new_note(View& v) { attach(v, blank(v.notebook)); }
+    void new_note(View& v) { attach(v, blank(v.notebook, v.section)); }
+
+    void persist_notebook_order(View& v) {
+        const auto order = notebook_order_;
+        auto* ptr = &v;
+        ++pending_order_writes_;
+        worker_.post([this, ptr, order] {
+            std::string error;
+            try {
+                library_.set_notebook_order(order);
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            loop_.post([this, ptr, error] {
+                --pending_order_writes_;
+                if (!error.empty() && live(ptr))
+                    ptr->status = "Notebook order: " + error;
+                refresh();
+            });
+        });
+    }
+
+    void switch_section(View& v, const std::string& section) {
+        v.section = section;
+        v.selected_sections[v.notebook] = section;
+        v.query.clear();
+        v.list_scroll = 0;
+        const auto rows = page_tree(notes_, v.notebook, section);
+        if (!rows.empty())
+            select_note(v, *rows.front().note);
+        else
+            attach(v, blank(v.notebook, section));
+        trace_event({{"event", "section_selected"}, {"notebook", v.notebook}, {"section", section}});
+    }
+
+    void new_section(View& v) {
+        if (v.scratch || v.notebook == "Journal") {
+            v.status = "Choose a notebook to create a section";
+            redraw();
+            return;
+        }
+        auto* ptr = &v;
+        const auto book = v.notebook;
+        prompt(v, "New section in " + book, "", [this, ptr, book](std::string section) {
+            if (section.empty())
+                return;
+            worker_.post([this, ptr, book, section] {
+                try {
+                    library_.create_section(book, section);
+                    auto sections = library_.sections(book);
+                    loop_.post([this, ptr, book, section, sections = std::move(sections)] {
+                        sections_[book] = sections;
+                        refresh();
+                        if (live(ptr) && ptr->notebook == book)
+                            switch_section(*ptr, section);
+                        trace_event({{"event", "section_created"}, {"notebook", book},
+                                     {"section", section}});
+                    });
+                } catch (const std::exception& e) {
+                    report(ptr, e.what());
+                }
+            });
+        });
+    }
+
+    void new_subpage(View& v) {
+        const auto s = v.session;
+        if (v.scratch || !s || s->note.notebook == "Journal") {
+            v.status = "Choose a notebook page to create a subpage";
+        } else if (s->note.path.empty() || s->saving || s->operation || s->conflict || s->deleted) {
+            v.status = "Save the parent page before creating a subpage";
+        } else {
+            v.collapsed_pages.erase(s->note.id);
+            attach(v, blank(s->note.notebook, s->note.section, s->note.id));
+        }
+        redraw();
+    }
+
+    void move_to_section(View& v) {
+        const auto s = v.session;
+        if (!s || s->note.path.empty() || s->note.notebook == "Journal") {
+            v.status = "Choose a saved notebook page to move into a section";
+            redraw();
+            return;
+        }
+        auto* ptr = &v;
+        prompt(v, "Move page and subpages to section (empty = unfiled)", s->note.section,
+               [this, ptr, s](std::string section) {
+                   if (live(ptr) && ptr->session == s)
+                       move_session(*ptr, s, s->note.notebook, section);
+               });
+    }
+
+    // Only metadata changes here. Text, links and attachments remain at the same
+    // paths; the storage layer checks relationships and stale-file guards.
+    void arrange_page(View& v, const std::string& parent, const std::string& before = {}) {
+        const auto s = v.session;
+        if (!s || s->note.path.empty() || s->note.notebook == "Journal" || s->deleted) {
+            v.status = "Choose a saved notebook page to organise";
+            redraw();
+            return;
+        }
+        std::vector<std::shared_ptr<Session>> affected;
+        for (const auto& [key, session] : sessions_) {
+            (void)key;
+            if (session->dirty() || session->saving || session->operation || session->conflict) {
+                v.status = "Wait for saves or resolve open notes before organising pages";
+                redraw();
+                return;
+            }
+            affected.push_back(session);
+        }
+        const auto note = s->note;
+        std::vector<Note> siblings;
+        for (const auto& candidate : notes_)
+            if (candidate.id != note.id && candidate.notebook == note.notebook &&
+                candidate.section == note.section && candidate.parent_id == parent)
+                siblings.push_back(candidate);
+        std::sort(siblings.begin(), siblings.end(),
+                  [](const Note& a, const Note& b) { return page_less(&a, &b); });
+        auto position = std::find_if(siblings.begin(), siblings.end(),
+                                     [&](const Note& candidate) { return candidate.id == before; });
+        const auto index = static_cast<std::size_t>(position - siblings.begin());
+        Note moved = note;
+        moved.parent_id = parent;
+        bool spaced = true;
+        if (siblings.empty())
+            moved.order = 1024;
+        else if (!index) {
+            spaced = siblings.front().order >= std::numeric_limits<std::int64_t>::min() + 1024;
+            if (spaced)
+                moved.order = siblings.front().order - 1024;
+        } else if (index == siblings.size()) {
+            spaced = siblings.back().order <= std::numeric_limits<std::int64_t>::max() - 1024;
+            if (spaced)
+                moved.order = siblings.back().order + 1024;
+        } else {
+            const auto low = siblings[index - 1].order, high = siblings[index].order;
+            moved.order = std::midpoint(low, high);
+            spaced = moved.order > low && moved.order < high;
+        }
+        std::vector<Note> changes;
+        if (spaced)
+            changes.push_back(moved);
+        else {
+            siblings.insert(siblings.begin() + index, moved);
+            for (std::size_t i = 0; i < siblings.size(); ++i) {
+                const auto order = static_cast<std::int64_t>(i + 1) * 1024;
+                if (siblings[i].order != order || siblings[i].id == note.id) {
+                    siblings[i].order = order;
+                    changes.push_back(siblings[i]);
+                }
+            }
+            // Validate/reparent the requested page first. A rejected cycle must
+            // not change any unrelated sibling order.
+            const auto requested = std::find_if(changes.begin(), changes.end(),
+                [&](const Note& candidate) { return candidate.id == note.id; });
+            if (requested != changes.end())
+                std::rotate(changes.begin(), requested, requested + 1);
+        }
+        struct HierarchyEdit {
+            Note original;
+            std::string parent;
+            std::int64_t order;
+        };
+        std::vector<HierarchyEdit> edits;
+        for (const auto& change : changes) {
+            const auto original = std::find_if(notes_.begin(), notes_.end(),
+                [&](const Note& candidate) { return candidate.id == change.id; });
+            if (change.id == note.id)
+                edits.push_back({note, change.parent_id, change.order});
+            else if (original != notes_.end())
+                edits.push_back({*original, change.parent_id, change.order});
+        }
+        for (const auto& session : affected)
+            session->operation = true;
+        auto* ptr = &v;
+        worker_.post([this, ptr, s, affected, edits = std::move(edits), parent]() mutable {
+            std::string error;
+            try {
+                for (auto& edit : edits)
+                    library_.set_page_hierarchy(edit.original, edit.parent, edit.order);
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            try {
+                auto updated = library_.list_notes();
+                loop_.post([this, ptr, s, affected, parent, error,
+                            updated = std::move(updated)]() mutable {
+                    for (const auto& session : affected) {
+                        auto found = std::find_if(updated.begin(), updated.end(),
+                            [&](const Note& candidate) { return candidate.id == session->note.id; });
+                        if (found != updated.end()) {
+                            session->note = *found;
+                            if (session->document->text() != found->body)
+                                session->document->reset(found->body);
+                            session->saved = session->document->version();
+                        }
+                        session->operation = false;
+                    }
+                    notes_ = std::move(updated);
+                    if (live(ptr)) {
+                        ptr->collapsed_pages.erase(parent);
+                        ptr->status = error.empty() ? "Page organisation saved" : error;
+                    }
+                    trace_event({{"event", "hierarchy_changed"}, {"id", s->note.id},
+                                 {"parent", s->note.parent_id}, {"order", s->note.order},
+                                 {"error", error}});
+                    refresh();
+                    flush_close();
+                    redraw();
+                });
+            } catch (const std::exception& e) {
+                const auto message = error.empty() ? std::string(e.what()) : error;
+                loop_.post([this, ptr, s, affected, message] {
+                    for (const auto& session : affected)
+                        session->operation = false;
+                    operation_error(ptr, s, message);
+                    refresh();
+                });
+            }
+        });
+        redraw();
+    }
+
+    void page_hierarchy_action(View& v, int action) {
+        const auto s = v.session;
+        if (!s || s->note.path.empty() || s->note.notebook == "Journal") {
+            v.status = "Choose a saved notebook page to organise";
+            redraw();
+            return;
+        }
+        const auto& note = s->note;
+        if (action == 1) { // Promote to the parent's level.
+            const auto parent = std::find_if(notes_.begin(), notes_.end(),
+                [&](const Note& candidate) { return candidate.id == note.parent_id; });
+            if (note.parent_id.empty()) {
+                v.status = "This page is already at the top level";
+                redraw();
+                return;
+            }
+            arrange_page(v, parent == notes_.end() ? "" : parent->parent_id);
+            return;
+        }
+        std::vector<const Note*> siblings;
+        for (const auto& candidate : notes_)
+            if (candidate.notebook == note.notebook && candidate.section == note.section &&
+                candidate.parent_id == note.parent_id)
+                siblings.push_back(&candidate);
+        std::sort(siblings.begin(), siblings.end(), page_less);
+        const auto current = std::find_if(siblings.begin(), siblings.end(),
+            [&](const Note* candidate) { return candidate->id == note.id; });
+        if (current == siblings.end())
+            return;
+        if (action == 0 || action == 2) { // Nest below preceding sibling, or move up.
+            if (current == siblings.begin()) {
+                v.status = "There is no preceding page at this level";
+                redraw();
+                return;
+            }
+            const auto previous = *(current - 1);
+            arrange_page(v, action == 0 ? previous->id : note.parent_id,
+                         action == 0 ? "" : previous->id);
+        } else if (current + 1 != siblings.end()) {
+            arrange_page(v, note.parent_id,
+                         current + 2 == siblings.end() ? "" : (*(current + 2))->id);
+        }
+    }
 
     void switch_book(View& v, std::string book) {
         if (std::find(notebooks_.begin(), notebooks_.end(), book) == notebooks_.end()) {
@@ -2191,6 +2526,7 @@ private:
             order_notebooks();
         }
         v.notebook = book;
+        v.section = v.selected_sections[book];
         v.reveal_tab = true;
         v.query.clear();
         v.list_scroll = 0;
@@ -2206,18 +2542,19 @@ private:
                 select_note(v, note);
                 return;
             }
-        attach(v, blank(book));
+        attach(v, blank(book, v.section));
     }
 
     void new_source(View& v) {
         auto* ptr = &v;
         auto book = v.notebook == "Journal" ? "Programming" : v.notebook;
-        prompt(v, "New source file in " + book, "example.cpp", [this, ptr, book](std::string name) {
+        const auto section = v.notebook == "Journal" ? "" : v.section;
+        prompt(v, "New source file in " + book, "example.cpp", [this, ptr, book, section](std::string name) {
             if (name.empty())
                 return;
-            worker_.post([this, ptr, book, name] {
+            worker_.post([this, ptr, book, section, name] {
                 try {
-                    auto note = library_.create_source(book, name);
+                    auto note = library_.create_source(book, name, "", section);
                     loop_.post([this, ptr, note, book] {
                         refresh();
                         if (live(ptr)) {
@@ -2304,9 +2641,11 @@ private:
         });
     }
 
-    void move_session(View& v, const std::shared_ptr<Session>& s, const std::string& book) {
+    void move_session(View& v, const std::shared_ptr<Session>& s, const std::string& book,
+                      const std::string& section = {}) {
         auto* ptr = &v;
-        if (!s || s->note.path.empty() || s->deleted || book == s->note.notebook)
+        if (!s || s->note.path.empty() || s->deleted ||
+            (book == s->note.notebook && section == s->note.section))
             return;
         std::vector<std::shared_ptr<Session>> affected;
         for (const auto& [key, session] : sessions_) {
@@ -2321,9 +2660,9 @@ private:
         for (const auto& session : affected)
             session->operation = true;
         auto note = s->note;
-        worker_.post([this, ptr, s, note, book, affected]() mutable {
+        worker_.post([this, ptr, s, note, book, section, affected]() mutable {
             try {
-                library_.move(note, book);
+                library_.move(note, book, section);
                 auto updated = library_.list_notes();
                 loop_.post([this, s, note, affected, updated = std::move(updated)] {
                     for (const auto& session : affected) {
@@ -2339,6 +2678,11 @@ private:
                             remember_session(session);
                             for (auto& view : views_)
                                 if (view->session == session) {
+                                    view->notebook = found->notebook;
+                                    view->section = found->section;
+                                    view->selected_sections[found->notebook] = found->section;
+                                    view->selected_sessions[found->notebook] = session;
+                                    view->reveal_tab = true;
                                     view->editor->cursor =
                                         std::min(view->editor->cursor, session->document->size());
                                     view->editor->anchor =
@@ -2351,6 +2695,8 @@ private:
                     for (auto& view : views_)
                         if (view->session == s) {
                             view->notebook = note.notebook;
+                            view->section = note.section;
+                            view->selected_sections[note.notebook] = note.section;
                             view->status.clear();
                             view->selected_sessions[note.notebook] = s;
                             view->reveal_tab = true;
@@ -2408,10 +2754,13 @@ private:
         }
         if (s->note.path.empty() && !s->saving) {
             s->note.notebook = book;
+            s->note.section.clear();
+            s->note.parent_id.clear();
             s->note.kind = book == "Journal" ? "journal" : "note";
             for (auto& view : views_)
                 if (view->session == s) {
                     view->notebook = book;
+                    view->section.clear();
                     view->selected_sessions[book] = s;
                     view->reveal_tab = true;
                     view->status.clear();
@@ -2479,7 +2828,7 @@ private:
                         }
                         for (auto& view : views_)
                             if (view->session == s) {
-                                attach(*view, blank(view->notebook));
+                                attach(*view, blank(view->notebook, view->section));
                                 view->status = "Moved to trash: " + trashed.string();
                             }
                         refresh();
@@ -2710,7 +3059,7 @@ private:
                 redraw();
                 return;
             }
-            if (ptr->prompt || ptr->task_form || ptr->theme_open || ptr->settings_open)
+            if (ptr->prompt || ptr->task_form || ptr->theme_open || ptr->settings_open || ptr->table_picker)
                 return;
             if (!bytes) {
                 ptr->status = "Clipboard transfer failed";
@@ -2790,7 +3139,7 @@ private:
                 if (stop.stop_requested())
                     throw CancelledError{};
                 if (note.path.empty())
-                    note = library_.create_note(note.notebook, note.title, body);
+                    note = library_.create_note(note.notebook, note.title, body, note.section, note.parent_id);
                 if (type == "text/uri-list") {
                     std::istringstream lines(bytes);
                     std::string uri;
@@ -3373,7 +3722,7 @@ private:
                                 ++it;
                         for (auto& view : views_)
                             if (view->session == s) {
-                                attach(*view, blank(view->notebook));
+                                attach(*view, blank(view->notebook, view->section));
                                 view->status = "Removed entry closed; local copy preserved at " +
                                                recovered.string();
                             }
@@ -4010,6 +4359,14 @@ private:
     }
 
     void key(View& v, const ui::KeyEvent& e) {
+        if (v.tooltips_enabled) {
+            v.tooltips_enabled = false;
+            v.window->request_redraw();
+        }
+        if (v.table_picker) {
+            table_picker_key(v, e);
+            return;
+        }
         if (v.session && v.session->importing && e.keysym == XKB_KEY_Escape) {
             v.session->import_cancel.request_stop();
             v.status = "Cancelling import…";
@@ -4262,10 +4619,10 @@ private:
             (!e.input_edit && (sym == XKB_KEY_space || e.text == " ")) ||
             (e.input_edit && e.input_edit->commit == " " && e.input_edit->preedit.empty() &&
              e.input_edit->before == 0 && e.input_edit->after == 0);
-        if (!ctrl && !e.modifiers.alt && !e.modifiers.super && !v.preview &&
+        if (!ctrl && !e.modifiers.alt && !e.modifiers.super && (!v.preview || v.editing_formatted) &&
             (task_space || sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && v.editor &&
-            !v.editor->composing() && v.editor->cursor == v.editor->anchor &&
-            markdown_path(v.session->note.path)) {
+            !v.editor->composing() && (!v.editing_formatted || !v.formatted->editor.composing()) &&
+            v.editor->cursor == v.editor->anchor && markdown_path(v.session->note.path)) {
             const auto source = v.session->document->text();
             if (auto begin = task_trigger_at(source, v.editor->cursor)) {
                 new_task(v, std::pair{*begin, v.editor->cursor});
@@ -4289,6 +4646,8 @@ private:
             ++v.tool_generation;
             v.help = false;
             close_menu(v);
+            v.pressed_page.clear();
+            v.page_dragging = false;
             v.query.clear();
             v.panel_lines.clear();
             v.apply_pending = {};
@@ -4308,6 +4667,19 @@ private:
             save(v.session, "save");
             return;
         }
+        if (!v.scratch && (action == "new_section" || action == "new_subpage" ||
+                           action == "sections" || action == "page_actions")) {
+            if (action == "new_section")
+                new_section(v);
+            else if (action == "new_subpage")
+                new_subpage(v);
+            else if (v.notebook != "Journal")
+                toggle_menu(v, action == "sections" ? View::Menu::sections : View::Menu::pages);
+            else
+                v.status = "Choose a notebook to organise sections and pages";
+            redraw();
+            return;
+        }
         if (action == "new_note" || action == "new_notebook" || action == "new_source") {
             if (action == "new_source" && !v.scratch)
                 new_source(v);
@@ -4323,11 +4695,11 @@ private:
             return;
         }
         if (action == "preview") {
-            v.preview = !v.preview;
-            if (v.preview && v.editing_formatted)
-                v.formatted->select_source(v.editor->cursor, v.editor->anchor);
-            seat_.update_text_input();
-            redraw();
+            select_page_mode(v, v.preview ? View::PageMode::source : v.rendered_mode);
+            return;
+        }
+        if (action == "insert_table") {
+            open_table_picker(v);
             return;
         }
         if (action == "search" || action == "find") {
@@ -4543,12 +4915,96 @@ private:
         });
     }
 
+    bool page_drag(View& v, const ui::PointerEvent& e) {
+        if (v.scratch || v.showing_tasks || !v.query.empty() || v.notebook == "Journal")
+            return false;
+        if (!v.pressed_page.empty()) {
+            if (e.kind == ui::PointerEvent::Kind::leave) {
+                v.pressed_page.clear();
+                v.page_dragging = false;
+                return true;
+            }
+            if (e.kind == ui::PointerEvent::Kind::motion) {
+                if (std::hypot(e.x - v.page_press_x, e.y - v.page_press_y) > 6)
+                    v.page_dragging = true;
+                if (v.page_dragging) {
+                    v.status = "Drop at a page edge to reorder, or in its centre to make a subpage";
+                    if (e.y < v.page_list_rect.y + 20)
+                        v.list_scroll = std::max(0.F, v.list_scroll - 12);
+                    if (e.y > v.page_list_rect.bottom() - 20)
+                        v.list_scroll += 12;
+                }
+                return true;
+            }
+            if (e.kind == ui::PointerEvent::Kind::release && e.button == ui::PointerButton::left) {
+                const auto dragged = std::move(v.pressed_page);
+                v.pressed_page.clear();
+                const bool dragging = v.page_dragging;
+                v.page_dragging = false;
+                if (!dragging || !v.session || v.session->note.id != dragged)
+                    return true;
+                v.status.clear();
+                for (const auto& [rect, id] : v.page_rows) {
+                    if (!inside(rect, e.x, e.y) || id == dragged)
+                        continue;
+                    const auto target = std::find_if(notes_.begin(), notes_.end(),
+                        [&](const Note& note) { return note.id == id; });
+                    if (target == notes_.end())
+                        break;
+                    if (e.y >= rect.y + 16 && e.y <= rect.bottom() - 16) {
+                        arrange_page(v, id);
+                    } else if (e.y < rect.y + 16) {
+                        arrange_page(v, target->parent_id, id);
+                    } else {
+                        std::vector<const Note*> siblings;
+                        for (const auto& candidate : notes_)
+                            if (candidate.id != dragged && candidate.notebook == target->notebook &&
+                                candidate.section == target->section && candidate.parent_id == target->parent_id)
+                                siblings.push_back(&candidate);
+                        std::sort(siblings.begin(), siblings.end(), page_less);
+                        const auto found = std::find_if(siblings.begin(), siblings.end(),
+                            [&](const Note* candidate) { return candidate->id == id; });
+                        const auto before = found != siblings.end() && found + 1 != siblings.end()
+                                                ? (*(found + 1))->id : "";
+                        arrange_page(v, target->parent_id, before);
+                    }
+                    break;
+                }
+                return true;
+            }
+            return true;
+        }
+        if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left)
+            for (const auto& [rect, id] : v.page_rows)
+                if (inside(rect, e.x, e.y)) {
+                    const auto note = std::find_if(notes_.begin(), notes_.end(),
+                        [&](const Note& candidate) { return candidate.id == id; });
+                    if (note == notes_.end())
+                        return false;
+                    v.pressed_page = id;
+                    v.page_press_x = e.x;
+                    v.page_press_y = e.y;
+                    v.page_dragging = false;
+                    select_note(v, *note);
+                    return true;
+                }
+        return false;
+    }
+
     void pointer(View& v, const ui::PointerEvent& e) {
         seat_.set_cursor_scale(v.window->scale());
         v.pointer_x = e.x;
         v.pointer_y = e.y;
         v.pointer_inside = e.kind != ui::PointerEvent::Kind::leave;
+        if (e.kind == ui::PointerEvent::Kind::enter || e.kind == ui::PointerEvent::Kind::motion)
+            v.tooltips_enabled = true;
+        else if (e.kind == ui::PointerEvent::Kind::press || e.kind == ui::PointerEvent::Kind::leave)
+            v.tooltips_enabled = false;
         v.window->request_redraw();
+        if (v.table_picker) {
+            table_picker_pointer(v, e);
+            return;
+        }
         if (v.prompt) {
             if (v.prompt_confirmation) {
                 if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left)
@@ -4673,7 +5129,7 @@ private:
             } else if (e.kind == ui::PointerEvent::Kind::release &&
                        e.button == ui::PointerButton::left) {
                 if (v.tab_dragging)
-                    config();
+                    persist_notebook_order(v);
                 v.pressed_tab.clear();
                 v.tab_dragging = false;
             }
@@ -4701,6 +5157,9 @@ private:
                     }
             }
         }
+
+        if (page_drag(v, e))
+            return;
 
         if (v.showing_tasks && task_view_pointer(v.task_view, e, [this, &v](TaskViewAction action) {
                 task_action(v, std::move(action));
@@ -4805,7 +5264,22 @@ private:
         seat_.update_text_input();
     }
 
-    std::size_t menu_count(const View&) const { return notebooks_.size(); }
+    std::vector<std::string> menu_labels(const View& v) const {
+        if (v.menu == View::Menu::pages)
+            return {"New page", "New subpage", "Make subpage of previous page", "Promote page",
+                    "Move page up", "Move page down", "Move to section…", "Move to notebook…"};
+        if (v.menu == View::Menu::sections) {
+            std::vector<std::string> labels;
+            const auto found = sections_.find(v.notebook);
+            if (found != sections_.end())
+                for (const auto& section : found->second)
+                    labels.push_back(section.empty() ? "Unfiled pages" : section);
+            return labels;
+        }
+        return notebooks_;
+    }
+
+    std::size_t menu_count(const View& v) const { return menu_labels(v).size(); }
 
     void toggle_menu(View& v, View::Menu menu) {
         v.menu = v.menu == menu ? View::Menu::none : menu;
@@ -4814,6 +5288,14 @@ private:
             const auto it = std::find(notebooks_.begin(), notebooks_.end(), v.notebook);
             if (it != notebooks_.end())
                 v.menu_index = it - notebooks_.begin();
+        }
+        if (menu == View::Menu::sections) {
+            const auto found = sections_.find(v.notebook);
+            if (found != sections_.end()) {
+                const auto it = std::find(found->second.begin(), found->second.end(), v.section);
+                if (it != found->second.end())
+                    v.menu_index = it - found->second.begin();
+            }
         }
         v.help = false;
         if (v.menu != View::Menu::none && v.editor)
@@ -4827,6 +5309,26 @@ private:
             const auto book = notebooks_[index];
             close_menu(v);
             select_scratch_book(v, book);
+        } else if (v.menu == View::Menu::sections) {
+            const auto found = sections_.find(v.notebook);
+            if (found != sections_.end() && index < found->second.size()) {
+                const auto section = found->second[index];
+                close_menu(v);
+                switch_section(v, section);
+            }
+        } else if (v.menu == View::Menu::pages) {
+            close_menu(v);
+            switch (index) {
+            case 0: new_note(v); break;
+            case 1: new_subpage(v); break;
+            case 2: page_hierarchy_action(v, 0); break;
+            case 3: page_hierarchy_action(v, 1); break;
+            case 4: page_hierarchy_action(v, 2); break;
+            case 5: page_hierarchy_action(v, 3); break;
+            case 6: move_to_section(v); break;
+            case 7: move_note(v); break;
+            default: break;
+            }
         }
         redraw();
     }
@@ -4890,13 +5392,16 @@ private:
     void menu_overlay(View& v, ui::Renderer& r, float width, float height) {
         if (v.menu == View::Menu::none)
             return;
+        v.tooltips.clear();
         const std::size_t count = menu_count(v);
         if (!count) {
             close_menu(v);
             return;
         }
-        const float top = 88.F;
-        const float menu_width = std::min(260.F, width - 32);
+        const float top = v.menu == View::Menu::scratch_notebooks ? 88.F
+                        : v.menu == View::Menu::sections ? 162.F : 200.F;
+        const float menu_width = std::min(v.menu == View::Menu::pages ? 280.F : 260.F, width - 32);
+        const auto labels = menu_labels(v);
         const auto visible = std::min(
             count, static_cast<std::size_t>(std::max(1.F, std::floor((height - top - 48) / 34))));
         v.menu_index = std::min(v.menu_index, count - 1);
@@ -4906,7 +5411,8 @@ private:
             v.menu_scroll = v.menu_index + 1 - visible;
         v.menu_rect = {16, top, menu_width, 16 + static_cast<float>(visible) * 34};
         if (auto* frame = ui::AccessibleFrame::current())
-            frame->dialog("Save scratch to notebook", v.menu_rect);
+            frame->dialog(v.menu == View::Menu::scratch_notebooks ? "Save scratch to notebook"
+                          : v.menu == View::Menu::sections ? "Sections" : "Page actions", v.menu_rect);
         r.draw_shadow(v.menu_rect, ui::Corners::all(9), 8, palette_.background.with_alpha(.8F));
         r.draw_box(v.menu_rect, {.fill = palette_.panel,
                                  .radius = ui::Corners::all(9),
@@ -4915,13 +5421,14 @@ private:
         v.menu_first_button = v.buttons.size();
         for (std::size_t row = 0; row < visible; ++row) {
             const auto index = v.menu_scroll + row;
-            const auto& label = notebooks_[index];
+            const auto& label = labels[index];
             ui::Rect rect{v.menu_rect.x + 8, top + 8 + static_cast<float>(row) * 34,
                           menu_width - 16, 30};
             button(
                 v, r, rect, label, [this, ptr = &v, index] { activate_menu(*ptr, index); },
                 index == v.menu_index);
-            if (notebooks_[index] == v.notebook)
+            if ((v.menu == View::Menu::scratch_notebooks && labels[index] == v.notebook) ||
+                (v.menu == View::Menu::sections && sections_.at(v.notebook)[index] == v.section))
                 draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check, palette_.accent,
                           icon_style_);
         }
@@ -4929,7 +5436,7 @@ private:
 
     void button(View& v, ui::Renderer& r, ui::Rect rect, std::string text,
                 std::function<void()> action, bool selected = false, std::optional<Icon> icon = {},
-                bool tab = false, float trailing = 0) {
+                bool tab = false, float trailing = 0, std::string tooltip = {}) {
         rummage::core::AccessibleNode node;
         node.id = "action-" + std::to_string(v.buttons.size());
         node.name = text;
@@ -4955,13 +5462,13 @@ private:
                       icon == Icon::trash ? palette_.error
                                           : (selected || hovered ? palette_.accent : palette_.text),
                       icon_style_);
-            v.tooltips.emplace_back(rect, text);
         } else {
             const float padding = tab ? 18 : (rect.width < 40 ? 6 : 10);
             r.draw_text(text, rect.x + padding, rect.y + (tab ? 13 : 7), tab ? 13 : 12,
                         selected ? palette_.accent : palette_.text,
                         rect.width - padding * 2 - trailing);
         }
+        v.tooltips.emplace_back(rect, tooltip.empty() ? text : std::move(tooltip));
         v.buttons.emplace_back(rect, std::move(action));
     }
 
@@ -5041,6 +5548,43 @@ private:
         y += h + 16;
     }
 
+    void navigate_editor_anchor(View& v, std::string fragment) {
+        const auto session = v.session;
+        if (!session)
+            return;
+        const auto version = session->document->version();
+        const auto generation = v.navigation_generation;
+        const auto source = session->document->text();
+        auto* ptr = &v;
+        worker_.post([this, ptr, session, version, generation, source, fragment] {
+            std::optional<std::size_t> offset;
+            if (fragment == "#")
+                offset = 0;
+            else {
+                const auto parsed = parse_markdown(source);
+                if (const auto heading = find_heading(parsed, fragment))
+                    offset = parsed.blocks[*heading].source_begin;
+            }
+            loop_.post([this, ptr, session, version, generation, fragment, offset] {
+                if (!live(ptr) || ptr->session != session || ptr->navigation_generation != generation ||
+                    session->document->version() != version)
+                    return;
+                if (ptr->preview && !ptr->editing_formatted)
+                    ptr->pending_anchor = fragment;
+                else if (offset) {
+                    ptr->editor->select(*offset, *offset);
+                    if (ptr->preview && ptr->editing_formatted)
+                        ptr->formatted->select_source(*offset, *offset);
+                    ptr->status.clear();
+                } else
+                    ptr->status = "Heading not found: " + fragment;
+                trace_event({{"event", "anchor_navigation"}, {"found", offset.has_value()},
+                             {"source_offset", offset.value_or(0)}});
+                redraw();
+            });
+        });
+    }
+
     void follow_note_link(View& view, fs::path path, std::string fragment) {
         auto* ptr = &view;
         const auto generation = ++view.navigation_generation;
@@ -5055,9 +5599,12 @@ private:
                         View* destination = ptr;
                         destination->notebook = note.notebook;
                         select_note(*destination, note);
-                        destination->preview = true;
-                        if (!fragment.empty())
-                            destination->pending_anchor = fragment;
+                        if (!fragment.empty()) {
+                            if (destination->preview && !destination->editing_formatted)
+                                destination->pending_anchor = fragment;
+                            else
+                                navigate_editor_anchor(*destination, fragment);
+                        }
                         redraw();
                     });
                 } catch (const std::exception& error) {
@@ -5072,24 +5619,305 @@ private:
             });
     }
 
-    void toggle_formatted(View& v) {
-        if (!v.formatted || !markdown_path(v.session->note.path)) {
-            v.status = "Formatted editing is available for Markdown notes.";
+    static const char* mode_name(View::PageMode mode) {
+        switch (mode) {
+        case View::PageMode::live: return "live";
+        case View::PageMode::read: return "read";
+        case View::PageMode::source: return "source";
+        }
+        return "source";
+    }
+
+    void select_page_mode(View& v, View::PageMode mode) {
+        if (!v.formatted || !v.session || !markdown_path(v.session->note.path)) {
+            v.status = "Live editing and reading view are available for Markdown notes.";
             return;
         }
         if (v.editor->composing() || v.formatted->editor.composing()) {
             v.status = "Finish composing text before switching editing modes.";
             return;
         }
-        const bool active = v.preview && v.editing_formatted;
-        if (active)
+        if (v.preview && v.editing_formatted)
             v.editor->select(v.formatted->source_anchor(), v.formatted->source_cursor());
-        else
+        if (mode == View::PageMode::live)
             v.formatted->select_source(v.editor->cursor, v.editor->anchor);
-        v.preview = true;
-        v.editing_formatted = !active;
+        v.markdown_mode = mode;
+        if (mode != View::PageMode::source)
+            v.rendered_mode = mode;
+        v.preview = mode != View::PageMode::source;
+        v.editing_formatted = mode == View::PageMode::live;
+        v.status.clear();
+        trace_event({{"event", "page_mode"}, {"mode", mode_name(mode)}, {"scratch", v.scratch}});
         trace_event({{"event", "formatted_mode"}, {"enabled", v.editing_formatted}});
         seat_.update_text_input();
+        redraw();
+    }
+
+    void toggle_formatted(View& v) {
+        select_page_mode(v, v.preview && v.editing_formatted ? View::PageMode::read : View::PageMode::live);
+    }
+
+    float mode_selector(View& v, ui::Renderer& r, float x, float y) {
+        auto* ptr = &v;
+        const auto mode = !v.preview ? View::PageMode::source
+                        : v.editing_formatted ? View::PageMode::live : View::PageMode::read;
+        button(v, r, {x, y, 76, 30}, "Live edit",
+               [this, ptr] { select_page_mode(*ptr, View::PageMode::live); }, mode == View::PageMode::live,
+               {}, false, 0, "Live edit — write directly in the formatted page");
+        button(v, r, {x + 80, y, 52, 30}, "Read",
+               [this, ptr] { select_page_mode(*ptr, View::PageMode::read); }, mode == View::PageMode::read,
+               {}, false, 0, "Read — view the page without editing");
+        button(v, r, {x + 136, y, 64, 30}, "Source",
+               [this, ptr] { select_page_mode(*ptr, View::PageMode::source); }, mode == View::PageMode::source,
+               {}, false, 0, action_label("preview", "Source — edit Markdown"));
+        return x + 208;
+    }
+
+    static std::optional<std::size_t> table_dimension(const std::string& value, std::size_t maximum) {
+        if (value.empty() || value.size() > 3 ||
+            value.find_first_not_of("0123456789") != std::string::npos)
+            return std::nullopt;
+        std::size_t number{};
+        for (const char digit : value)
+            number = number * 10 + static_cast<unsigned>(digit - '0');
+        if (!number || number > maximum)
+            return std::nullopt;
+        return number;
+    }
+
+    void table_picker_focus(View& v, int focus) {
+        if (!v.table_picker)
+            return;
+        auto& picker = *v.table_picker;
+        picker.columns.input_edit({});
+        picker.rows.input_edit({});
+        picker.focus = focus;
+        if (focus == 0)
+            picker.columns.select_all();
+        else if (focus == 1)
+            picker.rows.select_all();
+        ui::TextField::focus_input(focus == 0 ? &picker.columns : focus == 1 ? &picker.rows : nullptr);
+        seat_.update_text_input();
+    }
+
+    void open_table_picker(View& v) {
+        if (!v.session || v.showing_tasks || v.prompt || v.task_form || v.settings_open ||
+            v.theme_open || v.session->operation || v.session->deleted)
+            return;
+        if (!markdown_path(v.session->note.path)) {
+            v.status = "Tables can be inserted into Markdown notes.";
+            redraw();
+            return;
+        }
+        if (!v.preview || !v.editing_formatted)
+            select_page_mode(v, View::PageMode::live);
+        if (!v.preview || !v.editing_formatted || v.formatted->editor.composing())
+            return;
+        v.formatted->refresh();
+        v.table_picker.emplace();
+        auto& picker = *v.table_picker;
+        picker.session = v.session;
+        picker.version = v.session->document->version();
+        picker.generation = ++v.table_picker_generation;
+        picker.columns.set_accessible_name("Table columns (1 to 20)");
+        picker.rows.set_accessible_name("Table body rows (1 to 100)");
+        picker.columns.select_all();
+        table_picker_focus(v, 0);
+        trace_event({{"event", "table_picker_open"}, {"scratch", v.scratch}});
+        redraw();
+    }
+
+    void finish_table_picker(View& v, bool insert) {
+        if (!v.table_picker)
+            return;
+        auto& picker = *v.table_picker;
+        if (!insert) {
+            v.table_picker.reset();
+            ui::TextField::focus_input(nullptr);
+            trace_event({{"event", "table_picker_cancelled"}});
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        const auto columns = table_dimension(picker.columns.text(), 20);
+        const auto rows = table_dimension(picker.rows.text(), 100);
+        if (!columns || !rows) {
+            picker.error = "Enter 1–20 columns and 1–100 body rows.";
+            table_picker_focus(v, !columns ? 0 : 1);
+            redraw();
+            return;
+        }
+        if (v.session != picker.session || v.session->document->version() != picker.version ||
+            v.session->operation || v.session->conflict || v.session->deleted) {
+            picker.error = "The page changed. Cancel and try again.";
+            redraw();
+            return;
+        }
+        v.table_picker.reset();
+        ui::TextField::focus_input(nullptr);
+        const auto version = v.session->document->version();
+        v.formatted->insert_table(*rows, *columns);
+        v.status = v.formatted->error;
+        trace_event({{"event", "table_inserted"}, {"rows", *rows}, {"columns", *columns},
+                     {"changed", version != v.session->document->version()}, {"error", v.status}});
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void table_picker_key(View& v, const ui::KeyEvent& e) {
+        if (!v.table_picker)
+            return;
+        auto& picker = *v.table_picker;
+        if (e.keysym == XKB_KEY_Escape)
+            finish_table_picker(v, false);
+        else if (e.keysym == XKB_KEY_Tab)
+            table_picker_focus(v, (picker.focus + (e.modifiers.shift ? 3 : 1)) % 4);
+        else if (e.keysym == XKB_KEY_Return || e.keysym == XKB_KEY_KP_Enter ||
+                 (picker.focus >= 2 && e.keysym == XKB_KEY_space))
+            finish_table_picker(v, picker.focus != 2);
+        else if (e.modifiers.ctrl && (e.keysym == XKB_KEY_w || e.keysym == XKB_KEY_q)) {
+            finish_table_picker(v, false);
+            key(v, e);
+        } else if (picker.focus < 2) {
+            auto& field = picker.focus == 0 ? picker.columns : picker.rows;
+            if (e.keysym == XKB_KEY_Up || e.keysym == XKB_KEY_Down) {
+                const int maximum = picker.focus == 0 ? 20 : 100;
+                const int number = static_cast<int>(table_dimension(field.text(), maximum).value_or(1));
+                field.set_text(std::to_string(std::clamp(number + (e.keysym == XKB_KEY_Up ? 1 : -1), 1, maximum)));
+                field.select_all();
+            } else if (e.modifiers.ctrl && (e.keysym == XKB_KEY_v || e.keysym == XKB_KEY_V)) {
+                const auto types = clipboard_.types();
+                std::string type;
+                for (const auto* desired : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"})
+                    if (std::find(types.begin(), types.end(), desired) != types.end()) {
+                        type = desired;
+                        break;
+                    }
+                if (!type.empty()) {
+                    auto* ptr = &v;
+                    const auto generation = picker.generation;
+                    const int focus = picker.focus;
+                    clipboard_.read(type, [this, ptr, generation, focus](std::optional<std::string> bytes) {
+                        if (!live(ptr) || !ptr->table_picker ||
+                            ptr->table_picker->generation != generation || !bytes)
+                            return;
+                        if (bytes->size() <= 3 && bytes->find_first_not_of("0123456789") == std::string::npos) {
+                            auto& field = focus == 0 ? ptr->table_picker->columns : ptr->table_picker->rows;
+                            field.insert(*bytes);
+                        } else
+                            ptr->table_picker->error = "Paste a whole number within the displayed range.";
+                        seat_.update_text_input();
+                        redraw();
+                    });
+                }
+            } else if (e.modifiers.ctrl && (e.keysym == XKB_KEY_c || e.keysym == XKB_KEY_C ||
+                                             e.keysym == XKB_KEY_x || e.keysym == XKB_KEY_X)) {
+                const auto text = field.selected_text();
+                if (!text.empty()) {
+                    clipboard_.offer({{"text/plain;charset=utf-8", text}, {"text/plain", text}}, seat_.input_serial());
+                    if (e.keysym == XKB_KEY_x || e.keysym == XKB_KEY_X)
+                        field.cut();
+                }
+            } else if (e.input_edit)
+                field.input_edit(*e.input_edit);
+            else
+                field.key(e);
+        }
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void table_picker_pointer(View& v, const ui::PointerEvent& e) {
+        if (!v.table_picker)
+            return;
+        auto& picker = *v.table_picker;
+        if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left) {
+            if (inside(picker.columns.bounds(), e.x, e.y))
+                table_picker_focus(v, 0);
+            else if (inside(picker.rows.bounds(), e.x, e.y))
+                table_picker_focus(v, 1);
+            else {
+                for (std::size_t i = v.buttons.size(); i-- > picker.first_button;)
+                    if (inside(v.buttons[i].first, e.x, e.y)) {
+                        const auto action = v.buttons[i].second;
+                        action();
+                        return;
+                    }
+                return;
+            }
+        }
+        if (picker.focus == 0)
+            picker.columns.pointer(e);
+        else if (picker.focus == 1)
+            picker.rows.pointer(e);
+        seat_.update_text_input();
+    }
+
+    void draw_table_picker(View& v, ui::Renderer& r, float width, float height) {
+        if (!v.table_picker)
+            return;
+        v.tooltips.clear();
+        auto& picker = *v.table_picker;
+        auto* ptr = &v;
+        const float h = std::min(220.F, height - 24);
+        const float w = std::min(400.F, width - 24);
+        const ui::Rect box{(width - w) / 2, (height - h) / 2, w, h};
+        const bool compact = h < 200;
+        if (auto* frame = ui::AccessibleFrame::current())
+            frame->dialog("Insert table", box);
+        r.draw_shadow(box, ui::Corners::all(12), 12, palette_.background.with_alpha(.8F));
+        r.draw_box(box, {.fill = palette_.panel, .radius = ui::Corners::all(12),
+                         .border_width = 1, .border = palette_.accent});
+        draw_icon(r, {box.x + 18, box.y + 13, 22, 22}, Icon::table, palette_.accent, icon_style_);
+        r.draw_text("Insert table", box.x + 50, box.y + 14, 18, palette_.text, w - 70);
+        const float field_width = (w - 56) / 2;
+        const float field_y = box.y + (compact ? 58 : 68);
+        r.draw_text("Columns · 1–20", box.x + 20, field_y - 20, 12, palette_.muted, field_width);
+        r.draw_text("Body rows · 1–100", box.x + 36 + field_width, field_y - 20, 12,
+                    palette_.muted, field_width);
+        if (seat_.keyboard_surface() == v.window->surface())
+            ui::TextField::focus_input(picker.focus == 0 ? &picker.columns : picker.focus == 1 ? &picker.rows : nullptr);
+        picker.columns.draw(r, {box.x + 20, field_y, field_width, 32}, 16,
+                            {palette_.background, picker.focus == 0 ? palette_.accent : palette_.muted,
+                             palette_.text, palette_.selection, palette_.accent});
+        picker.rows.draw(r, {box.x + 36 + field_width, field_y, field_width, 32}, 16,
+                         {palette_.background, picker.focus == 1 ? palette_.accent : palette_.muted,
+                          palette_.text, palette_.selection, palette_.accent});
+        r.draw_text("One header row is added above the body rows.", box.x + 20,
+                    field_y + (compact ? 38 : 44), 11, palette_.muted, w - 40);
+        r.draw_text(picker.error.empty() ? "Tab: next field · Enter: insert · Escape: cancel" : picker.error,
+                    box.x + 20, field_y + (compact ? 54 : 64), 11,
+                    picker.error.empty() ? palette_.muted : palette_.error, w - 40);
+        picker.first_button = v.buttons.size();
+        button(v, r, {box.right() - 198, box.bottom() - 40, 84, 28}, "Cancel",
+               [this, ptr] { finish_table_picker(*ptr, false); }, picker.focus == 2,
+               {}, false, 0, "Cancel table insertion (Escape)");
+        button(v, r, {box.right() - 104, box.bottom() - 40, 84, 28}, "Insert",
+               [this, ptr] { finish_table_picker(*ptr, true); }, picker.focus == 3,
+               {}, false, 0, "Insert the table (Enter)");
+    }
+
+    void formatting_controls(View& v, ui::Renderer& r, float x, float y, bool compact = false) {
+        auto* ptr = &v;
+        if (!compact) {
+            button(v, r, {x, y, 30, 30}, "B", [this, ptr] {
+                ptr->formatted->format(strong);
+                ptr->status = ptr->formatted->error;
+                seat_.update_text_input();
+            }, false, {}, false, 0, action_label("bold", "Bold"));
+            x += 36;
+            button(v, r, {x, y, 30, 30}, "I", [this, ptr] {
+                ptr->formatted->format(emphasis);
+                ptr->status = ptr->formatted->error;
+                seat_.update_text_input();
+            }, false, {}, false, 0, action_label("italic", "Italic"));
+            x += 36;
+        }
+        button(v, r, {x, y, 30, 30}, action_label("edit_link", "Edit link"),
+               [this, ptr] { formatted_link(*ptr); }, false, Icon::link);
+        x += 36;
+        button(v, r, {x, y, 30, 30}, action_label("insert_table", "Insert table"),
+               [this, ptr] { open_table_picker(*ptr); }, false, Icon::table);
     }
 
     void formatted_link(View& v) {
@@ -5194,10 +6022,10 @@ private:
                                        : 16;
                 const float line_height = size * 1.6F;
                 const bool list_item = block.kind == BlockKind::list_item;
-                const float indent = list_item && block.level > 1
-                                         ? std::min((block.level - 1) * 20.F,
-                                                    std::max(0.F, available - 60))
-                                         : 0;
+                const float indent =
+                    list_item && block.level > 1
+                        ? std::min((block.level - 1) * 20.F, std::max(0.F, available - 60))
+                        : 0;
                 const float content_start = indent + (block.task_checked ? 24.F : 0.F);
                 float x = content_start;
                 if (block.task_checked) {
@@ -5242,12 +6070,11 @@ private:
                             if (!p.w || !p.h)
                                 height = 32;
                             else
-                                height =
-                                    std::min(360.F, std::min(available - content_start,
-                                                           static_cast<float>(p.w)) *
-                                                        static_cast<float>(p.h) /
-                                                        static_cast<float>(p.w)) +
-                                    16;
+                                height = std::min(360.F, std::min(available - content_start,
+                                                                  static_cast<float>(p.w)) *
+                                                             static_cast<float>(p.h) /
+                                                             static_cast<float>(p.w)) +
+                                         16;
                         }
                         v.preview_pieces.push_back({run.text, run.target, run.flags,
                                                     30 + content_start, y,
@@ -5529,6 +6356,203 @@ private:
         r.pop_clip();
     }
 
+    void notebook_sidebar(View& v, ui::Renderer& r, float height) {
+        auto* ptr = &v;
+        const bool tree = v.query.empty() && v.notebook != "Journal";
+        const bool journal = v.query.empty() && v.notebook == "Journal";
+        r.fill_background({0, 116, 256, height - 146}, palette_.panel);
+        if (tree) {
+            button(v, r, {12, 128, 188, 30}, v.section.empty() ? "Unfiled pages" : v.section,
+                   [this, ptr] { toggle_menu(*ptr, View::Menu::sections); },
+                   v.menu == View::Menu::sections, {}, false, 18);
+            draw_icon(r, {174, 135, 16, 16}, Icon::chevron_down, palette_.muted, icon_style_);
+            button(v, r, {206, 128, 36, 30}, action_label("new_section", "New section"),
+                   [this, ptr] { new_section(*ptr); }, false, Icon::new_section);
+            button(v, r, {12, 166, 232, 28}, "Page actions…",
+                   [this, ptr] { toggle_menu(*ptr, View::Menu::pages); },
+                   v.menu == View::Menu::pages);
+        } else
+            r.draw_text(journal ? "JOURNAL" : "SEARCH RESULTS", 20, 137, 11, palette_.muted, 216);
+        std::vector<PageTreeRow> rows;
+        if (tree)
+            rows = page_tree(notes_, v.notebook, v.section, v.collapsed_pages);
+        else {
+            for (const auto& note : notes_)
+                if (journal ? note.notebook == v.notebook
+                            : v.search_matches.contains(note.path.string()))
+                    rows.push_back({&note, 0, false});
+            if (journal)
+                std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                    return a.note->created > b.note->created;
+                });
+        }
+        std::size_t groups = 0;
+        std::string previous_day;
+        if (journal)
+            for (const auto& row : rows) {
+                const auto day = short_date(row.note->created).substr(0, 10);
+                if (day != previous_day) {
+                    ++groups;
+                    previous_day = day;
+                }
+            }
+        previous_day.clear();
+        const float list_top = tree ? 206.F : 166.F;
+        const float row_height = tree ? 64.F : 86.F;
+        const float list_height = std::max(1.F, height - list_top - 44);
+        v.page_list_rect = {0, list_top, 256, list_height};
+        v.page_rows.clear();
+        v.list_scroll = std::clamp(v.list_scroll, 0.F,
+            std::max(0.F, static_cast<float>(rows.size()) * row_height +
+                          static_cast<float>(groups) * 28 - list_height));
+        r.push_clip(v.page_list_rect);
+        float y = list_top + 2 - v.list_scroll;
+        for (const auto& row : rows) {
+            const auto& note = *row.note;
+            if (journal) {
+                const auto day = short_date(note.created).substr(0, 10);
+                if (day != previous_day) {
+                    if (y + 28 > list_top && y < height - 44)
+                        r.draw_text(day, 22, y + 5, 11, palette_.accent, 210);
+                    y += 28;
+                    previous_day = day;
+                }
+            }
+            if (y + row_height - 8 > list_top && y < height - 44) {
+                const bool selected = v.session && v.session->note.id == note.id;
+                const float indent = tree ? static_cast<float>(std::min<std::size_t>(row.depth, 6)) * 14 : 0;
+                const ui::Rect card{12 + indent, y, 232 - indent, row_height - 8};
+                const auto hit = card.intersect(v.page_list_rect);
+                const bool hovered = v.pointer_inside && inside(card, v.pointer_x, v.pointer_y);
+                if (selected || hovered)
+                    r.draw_box(card, {.fill = mix_color(palette_.raised, palette_.accent,
+                                                       selected ? .12F : .04F),
+                                      .radius = ui::Corners::all(8),
+                                      .border_width = 1,
+                                      .border = mix_color(palette_.panel, palette_.accent,
+                                                         selected ? .28F : .10F),
+                                      .fill_bottom = palette_.panel});
+                if (selected)
+                    r.draw_box({card.x, card.y + 12, 3, card.height - 24},
+                               {.fill = palette_.accent, .radius = ui::Corners::all(1.5F)});
+                const float text_x = tree ? 44 + indent : 22;
+                r.draw_text(note.title, text_x, y + 10, 14,
+                            selected ? palette_.accent : palette_.text, 236 - text_x);
+                if (tree) {
+                    std::string snippet = note.body.substr(0, 120);
+                    std::replace(snippet.begin(), snippet.end(), '\n', ' ');
+                    r.draw_text(snippet.empty() ? "Empty page" : snippet, text_x, y + 34, 11,
+                                palette_.muted, 236 - text_x);
+                } else {
+                    r.draw_text(journal ? short_date(note.modified)
+                                        : note.notebook + (note.section.empty() ? "" : " / " + note.section),
+                                text_x, y + 36, 11, palette_.muted, 210);
+                    std::string snippet = note.body.substr(0, 120);
+                    std::replace(snippet.begin(), snippet.end(), '\n', ' ');
+                    r.draw_text(snippet, text_x, y + 54, 11, palette_.muted, 210);
+                }
+                const auto select = [this, ptr, note] { select_note(*ptr, note); };
+                v.buttons.emplace_back(hit, select);
+                v.tooltips.emplace_back(hit, "Open page: " + note.title);
+                rummage::core::AccessibleNode node;
+                node.id = "page-" + note.id;
+                node.name = note.title;
+                node.role = rummage::core::AccessibleRole::button;
+                node.selected = selected;
+                node.perform = [this, ptr, select](const rummage::core::AccessibleEdit& event) {
+                    if (!live(ptr) || event.kind != rummage::core::AccessibleEdit::Kind::activate)
+                        return false;
+                    select();
+                    return true;
+                };
+                r.accessible(std::move(node), hit);
+                if (tree) {
+                    // The disclosure remains a click target, not a drag handle.
+                    v.page_rows.emplace_back(
+                        ui::Rect{text_x - 2, y, 244 - text_x, row_height - 8}.intersect(v.page_list_rect), note.id);
+                    if (row.children) {
+                        const bool collapsed = v.collapsed_pages.contains(note.id);
+                        button(v, r, {16 + indent, y + 6, 24, 24},
+                               (collapsed ? "Expand subpages: " : "Collapse subpages: ") + note.title,
+                               [this, ptr, id = note.id] {
+                                   if (!ptr->collapsed_pages.erase(id))
+                                       ptr->collapsed_pages.insert(id);
+                                   redraw();
+                               }, false, collapsed ? Icon::chevron_down : Icon::chevron_up);
+                        v.buttons.back().first = v.buttons.back().first.intersect(v.page_list_rect);
+                    }
+                    if (v.page_dragging && v.pressed_page != note.id && hovered) {
+                        if (v.pointer_y < card.y + 16 || v.pointer_y > card.bottom() - 16) {
+                            const float line_y = v.pointer_y < card.y + 16 ? card.y : card.bottom();
+                            r.fill_rect({card.x, line_y, card.width, 2}, palette_.accent);
+                        } else
+                            r.draw_box(card, {.fill = ui::Color::rgba(0), .radius = ui::Corners::all(8),
+                                              .border_width = 2, .border = palette_.accent});
+                    }
+                }
+            }
+            y += row_height;
+        }
+        if (rows.empty()) {
+            r.draw_text(library_loaded_ ? (tree ? "No pages in this section." : "A place for your thoughts.")
+                                       : "Discovering notes…", 22, list_top + 19, 13, palette_.muted, 210);
+            r.draw_text(library_loaded_ ? "Create a page with Ctrl+N."
+                                       : "You can keep writing while notes load.",
+                        22, list_top + 44, 12, palette_.muted, 210);
+        }
+        r.pop_clip();
+    }
+
+    std::string page_breadcrumb(const View& v) const {
+        if (!v.session)
+            return v.notebook;
+        const auto& note = v.session->note;
+        std::string path = note.notebook;
+        if (!note.section.empty())
+            path += " / " + note.section;
+        std::vector<std::string> parents;
+        auto id = note.parent_id;
+        std::set<std::string> seen;
+        while (!id.empty() && seen.insert(id).second) {
+            const auto parent = std::find_if(notes_.begin(), notes_.end(),
+                [&](const Note& candidate) { return candidate.id == id; });
+            if (parent == notes_.end())
+                break;
+            parents.push_back(parent->title);
+            id = parent->parent_id;
+        }
+        for (auto it = parents.rbegin(); it != parents.rend(); ++it)
+            path += " / " + *it;
+        return path;
+    }
+
+    void draw_tooltip(View& v, ui::Renderer& r, float width, float height) {
+        std::string shown;
+        if (v.tooltips_enabled && !v.help && !v.tab_dragging && !v.page_dragging && v.pointer_inside) {
+            for (auto it = v.tooltips.rbegin(); it != v.tooltips.rend(); ++it) {
+                const auto& [rect, label] = *it;
+                if (!inside(rect, v.pointer_x, v.pointer_y))
+                    continue;
+                const float tw = std::min(width - 24,
+                    r.fonts().layout(label, 12, r.scale()).width / r.scale() + 20);
+                const float y = rect.bottom() + 36 <= height ? rect.bottom() + 6
+                                                            : std::max(8.F, rect.y - 34);
+                const ui::Rect tip{std::clamp(rect.x, 12.F, width - tw - 12), y, tw, 28};
+                r.draw_shadow(tip, ui::Corners::all(5), 4, palette_.background);
+                r.draw_box(tip, {.fill = palette_.raised, .radius = ui::Corners::all(5),
+                                 .border_width = 1, .border = palette_.muted});
+                r.draw_text(label, tip.x + 10, tip.y + 6, 12, palette_.text, tw - 20);
+                shown = label;
+                break;
+            }
+        }
+        if (shown != v.shown_tooltip) {
+            v.shown_tooltip = shown;
+            if (!shown.empty())
+                trace_event({{"event", "tooltip_shown"}, {"label", shown}, {"scratch", v.scratch}});
+        }
+    }
+
     void draw(View& v, ui::Renderer& r, ui::Rect bounds) {
         ui::AccessibleFrame accessible(accessibility_.active());
         v.buttons.clear();
@@ -5566,24 +6590,26 @@ private:
                         break;
                     }
             });
-            button(v, r, {width - 46, 8, 28, 30}, "×", [ptr] { ptr->window->close(); });
+            button(v, r, {width - 46, 8, 28, 30}, "Close scratch window",
+                   [ptr] { ptr->window->close(); }, false, Icon::close);
             if (!v.showing_tasks) {
                 button(
-                    v, r, {16, 50, width - 32, 32}, "Save to: " + v.notebook,
+                    v, r, {16, height < 280 ? 44.F : 50.F, width - 32, 32}, "Save to: " + v.notebook,
                     [this, ptr] { toggle_menu(*ptr, View::Menu::scratch_notebooks); },
                     v.menu == View::Menu::scratch_notebooks, {}, false, 28);
-                draw_icon(r, {width - 44, 57, 18, 18}, Icon::chevron_down, palette_.muted,
+                draw_icon(r, {width - 44, height < 280 ? 51.F : 57.F, 18, 18}, Icon::chevron_down, palette_.muted,
                           icon_style_);
-                note_title(20, 94, 16);
+                note_title(20, height < 280 ? 76.F : 94.F, 16);
             }
-            v.editor_rect = {0, 138, width, height - 172};
-            if (v.preview && !v.showing_tasks && markdown_path(v.session->note.path)) {
-                button(
-                    v, r, {16, 130, 160, 28},
-                    v.editing_formatted ? "Read-only preview" : "Edit formatted",
-                    [this, ptr] { toggle_formatted(*ptr); }, v.editing_formatted);
-                v.editor_rect = {0, 166, width, height - 200};
+            const float mode_y = height < 280 ? 110.F : 136.F;
+            float editor_top = height < 280 ? 112.F : 138.F;
+            if (!v.showing_tasks && markdown_path(v.session->note.path)) {
+                const float controls_x = mode_selector(v, r, 16, mode_y);
+                if (v.preview && v.editing_formatted)
+                    formatting_controls(v, r, controls_x, mode_y, width < 400);
+                editor_top = mode_y + 38;
             }
+            v.editor_rect = {0, editor_top, width, std::max(1.F, height - editor_top - 34)};
         } else {
             button(
                 v, r, {140, 12, 68, 30}, "Notes",
@@ -5621,142 +6647,34 @@ private:
                     [this, ptr] { new_note(*ptr); }, false, Icon::new_note);
             }
             if (!v.showing_tasks) {
-                r.fill_background({0, 116, 256, height - 146}, palette_.panel);
-                r.draw_text(v.query.empty() ? "ENTRIES" : "SEARCH RESULTS", 20, 137, 11,
-                            palette_.muted, 180);
-                std::vector<const Note*> filtered;
-                for (auto& note : notes_) {
-                    if (v.query.empty() ? note.notebook == v.notebook
-                                        : v.search_matches.contains(note.path.string()))
-                        filtered.push_back(&note);
-                }
-                if (v.query.empty() && v.notebook == "Journal")
-                    std::stable_sort(
-                        filtered.begin(), filtered.end(),
-                        [](const Note* a, const Note* b) { return a->created > b->created; });
-                std::size_t groups = 0;
-                std::string previous_day;
-                if (v.query.empty() && v.notebook == "Journal")
-                    for (auto* note : filtered) {
-                        auto day = short_date(note->created).substr(0, 10);
-                        if (day != previous_day) {
-                            ++groups;
-                            previous_day = day;
-                        }
-                    }
-                previous_day.clear();
-                float list_height = std::max(1.F, height - 210);
-                v.list_scroll =
-                    std::min(v.list_scroll,
-                             std::max(0.F, static_cast<float>(filtered.size()) * 86 +
-                                               static_cast<float>(groups) * 28 - list_height));
-                r.push_clip({0, 166, 256, list_height});
-                float y = 168 - v.list_scroll;
-                for (auto* note_ptr : filtered) {
-                    const auto& note = *note_ptr;
-                    if (v.query.empty() && v.notebook == "Journal") {
-                        auto day = short_date(note.created).substr(0, 10);
-                        if (day != previous_day) {
-                            if (y >= 166 && y < height - 44)
-                                r.draw_text(day, 22, y + 5, 11, palette_.accent, 210);
-                            y += 28;
-                            previous_day = day;
-                        }
-                    }
-                    if (y + 78 > 166 && y < height - 44) {
-                        bool selected = v.session && !v.session->note.path.empty() &&
-                                        v.session->note.path == note.path;
-                        ui::Rect card{12, y, 232, 78};
-                        const bool hovered =
-                            v.pointer_inside && inside(card, v.pointer_x, v.pointer_y);
-                        if (selected || hovered)
-                            r.draw_box(card, {.fill = mix_color(palette_.raised, palette_.accent,
-                                                                selected ? .12F : .04F),
-                                              .radius = ui::Corners::all(10),
-                                              .border_width = 1,
-                                              .border = mix_color(palette_.panel, palette_.accent,
-                                                                  selected ? .28F : .10F),
-                                              .fill_bottom = palette_.panel});
-                        if (selected)
-                            r.draw_box({card.x, card.y + 16, 3, card.height - 32},
-                                       {.fill = palette_.accent, .radius = ui::Corners::all(1.5F)});
-                        r.draw_text(note.title, 22, y + 12, 14,
-                                    selected ? palette_.accent : palette_.text, 210);
-                        r.draw_text(short_date(note.modified), 22, y + 36, 11, palette_.muted, 210);
-                        std::string snippet = note.body.substr(0, 120);
-                        std::replace(snippet.begin(), snippet.end(), '\n', ' ');
-                        r.draw_text(snippet, 22, y + 54, 11, palette_.muted, 210);
-                        v.buttons.emplace_back(card.intersect({0, 166, 256, list_height}),
-                                               [this, ptr, note] { select_note(*ptr, note); });
-                    }
-                    y += 86;
-                }
-                if (filtered.empty()) {
-                    r.draw_text(
-                        library_loaded_ ? "A place for your thoughts." : "Discovering notes…", 22,
-                        185, 13, palette_.muted, 210);
-                    r.draw_text(library_loaded_ ? "Create an entry with Ctrl+N."
-                                                : "You can keep writing while notes load.",
-                                22, 210, 12, palette_.muted, 210);
-                }
-                r.pop_clip();
+                notebook_sidebar(v, r, height);
                 note_title(284, 131, 23);
                 if (v.session) {
                     auto stamp = v.session->note.created.empty()
                                      ? "New note"
                                      : short_date(v.session->note.created);
-                    r.draw_text(v.notebook + "   /   " + stamp, 285, 168, 12, palette_.muted,
+                    r.draw_text(page_breadcrumb(v) + "   /   " + stamp, 285, 168, 12, palette_.muted,
                                 width - 330);
                 }
-                float tx = 282;
-                auto toolbutton = [&](const std::string& label, Icon icon,
-                                      std::function<void()> action, bool selected = false) {
-                    button(v, r, {tx, 200, 34, 32}, label, std::move(action), selected, icon);
-                    tx += 42;
+                const bool markdown = markdown_path(v.session->note.path);
+                float tx = markdown ? mode_selector(v, r, 282, 200) : 282;
+                auto toolbutton = [&](const std::string& label, Icon icon, std::function<void()> action) {
+                    button(v, r, {tx, 200, 30, 30}, label, std::move(action), false, icon);
+                    tx += 38;
                 };
-                toolbutton(
-                    action_label("preview", v.preview ? "Source" : "Preview"),
-                    v.preview ? Icon::source : Icon::preview,
-                    [this, ptr] {
-                        if (ptr->preview && ptr->editing_formatted)
-                            ptr->editor->select(ptr->formatted->source_anchor(),
-                                                ptr->formatted->source_cursor());
-                        ptr->preview = !ptr->preview;
-                        if (ptr->preview && ptr->editing_formatted)
-                            ptr->formatted->select_source(ptr->editor->cursor, ptr->editor->anchor);
-                        seat_.update_text_input();
-                    },
-                    v.preview);
-                if (v.preview && markdown_path(v.session->note.path))
-                    toolbutton(
-                        v.editing_formatted ? "Read-only preview" : "Edit formatted", Icon::rename,
-                        [this, ptr] { toggle_formatted(*ptr); }, v.editing_formatted);
                 toolbutton(action_label("check", "Check code"), Icon::check,
                            [this, ptr] { tool(*ptr, false); });
                 toolbutton(action_label("format", "Format all code blocks"), Icon::format,
                            [this, ptr] { tool(*ptr, true); });
                 toolbutton(action_label("history", "Revision history"), Icon::history,
                            [this, ptr] { history(*ptr); });
-                toolbutton(action_label("rename", "Rename"), Icon::rename,
-                           [this, ptr] { rename(*ptr); });
-                toolbutton("Move to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
-                toolbutton("Move to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
-                if (v.preview && v.editing_formatted) {
-                    button(v, r, {tx, 200, 30, 32}, "B", [this, ptr] {
-                        ptr->formatted->format(strong);
-                        ptr->status = ptr->formatted->error;
-                        seat_.update_text_input();
-                    });
-                    tx += 34;
-                    button(v, r, {tx, 200, 30, 32}, "I", [this, ptr] {
-                        ptr->formatted->format(emphasis);
-                        ptr->status = ptr->formatted->error;
-                        seat_.update_text_input();
-                    });
-                    tx += 34;
-                    button(v, r, {tx, 200, 48, 32}, "Link", [this, ptr] { formatted_link(*ptr); });
-                }
-                v.editor_rect = {268, 244, width - 280, height - 282};
+                toolbutton("Move page to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
+                toolbutton("Move page to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
+                const bool live_edit = markdown && v.preview && v.editing_formatted;
+                if (live_edit)
+                    formatting_controls(v, r, 282, 240);
+                const float editor_top = live_edit ? 284.F : 244.F;
+                v.editor_rect = {268, editor_top, width - 280, height - editor_top - 38};
             }
         }
         if (v.showing_tasks) {
@@ -5791,12 +6709,12 @@ private:
                               palette_.panel);
             r.draw_text(v.panel_title, v.editor_rect.x + 16, top + 12, 12, palette_.accent,
                         width - v.editor_rect.x - 180);
-            button(v, r, {width - 54, top + 5, 34, 28}, "×", [ptr] {
+            button(v, r, {width - 54, top + 5, 34, 28}, "Close panel", [ptr] {
                 ptr->tool_cancel.request_stop();
                 ++ptr->tool_generation;
                 ptr->panel_lines.clear();
                 ptr->apply_pending = {};
-            });
+            }, false, Icon::close);
             if (v.apply_pending)
                 button(v, r, {width - 144, top + 5, 82, 28}, "Apply", [ptr] {
                     auto action = ptr->apply_pending;
@@ -5833,7 +6751,7 @@ private:
                 [this, ptr](TaskViewAction action) { task_action(*ptr, std::move(action)); });
         } else if (v.editor) {
             v.editor->focused = seat_.keyboard_surface() == v.window->surface() && !v.prompt &&
-                                !v.task_form && !v.theme_open && !v.settings_open &&
+                                !v.task_form && !v.theme_open && !v.settings_open && !v.table_picker &&
                                 v.menu == View::Menu::none;
             if (v.preview && v.editing_formatted) {
                 v.formatted->editor.focused = v.editor->focused;
@@ -5875,25 +6793,11 @@ private:
             r.draw_text(std::to_string(v.session->document->line_count()) + " lines", width - 110,
                         height - 22, 11, palette_.muted, 100);
         menu_overlay(v, r, width, height);
-        if (v.menu == View::Menu::none && !v.prompt && !v.help && !v.settings_open &&
-            !v.theme_open && !v.tab_dragging && v.pointer_inside) {
-            for (const auto& [rect, label] : v.tooltips)
-                if (inside(rect, v.pointer_x, v.pointer_y)) {
-                    const float tw = std::min(
-                        width - 24, r.fonts().layout(label, 12, r.scale()).width / r.scale() + 20);
-                    const ui::Rect tip{std::clamp(rect.x, 12.F, width - tw - 12),
-                                       std::min(rect.bottom() + 8, height - 40), tw, 28};
-                    r.draw_shadow(tip, ui::Corners::all(5), 4, palette_.background);
-                    r.draw_box(tip, {.fill = palette_.raised,
-                                     .radius = ui::Corners::all(5),
-                                     .border_width = 1,
-                                     .border = palette_.muted});
-                    r.draw_text(label, tip.x + 10, tip.y + 6, 12, palette_.text, tw - 20);
-                    break;
-                }
-        }
+        if (v.task_form)
+            v.tooltips.clear();
         draw_task_form(v, r, width, height);
         if (v.settings_open) {
+            v.tooltips.clear();
             v.settings_first_button = v.buttons.size();
             draw_settings_view(
                 v.settings, r, palette_, width, height,
@@ -5910,6 +6814,7 @@ private:
                 [this, ptr](SettingsAction action) { settings_action(*ptr, std::move(action)); });
         }
         if (v.theme_open) {
+            v.tooltips.clear();
             const auto dialog_generation = v.theme_dialog_generation;
             v.theme_first_button = v.buttons.size();
             draw_theme_view(
@@ -5932,6 +6837,7 @@ private:
                 });
         }
         if (v.prompt) {
+            v.tooltips.clear();
             ui::Rect box{std::max(12.F, (width - 440) / 2), std::max(48.F, (height - 150) / 2),
                          std::min(440.F, width - 24), 150};
             if (auto* frame = ui::AccessibleFrame::current())
@@ -5959,6 +6865,8 @@ private:
                             palette_.muted);
             }
         }
+        draw_table_picker(v, r, width, height);
+        draw_tooltip(v, r, width, height);
         accessibility_.update_window(
             v.scratch ? "scratch" : "main", v.scratch ? "NoTaker Scratch" : "NoTaker",
             std::move(accessible.nodes), seat_.keyboard_surface() == v.window->surface());

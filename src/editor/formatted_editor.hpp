@@ -28,6 +28,8 @@ public:
     void format(unsigned flag);
     std::string link_target();
     void set_link(const std::string& target);
+    // The header is additional to body_rows. Invalid dimensions leave source unchanged.
+    void insert_table(std::size_t body_rows = 3, std::size_t columns = 2);
 
 private:
     struct Mapping {
@@ -43,12 +45,35 @@ private:
         bool checked{}, source_only{}, task_toggle{};
     };
 
+    struct TableCell {
+        std::size_t begin{}, end{}, source_begin{}, source_end{}, table{}, column{};
+    };
+
+    struct TableRow {
+        std::size_t begin{}, end{}, table{}, first_cell{}, last_cell{};
+        bool header{};
+    };
+
+    struct Table {
+        std::size_t source_end{}, columns{}, begin{}, end{};
+    };
+
     std::shared_ptr<Document> source_;
     std::uint64_t version_{~std::uint64_t{0}};
     std::string original_, visible_;
     MarkdownDocument parsed_;
     std::vector<Mapping> mappings_;
     std::vector<Control> controls_;
+    std::vector<TableCell> cells_;
+    std::vector<Table> tables_;
+    std::vector<TableRow> table_rows_;
+    std::vector<float> cell_widths_, table_totals_, table_scroll_;
+    std::vector<std::vector<float>> column_widths_;
+    std::vector<std::pair<ui::Rect, std::size_t>> cell_hits_, table_hits_;
+    std::optional<std::size_t> dragging_cell_;
+    std::optional<std::pair<std::size_t, std::size_t>> last_table_selection_;
+    std::uint64_t measured_version_{~std::uint64_t{0}};
+    float measured_font_{}, measured_scale_{}, table_view_width_{};
     std::vector<std::pair<ui::Rect, std::size_t>> hits_;
     std::optional<std::size_t> focused_control_;
     std::optional<std::pair<std::size_t, std::size_t>> insertion_caret_;
@@ -59,5 +84,9 @@ private:
     void publish(const std::string&, bool);
     void build();
     void activate(const Control&, std::uint64_t version);
+    std::optional<std::size_t> cell_at(std::size_t begin, std::size_t end) const;
+    bool next_cell(bool backwards);
+    void layout_tables(ui::Renderer&, ui::Rect);
+    void draw_tables(ui::Renderer&, ui::Rect, const Palette&);
 };
 }  // namespace notaker

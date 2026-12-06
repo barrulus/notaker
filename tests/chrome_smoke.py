@@ -88,6 +88,10 @@ class ChromeScenario(Scenario):
         path = self.library / ".notaker" / "ui.json"
         return json.loads(path.read_text()) if path.exists() else {}
 
+    def notebook_order(self):
+        path = self.library / ".notaker" / "notebooks.json"
+        return json.loads(path.read_text()).get("order") if path.exists() else self.ui().get("notebook_order")
+
     def notebook_notes(self, notebook, marker):
         if notebook == "Journal":
             return self.notes_containing(marker)
@@ -317,7 +321,7 @@ class ChromeScenario(Scenario):
         expected = ["Journal", "Beta", "Alpha", "Gamma"]
         wait_for(
             "dragged notebook order persisted",
-            lambda: self.ui().get("notebook_order") == expected,
+            lambda: self.notebook_order() == expected,
         )
         self.screenshot("02-reordered-tabs")
         self.key("q", ctrl=True)
@@ -340,38 +344,38 @@ class ChromeScenario(Scenario):
             "Beta", "Selected the persisted second tab after restart.\n"
         )
         require(
-            self.ui().get("notebook_order") == expected,
+            self.notebook_order() == expected,
             "Tab order changed after restart",
         )
         self.record(
             "Dragging reorders overlapping tabs; restart retains order and the second visible tab selects Beta"
         )
 
-        self.hover("notaker", 299, 217, "03-preview-icon-tooltip")
+        self.hover("notaker", 388, 217, "03-read-mode-tooltip")
         prior = len(events(trace))
-        self.click("notaker", 299, 217)
+        self.click("notaker", 388, 217)
         wait_for(
-            "preview toolbar icon",
+            "read mode selector",
             lambda: any(
                 e.get("event") == "preview_ready" for e in events(trace)[prior:]
             ),
         )
         self.screenshot("04-icon-preview")
-        self.click("notaker", 299, 217)
-        self.click("notaker", 299 + 4 * 42, 217)
+        self.click("notaker", 450, 217)
+        self.key("F2")
         self.drag("notaker", self.tab_center(expected, "Gamma"), (90, 92))
         require(
-            self.ui().get("notebook_order") == expected,
+            self.notebook_order() == expected,
             "Modal rename prompt allowed notebook reorder",
         )
-        self.type_text("Renamed with toolbar icon")
+        self.type_text("Renamed with title action")
         self.key("Return")
         wait_for(
-            "rename toolbar icon",
-            lambda: "Renamed with toolbar icon" in beta_note.read_text(),
+            "rename title action",
+            lambda: "Renamed with title action" in beta_note.read_text(),
         )
         self.record(
-            "Compact toolbar icons expose hover help and retain preview/rename actions"
+            "Mode buttons expose hover help; title editing remains modal without a duplicate toolbar action"
         )
 
         original_theme = self.ui().get("light", False)

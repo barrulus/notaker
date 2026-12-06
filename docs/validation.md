@@ -220,3 +220,36 @@ python3 tests/settings_smoke.py --binary build/notaker \
 ```
 
 The chrome and formatting scenarios use the Settings dialog for icon/theme selection and automatic formatting. All test libraries and default-path configuration live in their temporary artifact directories.
+
+## Sections, subpages and formatted tables — 2026-12-06
+
+The Release build passes all **20 CTest suites** and the offscreen editor render check. This extension adds storage hierarchy and page-tree tests, plus coverage in the existing Git and formatted-editor suites. Storage checks exercise cycles, missing/cross-section parents, stale sidecar guards, unknown metadata preservation, source-file pages, complete subtree moves with incoming/outgoing links, and unchanged files after reopening. Git clone checks retain empty sections, stable parent IDs, page order and notebook order. Tree tests keep orphaned/cyclic imports visible and traverse 10,000 nested pages without recursion.
+
+The isolated hierarchy desktop scenario creates sections and subpages, promotes pages, drags to reorder and nest, rejects a parent-to-descendant cycle, searches collapsed children, moves a subtree, resizes to 760 pixels and reopens the library with portable ordering intact. See the [section and subpage screenshot](screenshots/notebook-hierarchy.png).
+
+The table desktop scenario edits cells from a source-mapped selection, escapes literal pipes in ordinary cell text, creates a row with Tab, checks undo/redo and mode switching, and verifies the wrapped toolbar at 760 pixels. The [narrow formatted editor](screenshots/formatted-tables.png) shows this layout. Unit/render tests additionally cover empty cells, column alignment, padding hit testing, CRLF, header-only tables, table insertion, protected separators and unsupported table fallbacks. The existing chrome and formatted-task desktop scenarios also pass after the extension.
+
+```sh
+python3 tests/notebook_hierarchy_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-hierarchy
+python3 tests/formatted_tables_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-tables
+```
+
+These are private software-rendered desktop checks, not physical-device or human accessibility acceptance. Journal remains chronological. Complex tables and unsafe inline-code delimiter edits retain source editing; freeform canvases, image manipulation and PDF annotation are outside this milestone.
+
+## Live-edit defaults and table controls — 2026-12-06
+
+The follow-up interface build passes all 20 CTest suites and the offscreen rendering checks. Tables now use measured cell geometry, a visible grid, shaded headers, active-cell borders and horizontal scrolling. Tests cover dimension bounds (including 1×1 and 100 body rows × 20 columns), insertion undo, narrow four-column layouts, wide-table keyboard reveal, long cell text and scrolling. Existing prose, right-to-left rendering and task controls retain their regression checks.
+
+`tests/live_edit_smoke.py` exercises the product's actual Live edit default in both main and Scratch windows. It checks invalid dimensions, cancellation, a chosen four-column/two-body-row table, cell editing, undo/redo, text-button and icon tooltips, mode switches, the 760-pixel layout, explicit Source-mode persistence, source-code files, and `::task` in Live edit. The chrome and formatted-note desktop scenarios also pass. Older source-oriented scripts now explicitly select Source through the UI when each window first opens; the new live-edit scenario bypasses that test-harness setup.
+
+```sh
+python3 tests/live_edit_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-live-edit
+```
+
+Screenshots show the [live editor](screenshots/live-edit.png), [dimension picker](screenshots/insert-table.png), and [narrow table layout](screenshots/formatted-tables.png). Tooltips explain controls and disappear while typing. The title-edit button and F2 remain; the duplicate toolbar Rename action is removed.

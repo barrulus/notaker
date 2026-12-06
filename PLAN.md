@@ -17,9 +17,15 @@ Completed gap work covers Markdown heading navigation, nested-fence tool editing
 
 ## Formatted editing extension — 2026-12-06
 
-Source mode remains authoritative. An opt-in formatted text editor maps rendered prose, headings, lists, inline styles, Markdown links and code text back to source ranges and uses the source document's undo/save history. Task fences render as buttons in both preview and formatted editing, opening the existing guarded task modal. Ordinary checklist controls update only their source marker. Tables and images retain explicit source-edit controls in the editable projection and normal rendering in preview.
+Source mode remains authoritative. An opt-in formatted text editor maps rendered prose, headings, lists, inline styles, Markdown links and code text back to source ranges and uses the source document's undo/save history. Task fences render as buttons in both preview and formatted editing, opening the existing guarded task modal. Ordinary checklist controls update only their source marker. Regular Markdown tables support cell editing, keyboard navigation and row insertion; images and unsupported table structures retain explicit source-edit controls and normal rendering in preview.
 
 Acceptance includes exact preservation of unrelated Markdown and unknown task fields; source/format mode round trips; task modal save/cancel and stale-source protection; checkbox undo; grapheme-boundary edits, escaped text, input-method composition, list continuation and aligned wrapping. Formatting commands initially operate within one paragraph. See `formatted_editor`, the offscreen editor test, and `tests/formatted_smoke.py` for automated coverage.
+
+## Notebook organisation extension — 2026-12-06
+
+Notebook folders now expose sections, manually ordered pages and collapsible subpages. Parent relationships use stable note IDs in existing metadata sidecars; section membership follows the file's folder. Explicit notebook/section creation writes small hidden markers so empty folders survive Git. Notebook tab order is portable content metadata, with legacy window-state order read as a fallback.
+
+The interface supports creating sections and subpages, promoting/nesting pages, moving siblings, and moving whole page subtrees between sections/notebooks. Missing parents and externally introduced cycles remain visible in the tree. Reorganisation preserves note text; subtree moves retain relative links through the existing recoverable move transaction. No cloud service or built-in Git transport is introduced. Freeform canvases, image manipulation and PDF annotation remain later milestones.
 
 ## Task prototype extension — 2026-12-04
 

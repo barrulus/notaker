@@ -1,5 +1,6 @@
 #include "formatted_editor.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -218,6 +219,227 @@ int main() {
         e.refresh();
         require(e.editor.selected() == "world",
                 "External prefix insertion remaps the rendered selection");
+        const std::string table_source =
+            "Before\n\n| Name | Details |\n| :--- | ---: |\n| Alice | **Ready** |\n| Bob |  |\n\nAfter\n";
+        source->reset(table_source);
+        e.refresh();
+        require(e.editor.document->text().find("Table — edit") == std::string::npos &&
+                    e.editor.document->text().find("Alice") != std::string::npos,
+                "Tables render editable cell text instead of Source placeholders");
+        select(e, "Name");
+        e.key(key(XKB_KEY_Home));
+        e.key(key(XKB_KEY_Down));
+        require(e.source_cursor() == source->text().find("Alice"),
+                "Down navigates to the same column in the next table row");
+        e.key(key(XKB_KEY_End));
+        require(e.source_cursor() == source->text().find("Alice") + 5,
+                "End stays at the current cell's content boundary");
+        e.key(key(XKB_KEY_Up));
+        require(e.source_cursor() == source->text().find("Name") + 4,
+                "Up preserves the closest character position in the previous cell");
+        select(e, "Ready");
+        e.insert("Set");
+        require(source->text().find("| Alice | **Set** |") != std::string::npos &&
+                    source->text().find("| :--- | ---: |") != std::string::npos,
+                "Cell edits preserve inline formatting and table alignment syntax");
+        e.key(key(XKB_KEY_z, true));
+        require(source->text() == table_source, "Cell undo restores exact table bytes");
+        select(e, "Alice");
+        e.insert("A|B");
+        require(source->text().find("| A\\|B |") != std::string::npos &&
+                    e.editor.document->text().find("A|B") != std::string::npos,
+                "Literal pipes cannot introduce new table columns");
+        e.key(key(XKB_KEY_Tab));
+        require(e.editor.selected() == "Ready", "Tab selects the next cell's visible content");
+        e.key(key(XKB_KEY_Tab, false, true));
+        require(e.editor.selected() == "A|B", "Shift Tab selects the previous cell");
+        e.key(key(XKB_KEY_Tab));
+        e.key(key(XKB_KEY_Tab));
+        require(e.editor.selected() == "Bob", "Tab advances to the following row");
+        e.key(key(XKB_KEY_Tab));
+        e.insert("two\nlines\tand | pipe");
+        require(source->text().find("two lines and \\| pipe") != std::string::npos &&
+                    source->text().find("\n\nAfter\n") != std::string::npos,
+                "Multiline paste into an empty cell preserves table and following prose");
+        const auto before_row = source->text();
+        e.key(key(XKB_KEY_Tab));
+        e.insert("New row");
+        require(source->text().find("|  New row|  |\n\nAfter") != std::string::npos,
+                "Tab from the last cell adds an editable row before following prose");
+        e.key(key(XKB_KEY_z, true));
+        e.key(key(XKB_KEY_z, true));
+        require(source->text() == before_row, "Appending a table row is separately undoable");
+        select(e, "A|B");
+        const auto cell_begin = e.editor.selection().first;
+        e.editor.select(cell_begin, cell_begin);
+        e.key(key(XKB_KEY_BackSpace));
+        require(source->text() == before_row && !e.error.empty(),
+                "Backspace at the first cell boundary cannot delete a table separator");
+        e.editor.select(cell_begin, e.editor.document->text().find("Bob") + 3);
+        e.insert("cross cell");
+        require(source->text() == before_row, "Cross-cell replacement cannot corrupt table syntax");
+
+        source->reset("| Left | Right |\r\n| --- | --- |\r\n");
+        e.refresh();
+        select(e, "Right");
+        e.key(key(XKB_KEY_Tab));
+        e.insert("body");
+        require(source->text() == "| Left | Right |\r\n| --- | --- |\r\n|  body|  |\r\n",
+                "A header-only CRLF table gains its first body row after its delimiter");
+        const auto frozen_table = source->text();
+        e.key(key(XKB_KEY_Tab));
+        e.can_edit = [] { return false; };
+        e.key(key(XKB_KEY_Tab));
+        e.insert_table();
+        require(source->text() == frozen_table, "Read-only tables cannot gain rows or new tables");
+        e.can_edit = {};
+
+        source->reset("|  |  |\n| --- | --- |\n|  |  |\n");
+        e.refresh();
+        require(e.editor.document->text().find("Table — edit") == std::string::npos,
+                "Empty header and body cells retain editable source mappings");
+        e.select_source(2, 2);
+        e.insert("Header");
+        require(source->text().find("Header") != std::string::npos,
+                "Empty header cells accept text");
+
+        source->reset("Paragraph");
+        e.refresh();
+        e.editor.select(4, 4);
+        e.insert_table();
+        require(source->text().starts_with("Paragraph\n\n| Column 1 | Column 2 |\n") &&
+                    e.editor.selected() == "Column 1",
+                "Insert table keeps the current paragraph intact and selects its first heading");
+        e.key(key(XKB_KEY_z, true));
+        require(source->text() == "Paragraph", "Table insertion is one source undo operation");
+
+        source->reset("Keep this paragraph");
+        e.refresh();
+        for (const auto dimensions : {std::pair{0U, 2U}, std::pair{101U, 2U},
+                                      std::pair{2U, 0U}, std::pair{2U, 21U}}) {
+            e.insert_table(dimensions.first, dimensions.second);
+            require(source->text() == "Keep this paragraph" && !source->can_undo() && !e.error.empty(),
+                    "Invalid dimensions cannot mutate source or add undo records");
+        }
+        e.insert_table(2, 4);
+        const auto sized = source->text();
+        const auto sized_parsed = parse_markdown(sized);
+        require(std::count_if(sized_parsed.blocks.begin(), sized_parsed.blocks.end(),
+                               [](const auto& block) { return block.kind == BlockKind::table_row; }) == 3 &&
+                    sized.find("| Column 1 | Column 2 | Column 3 | Column 4 |") != std::string::npos &&
+                    e.editor.selected() == "Column 1",
+                "Sized insertion creates four columns and exactly two body rows plus header");
+        e.key(key(XKB_KEY_z, true));
+        require(source->text() == "Keep this paragraph", "Sized insertion is one undo operation");
+        e.key(key(XKB_KEY_z, true, true));
+        require(source->text() == sized, "Sized table redo restores exact source");
+        source->reset("");
+        e.refresh();
+        e.insert_table(1, 1);
+        require(parse_markdown(source->text()).blocks.size() == 2 &&
+                    source->text().starts_with("| Column 1 |\n| --- |\n|  |"),
+                "One-column one-row tables are supported");
+        source->reset("");
+        e.refresh();
+        e.insert_table(100, 20);
+        require(parse_markdown(source->text()).blocks.size() == 101 &&
+                    source->text().find(" Column 20 |") != std::string::npos,
+                "Maximum bounded table dimensions retain all rows and columns");
+        e.key(key(XKB_KEY_z, true));
+        require(source->text().empty(), "Large table insertion also has a single undo record");
+
+        for (const auto& fixture : std::vector<std::string>{
+                 "| Left | Right |\n| --- | --- |\n",
+                 "Title\n=====\n",
+                 "```cpp\nint x;\n```\n"}) {
+            source->reset(fixture);
+            e.refresh();
+            e.editor.select(0, 0);
+            e.insert_table();
+            auto original_prefix = fixture;
+            original_prefix.pop_back();
+            require(source->text().starts_with(original_prefix + "\n\n| Column 1 |"),
+                    "Table insertion preserves header-only tables, setext headings and code fences");
+        }
+
+        source->reset("| One | Two |\n| --- | --- |\n| before | data |\n| --- | --- |\n| last | row |\n");
+        e.refresh();
+        select(e, "data");
+        e.key(key(XKB_KEY_Tab));
+        require(e.editor.selected() == "---", "Dashes in body cells do not split table navigation");
+        const auto dash_table = source->text();
+        e.insert("\\| & * café");
+        require(e.editor.document->text().find("\\| & * café") != std::string::npos,
+                "Cell punctuation and Unicode round-trip through escaped Markdown");
+        e.key(key(XKB_KEY_z, true));
+        require(source->text() == dash_table, "Escaped cell undo preserves bytes");
+
+        source->reset("| A | B |\n| --- | --- |\n| `code` | end |\n");
+        e.refresh();
+        const auto code_table = source->text();
+        select(e, "code");
+        e.insert("a|b");
+        require(source->text() == code_table && !e.error.empty(),
+                "Unsupported pipes in code cells leave their source unchanged");
+        e.insert("a\\|b");
+        require(source->text() == code_table,
+                "Backslash-pipe paste in a code cell cannot split the table");
+        e.insert("code\\");
+        const auto slash_table = source->text();
+        e.insert("|");
+        require(source->text() == slash_table && !e.error.empty(),
+                "Typing a pipe after a code-cell backslash cannot split the table");
+        select(e, "end");
+        e.set_link("https://example.test/a|b");
+        require(source->text().find("https://example.test/a%7Cb") != std::string::npos,
+                "Link destinations cannot introduce table columns");
+
+        source->reset("| A | B |\n| --- | --- |\n");
+        e.refresh();
+        e.key(key(XKB_KEY_a, true));
+        e.insert("");
+        require(source->text().empty(), "Select all can remove a header-only table");
+
+        for (const auto& value : {"- item", "+ item", "1. item", "2) item", "> quote"}) {
+            source->reset("A | B\n--- | ---\nC | D\n");
+            e.refresh();
+            select(e, "A");
+            e.insert(value);
+            require(e.error.empty() &&
+                        e.editor.document->text().find(value) != std::string::npos &&
+                        parse_markdown(source->text()).blocks.front().kind == BlockKind::table_row,
+                    "List markers in a first cell stay literal without outer pipes");
+        }
+        source->reset("A | B\n--- | ---\nC | D\n");
+        e.refresh();
+        select(e, "A");
+        e.insert("1");
+        e.insert(".");
+        e.insert(" item");
+        require(e.editor.document->text().find("1. item") != std::string::npos &&
+                    parse_markdown(source->text()).blocks.front().kind == BlockKind::table_row,
+                "Separately typed punctuation cannot complete a Markdown list marker");
+        const auto unbounded_table = source->text();
+        select(e, "1. item");
+        e.insert("    indented");
+        require(source->text() == unbounded_table && !e.error.empty(),
+                "Prospective parsing prevents first-cell indentation from destroying a table");
+        e.insert("");
+        require(source->text() == unbounded_table && !e.error.empty(),
+                "Removing a boundary-less header cell cannot silently drop a column");
+
+        for (const auto& fixture : std::vector<std::string>{
+                 "> | A | B |\n> | --- | --- |\n> | C | D |\n",
+                 "- A | B\n  --- | ---\n  C | D\n",
+                 "| A | B |\n| --- | --- |\n| only one |\n",
+                 "| A | B |\n| --- | --- |\n| ![picture](x.png) | text |\n",
+                 "| A | B |\n| --- | --- |\n| `a\\|b` | text |\n"}) {
+            source->reset(fixture);
+            e.refresh();
+            require(e.editor.document->text().find("Table — edit") != std::string::npos,
+                    "Complex tables retain the safe Source fallback");
+        }
+
         const std::vector<std::string> fixtures{
             "**bold** and plain",  "some *italic* [link](https://example.test)",
             "a &amp; b \\*c",      "👩‍💻 **你好** café",

@@ -75,6 +75,120 @@ int main(int argc, char** argv) {
             require(source->text().starts_with("- [x]"),
                     "Rendered checklist toggles its source marker");
         }
+        {
+            auto source = std::make_shared<Document>(
+                "| Name | Status |\n| --- | --- |\n| Alice | Open |\n| Bob |  |\n");
+            FormattedEditor table(source);
+            renderer.begin_frame(800, 500, 1, Palette{}.background);
+            table.draw(renderer, {0, 0, 800, 500}, Palette{});
+            renderer.end_frame();
+            const auto view = table.editor.document->text();
+            const auto name = view.find("Name"), alice = view.find("Alice"),
+                       status = view.find("Status"), open = view.find("Open");
+            const auto name_rect = table.editor.range_rects(name, name + 4).front();
+            const auto alice_rect = table.editor.range_rects(alice, alice + 5).front();
+            const auto status_rect = table.editor.range_rects(status, status + 6).front();
+            const auto open_rect = table.editor.range_rects(open, open + 4).front();
+            require(std::abs(name_rect.x - alice_rect.x) < 1 &&
+                        std::abs(status_rect.x - open_rect.x) < 1,
+                    "Formatted table cells align across header and body rows");
+            const auto padding = table.editor.range_rects(name + 4, name + 5).front();
+            table.pointer({.kind = ui::PointerEvent::Kind::press,
+                           .x = padding.x + padding.width * .6F,
+                           .y = padding.y + 5,
+                           .button = ui::PointerButton::left});
+            table.pointer({.kind = ui::PointerEvent::Kind::release});
+            table.insert("!");
+            require(source->text().starts_with("| Name! | Status |"),
+                    "Clicking table-cell padding places the caret at the content end");
+        }
+        {
+            auto source = std::make_shared<Document>(
+                "| Project | Owner | Due | State |\n| --- | --- | --- | --- |\n"
+                "| Desktop polish | Me | Today | Done |\n| Next | You | Tomorrow | Open |\n");
+            FormattedEditor table(source);
+            float editor_width = 480;
+            auto draw_table = [&] {
+                renderer.begin_frame(800, 500, 1, Palette{}.background);
+                table.draw(renderer, {0, 0, editor_width, 500}, Palette{});
+                renderer.end_frame();
+            };
+            ui::AccessibleFrame frame;
+            draw_table();
+            auto view = table.editor.document->text();
+            const auto project = view.find("Project"), state = view.find("State"),
+                       desktop = view.find("Desktop polish"), done = view.find("Done");
+            require(view.find("│") == std::string::npos,
+                    "Grid decoration is drawn, not mixed into editable text as pipe glyphs");
+            const auto a = table.editor.range_rects(project, project + 7).front();
+            const auto b = table.editor.range_rects(state, state + 5).front();
+            const auto c = table.editor.range_rects(desktop, desktop + 14).front();
+            const auto d = table.editor.range_rects(done, done + 4).front();
+            require(a.y == b.y && c.y == d.y && c.y > a.y + 35,
+                    "Four-column tables retain real padded rows in a narrow editor");
+            const auto header = std::find_if(frame.nodes.begin(), frame.nodes.end(),
+                                             [](const auto& node) {
+                                                 return node.name == "Header, column 1";
+                                             });
+            require(header != frame.nodes.end() && header->text == "Project" && header->editable,
+                    "Table cells expose labelled editable accessibility entries");
+            // Click the bottom padding of a body cell: it must still edit that
+            // cell rather than the projection's blank spacer line beneath it.
+            table.pointer({.kind = ui::PointerEvent::Kind::press,
+                           .x = c.x + 5,
+                           .y = c.y + 28,
+                           .button = ui::PointerButton::left});
+            table.pointer({.kind = ui::PointerEvent::Kind::release});
+            require(table.source_cursor() >= source->text().find("Desktop polish") &&
+                        table.source_cursor() <= source->text().find("Desktop polish") + 14,
+                    "Whole cell padding is a meaningful text hit target");
+
+            source->reset("");
+            table.refresh();
+            table.insert_table(1, 20);
+            view = table.editor.document->text();
+            auto last = view.find("Column 20");
+            table.editor.select(last, last + 9);
+            draw_table();
+            auto visible_last = table.editor.range_rects(last, last + 9).front();
+            require(visible_last.x >= 30 && visible_last.right() <= 450,
+                    "Selecting the last of twenty columns scrolls it into view");
+            editor_width = 320;
+            draw_table();
+            visible_last = table.editor.range_rects(last, last + 9).front();
+            require(visible_last.x >= 30 && visible_last.right() <= 290,
+                    "Narrowing the viewport keeps the unchanged selected far-right cell visible");
+            editor_width = 480;
+            const auto first = view.find("Column 1");
+            table.editor.select(first, first + 8);
+            draw_table();
+            const auto first_before = table.editor.range_rects(first, first + 8).front();
+            table.pointer({.kind = ui::PointerEvent::Kind::scroll,
+                           .x = 100, .y = first_before.y + 5, .scroll_y = 150,
+                           .modifiers = {.shift = true}});
+            draw_table();
+            const auto first_after = table.editor.range_rects(first, first + 8).front();
+            require(first_after.x < first_before.x - 100,
+                    "Shift-wheel moves wide tables horizontally without moving the caret");
+            table.editor.select(last, last + 9);
+            draw_table();
+            table.insert(std::string(120, 'W'));
+            draw_table();
+            view = table.editor.document->text();
+            const auto long_cell = view.find(std::string(120, 'W'));
+            const auto long_rects = table.editor.range_rects(long_cell, long_cell + 120);
+            require(long_rects.size() == 1,
+                    "Long cell content scrolls horizontally instead of breaking grid rows");
+            const auto caret = table.editor.range_rects(long_cell + 119, long_cell + 120).front();
+            require(caret.right() <= 450 && caret.right() >= 30,
+                    "Typing in a long cell reveals the text caret at the right edge");
+            editor_width = 320;
+            draw_table();
+            const auto resized_caret =
+                table.editor.range_rects(long_cell + 119, long_cell + 120).front();
+            require(resized_caret.right() <= 290 && resized_caret.right() >= 30,
+                    "Narrowing the viewport also reveals an unchanged caret inside a long cell");
+        }
         auto d = std::make_shared<Document>("אבג");
         Editor e(d);
         auto draw = [&] {

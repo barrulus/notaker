@@ -8,7 +8,7 @@ A native, local-first notebook and journal for Linux/Wayland. Keep notes, code s
 
 ## What you can do
 
-- **Organise notes into notebooks**, with a journal for everyday entries and search across your library.
+- **Organise notes into notebooks, sections and subpages**, with a journal for everyday entries and search across your library.
 - **Write Markdown or edit formatted text**, with checklists, links, images and file attachments.
 - **Capture quick thoughts in Scratch**, a small window that saves to the notebook you choose.
 - **Keep tasks inside your notes**, then manage their priorities, prerequisites and dates in Tasks and Calendar.
@@ -17,6 +17,8 @@ A native, local-first notebook and journal for Linux/Wayland. Keep notes, code s
 - **Adjust themes, transparency and shortcuts** for both main and scratch windows.
 
 No cloud service or proprietary note database is required. The application uses C++20 and a custom Rummage-derived interface, without Electron, Qt or GTK. Linux/Wayland is the implemented backend; Windows, macOS and X11 are not currently supported.
+
+CI builds installable packages for NixOS, Fedora 45, Ubuntu, Arch, Debian and openSUSE Tumbleweed. See [CI packages and Cachix setup](docs/building.md#continuous-integration).
 
 ## Build and run
 
@@ -40,7 +42,7 @@ The graphical application requires a Wayland compositor and OpenGL ES 3.0. See [
 
 ## Getting started
 
-The initial library is `~/Documents/NoTaker`. Select **Journal**, press **Ctrl+N** and start writing. Notes autosave; **Ctrl+S** creates a revision checkpoint. Press **Ctrl+P** for Markdown preview or **Ctrl+Shift+P** for formatted editing.
+The initial library is `~/Documents/NoTaker`. Select **Journal**, press **Ctrl+N** and start writing in **Live edit**. Notes autosave; **Ctrl+S** creates a revision checkpoint. Use the **Live edit / Read / Source** controls to switch modes; **Ctrl+P** switches to source and back.
 
 Open a particular library, or its scratch window:
 
@@ -67,3 +69,7 @@ The [documentation index](docs/README.md) also links to storage and recovery, th
 ## Development
 
 See [Building and development](docs/building.md#development) for test commands and development shells, [PLAN.md](PLAN.md) for architecture and milestones, and [validation results](docs/validation.md) for desktop and performance checks. [THIRD_PARTY.md](THIRD_PARTY.md) records dependency provenance and licences.
+
+## License
+
+NoTaker is licensed under the [MIT license](LICENSE). Third-party components retain their own licences; see [THIRD_PARTY.md](THIRD_PARTY.md) and the bundled highlighting notices.

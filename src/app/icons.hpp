@@ -20,7 +20,10 @@ enum class Icon {
     move,
     trash,
     new_notebook,
+    new_section,
     new_note,
+    table,
+    link,
     close,
     chevron_down,
     chevron_up,
@@ -129,6 +132,15 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
             case Icon::new_notebook:
                 shade.fill_box(4, 3, 15, 18);
                 break;
+            case Icon::new_section:
+                shade.fill_box(3, 7, 18, 13);
+                break;
+            case Icon::table:
+                shade.fill_box(3, 4, 18, 5, 1);
+                break;
+            case Icon::link:
+                shade.line(8, 16, 16, 8);
+                break;
             case Icon::move:
                 shade.fill_box(3, 8, 17, 11);
                 break;
@@ -233,6 +245,28 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
             p.box(4, 3, 15, 18, 2);
             p.line(8, 3, 8, 21);
             p.plus(13.5F, 12, 3);
+            break;
+        case Icon::new_section:
+            p.line(3, 7, 3, 20);
+            p.line(3, 20, 21, 20);
+            p.line(21, 20, 21, 7);
+            p.line(21, 7, 12, 7);
+            p.line(12, 7, 10, 4);
+            p.line(10, 4, 3, 4);
+            p.line(3, 4, 3, 7);
+            p.plus(12, 13.5F, 3);
+            break;
+        case Icon::table:
+            p.box(3, 4, 18, 16, 1);
+            p.line(3, 9, 21, 9);
+            p.line(3, 14.5F, 21, 14.5F);
+            p.line(9, 4, 9, 20);
+            p.line(15, 4, 15, 20);
+            break;
+        case Icon::link:
+            p.arc(8, 16, 4.5F, 0, 3 * pi / 2);
+            p.arc(16, 8, 4.5F, pi, 3 * pi / 2);
+            p.line(8, 16, 16, 8);
             break;
         case Icon::new_note:
             p.line(5, 3, 14, 3);

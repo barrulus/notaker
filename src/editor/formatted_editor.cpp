@@ -2,6 +2,7 @@
 #include "app/task_card.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <regex>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -15,6 +16,138 @@ std::string escaped(std::string_view text) {
         result += c;
     }
     return result;
+}
+
+struct TableRowSource {
+    std::size_t begin{}, end{}, table{};
+    bool header{};
+    std::vector<std::pair<std::size_t, std::size_t>> cells;
+};
+
+// MD4C identifies table rows, but its text callbacks omit empty cells. Recover
+// cell boundaries only on those verified rows; escaped pipes are cell content,
+// including inside code spans. Container tables retain the Source-mode fallback.
+std::vector<std::pair<std::size_t, std::size_t>> table_cells(std::string_view source,
+                                                           std::size_t begin,
+                                                           std::size_t end) {
+    const auto first = source.find_first_not_of(" \t\r", begin);
+    if (first == source.npos || first >= end || first - begin > 3 || source[first] == '>')
+        return {};
+    static const std::regex list_prefix(R"(^ {0,3}([-+*]|[0-9]{1,9}[.)])[ \t]+)");
+    if (std::regex_search(std::string(source.substr(begin, end - begin)), list_prefix))
+        return {};
+    std::vector<std::size_t> pipes;
+    for (auto at = begin; at < end; ++at) {
+        if (source[at] == '\\' && at + 1 < end)
+            ++at;
+        else if (source[at] == '|')
+            pipes.push_back(at);
+    }
+    if (pipes.empty())
+        return {};
+    auto content_begin = begin, content_end = end;
+    if (pipes.front() == first) {
+        content_begin = pipes.front() + 1;
+        pipes.erase(pipes.begin());
+    }
+    if (!pipes.empty() && source.substr(pipes.back() + 1, end - pipes.back() - 1)
+                                 .find_first_not_of(" \t\r") == source.npos) {
+        content_end = pipes.back();
+        pipes.pop_back();
+    }
+    std::vector<std::pair<std::size_t, std::size_t>> cells;
+    auto append = [&](std::size_t a, std::size_t b) {
+        while (a < b && (source[a] == ' ' || source[a] == '\t'))
+            ++a;
+        while (b > a && (source[b - 1] == ' ' || source[b - 1] == '\t' || source[b - 1] == '\r'))
+            --b;
+        cells.emplace_back(a, b);
+    };
+    for (const auto pipe : pipes) {
+        append(content_begin, pipe);
+        content_begin = pipe + 1;
+    }
+    append(content_begin, content_end);
+    return cells;
+}
+
+bool delimiter_row(std::string_view source, std::size_t begin, std::size_t end) {
+    const auto cells = table_cells(source, begin, end);
+    return !cells.empty() && std::all_of(cells.begin(), cells.end(), [&](auto cell) {
+        auto text = source.substr(cell.first, cell.second - cell.first);
+        if (text.starts_with(':'))
+            text.remove_prefix(1);
+        if (text.ends_with(':'))
+            text.remove_suffix(1);
+        return !text.empty() && text.find_first_not_of('-') == text.npos;
+    });
+}
+
+std::vector<std::optional<TableRowSource>> table_sources(const MarkdownDocument& parsed,
+                                                        std::string_view source) {
+    std::vector<std::optional<TableRowSource>> rows(parsed.blocks.size());
+    std::size_t previous_end = 0, table = 0, columns = 0;
+    bool in_table = false, previous_header = false;
+    auto line_end = [&](std::size_t begin) {
+        const auto end = source.find('\n', begin);
+        return end == source.npos ? source.size() : end;
+    };
+    for (std::size_t i = 0; i < parsed.blocks.size(); ++i) {
+        const auto& block = parsed.blocks[i];
+        if (block.kind != BlockKind::table_row) {
+            previous_end = block.source_end;
+            in_table = false;
+            continue;
+        }
+        std::size_t begin;
+        if (block.source_begin) {
+            const auto before = *block.source_begin ? source.rfind('\n', *block.source_begin - 1)
+                                                    : source.npos;
+            begin = before == source.npos ? 0 : before + 1;
+        } else {
+            begin = previous_end;
+            while (begin < source.size() && (source[begin] == '\n' || source[begin] == '\r'))
+                ++begin;
+            if (in_table && previous_header && delimiter_row(source, begin, line_end(begin)))
+                begin = std::min(source.size(), line_end(begin) + 1);
+        }
+        const auto end = line_end(begin);
+        const auto next = std::min(source.size(), end + 1);
+        auto expected_begin = std::min(source.size(), previous_end + 1);
+        if (previous_header)
+            expected_begin = std::min(source.size(), line_end(expected_begin) + 1);
+        const bool continuation = in_table && begin == expected_begin;
+        const bool header = !continuation && delimiter_row(source, next, line_end(next));
+        auto cells = table_cells(source, begin, end);
+        if (!continuation) {
+            ++table;
+            columns = cells.size();
+        }
+        const bool mapped = (header || continuation) && !cells.empty() && cells.size() == columns &&
+                            (!block.source_begin || (*block.source_begin >= begin &&
+                                                     block.source_end <= end)) &&
+                            std::none_of(block.runs.begin(), block.runs.end(),
+                                         [](const auto& run) {
+                                             return (run.flags & image) ||
+                                                    ((run.flags & inline_code) &&
+                                                     run.text.find('|') != std::string::npos);
+                                         });
+        if (mapped)
+            rows[i] = TableRowSource{begin, end, table - 1, header, std::move(cells)};
+        previous_end = end;
+        in_table = true;
+        previous_header = header;
+    }
+    // Keep an irregular table as one Source-mode object rather than allowing a
+    // navigation action to accidentally skip its unsupported rows.
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        if (parsed.blocks[i].kind == BlockKind::table_row && !rows[i]) {
+            for (auto j = i; j > 0 && parsed.blocks[j - 1].kind == BlockKind::table_row; --j)
+                rows[j - 1].reset();
+            for (auto j = i + 1; j < rows.size() && parsed.blocks[j].kind == BlockKind::table_row; ++j)
+                rows[j].reset();
+        }
+    return rows;
 }
 }  // namespace
 
@@ -59,6 +192,13 @@ std::size_t FormattedEditor::visible_offset(std::size_t at) const {
         if (at < map.source_begin)
             return map.begin;
         if (at <= map.source_end) {
+            if (!map.editable)
+                for (const auto& cell : cells_) {
+                    if (cell.begin == map.end)
+                        return cell.begin;
+                    if (cell.end == map.begin)
+                        return cell.end;
+                }
             if (map.end - map.begin == map.source_end - map.source_begin)
                 return map.begin + at - map.source_begin;
             return at == map.source_end ? map.end : map.begin;
@@ -101,9 +241,19 @@ void FormattedEditor::build() {
     version_ = source_->version();
     parsed_ = parse_markdown(original_);
     const auto tasks = parse_tasks(original_);
+    const auto table_rows = table_sources(parsed_, original_);
     visible_.clear();
     mappings_.clear();
     controls_.clear();
+    cells_.clear();
+    tables_.clear();
+    table_rows_.clear();
+    cell_hits_.clear();
+    table_hits_.clear();
+    dragging_cell_.reset();
+    measured_version_ = ~std::uint64_t{0};
+    editor.spacers.clear();
+    editor.unwrapped_lines.clear();
     hits_.clear();
     focused_control_.reset();
     insertion_caret_.reset();
@@ -118,9 +268,15 @@ void FormattedEditor::build() {
     };
     std::size_t previous_end = 0;
     BlockKind previous_kind = BlockKind::paragraph;
+    std::size_t block_index = 0;
     for (const auto& block : parsed_.blocks) {
+        const auto& table_row = table_rows[block_index++];
         auto raw_begin = block.source_begin.value_or(previous_end);
         auto raw_end = block.source_end;
+        if (table_row) {
+            raw_begin = table_row->begin;
+            raw_end = table_row->end;
+        }
         if (!block.source_begin && block.task_marker)
             raw_begin = raw_end = std::min(*block.task_marker + 3, original_.size());
         else if (!block.source_begin && block.kind == BlockKind::list_item) {
@@ -157,7 +313,7 @@ void FormattedEditor::build() {
             line_begin = raw_begin;
         if (!visible_.empty()) {
             const auto separator =
-                previous_kind == BlockKind::list_item && block.kind == BlockKind::list_item
+                (previous_kind == BlockKind::list_item && block.kind == BlockKind::list_item)
                     ? "\n"
                     : "\n\n";
             append(
@@ -185,6 +341,35 @@ void FormattedEditor::build() {
                                  false,
                                  true});
             controls_.push_back({at + marker.size(), visible_.size(), task->task.id, label});
+        } else if (table_row) {
+            if (tables_.size() <= table_row->table)
+                tables_.resize(table_row->table + 1);
+            auto& table = tables_[table_row->table];
+            if (table_row->header)
+                table.begin = at;
+            table.source_end = table_row->end;
+            table.columns = table_row->cells.size();
+            const auto first_cell = cells_.size();
+            append(" ", raw_begin, table_row->cells.front().first, 0, false);
+            for (std::size_t column = 0; column < table_row->cells.size(); ++column) {
+                const auto [first, last] = table_row->cells[column];
+                const auto begin = visible_.size();
+                for (const auto& run : block.runs)
+                    if (run.source_begin && *run.source_begin >= first && run.source_end <= last)
+                        append(run.text, *run.source_begin, run.source_end,
+                               run.flags | (table_row->header ? strong : 0), true,
+                               run.flags & inline_code);
+                if (visible_.size() == begin)
+                    append(" ", first, last, table_row->header ? strong : 0);
+                cells_.push_back({begin, visible_.size(), first, last, table_row->table, column});
+                const auto next = column + 1 < table_row->cells.size()
+                                      ? table_row->cells[column + 1].first
+                                      : raw_end;
+                append(" ", last, next, 0, false);
+            }
+            table.end = visible_.size();
+            table_rows_.push_back({at, table.end, table_row->table, first_cell, cells_.size(),
+                                   table_row->header});
         } else if (block.kind == BlockKind::table_row ||
                    std::any_of(block.runs.begin(), block.runs.end(),
                                [](const MarkdownRun& run) { return run.flags & image; })) {
@@ -278,12 +463,21 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
     if (can_edit && !can_edit())
         return {};
     const auto end = at + count;
-    if (count && at == 0 && end == visible_.size() && parsed_.blocks.size() > 1) {
+    if (count && at == 0 && end == visible_.size() &&
+        (parsed_.blocks.size() > 1 || !cells_.empty())) {
         const auto next = escaped(value);
         error.clear();
         source_->break_undo_group();
         publish(next, false);
         return visible_offset(next.size());
+    }
+    const auto cell = cell_at(at, end);
+    if (!cell && std::any_of(tables_.begin(), tables_.end(), [&](const auto& table) {
+            return table.columns && (count ? at < table.end && end > table.begin
+                                           : at >= table.begin && at < table.end);
+        })) {
+        error = "Edit one table cell at a time. Use Tab to move between cells.";
+        return {};
     }
     auto insertion = !count && insertion_caret_ && insertion_caret_->first == at
                          ? insertion_caret_->second
@@ -324,14 +518,39 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
     }
     if (!count)
         for (const auto& map : mappings_)
-            if ((!map.editable && at >= map.begin && at < map.end) ||
+            if ((!map.editable && at >= map.begin && at < map.end && !cell) ||
                 (map.editable && !map.separator && at > map.begin && at < map.end &&
                  map.end - map.begin != map.source_end - map.source_begin)) {
                 error = "Use the task button or Source mode to edit this item.";
                 return {};
             }
     auto inserted = verbatim ? value : escaped(value);
-    if (!verbatim && value != "\n" && value.find('\n') != std::string::npos) {
+    if (cell) {
+        if (verbatim && value.find_first_of("`|") != std::string::npos) {
+            error = "Edit pipes and backticks inside code cells in Source mode.";
+            return {};
+        }
+        // A table cell is one Markdown source line. Pasting several lines keeps
+        // their words in this cell, and literal pipes never create extra columns.
+        std::string single_line;
+        for (std::size_t i = 0; i < inserted.size(); ++i) {
+            if (inserted[i] == '\r' && i + 1 < inserted.size() && inserted[i + 1] == '\n')
+                continue;
+            if (inserted[i] == '\n' || inserted[i] == '\r' || inserted[i] == '\t')
+                single_line += ' ';
+            else {
+                if (inserted[i] == '|' ||
+                    (!verbatim && std::string_view("-+.)").find(inserted[i]) != std::string_view::npos))
+                    single_line += '\\';
+                single_line += inserted[i];
+            }
+        }
+        inserted = std::move(single_line);
+        // Empty cells expose a selectable space, but have no source payload.
+        const auto& active = cells_[*cell];
+        if (active.source_begin == active.source_end)
+            insertion = active.source_begin;
+    } else if (!verbatim && value != "\n" && value.find('\n') != std::string::npos) {
         std::string multiline;
         for (std::size_t i = 0; i < inserted.size(); ++i) {
             if (inserted[i] == '\r' && i + 1 < inserted.size() && inserted[i + 1] == '\n')
@@ -355,7 +574,7 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
                 caret_trailing = newline.size() * 2;
                 break;
             }
-    if (value == "\n" && !verbatim) {
+    if (value == "\n" && !verbatim && !cell) {
         const auto line_end = original_.find('\n', insertion);
         const auto before = original_.rfind('\n', insertion ? insertion - 1 : 0);
         const auto line_begin = before == std::string::npos ? 0 : before + 1;
@@ -431,6 +650,24 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
     }
     next.insert(caret, inserted);
     caret += inserted.size() - caret_trailing;
+    if (cell) {
+        // Markdown block syntax is context-sensitive, especially when a table
+        // omits its outer pipes. Never accept a cell edit that changes the
+        // table's shape or turns it into a list, code block, or paragraph.
+        auto shape = [](const MarkdownDocument& parsed, const std::string& text) {
+            const auto rows = table_sources(parsed, text);
+            std::vector<std::pair<std::size_t, std::size_t>> result;
+            for (std::size_t i = 0; i < rows.size(); ++i)
+                if (parsed.blocks[i].kind == BlockKind::table_row)
+                    result.emplace_back(rows[i] ? rows[i]->table + 1 : 0,
+                                        rows[i] ? rows[i]->cells.size() : 0);
+            return result;
+        };
+        if (shape(parsed_, original_) != shape(parse_markdown(next), next)) {
+            error = "This edit would change the table structure. Use Source mode instead.";
+            return {};
+        }
+    }
     error.clear();
     publish(next, group);
     const auto visible_caret = visible_offset(caret);
@@ -530,7 +767,7 @@ void FormattedEditor::set_link(const std::string& target) {
         }
     std::string destination;
     for (unsigned char c : target) {
-        if (c <= 32 || c == '(' || c == ')' || c == '\\' || c == '<' || c == '>') {
+        if (c <= 32 || c == '(' || c == ')' || c == '\\' || c == '<' || c == '>' || c == '|') {
             constexpr auto hex = "0123456789ABCDEF";
             destination += '%';
             destination += hex[c >> 4];
@@ -546,8 +783,200 @@ void FormattedEditor::set_link(const std::string& target) {
     editor.select(begin, end);
 }
 
+std::optional<std::size_t> FormattedEditor::cell_at(std::size_t begin, std::size_t end) const {
+    for (std::size_t i = 0; i < cells_.size(); ++i)
+        if (begin >= cells_[i].begin && end <= cells_[i].end)
+            return i;
+    return {};
+}
+
+bool FormattedEditor::next_cell(bool backwards) {
+    const auto [begin, end] = editor.selection();
+    const auto current = cell_at(begin, end);
+    if (!current)
+        return false;
+    if (editor.composing()) {
+        error = "Finish composing text before moving to another cell.";
+        return true;
+    }
+    source_->break_undo_group();
+    insertion_caret_.reset();
+    focused_control_.reset();
+    const auto table_id = cells_[*current].table;
+    if (backwards) {
+        if (*current && cells_[*current - 1].table == table_id)
+            editor.select(cells_[*current - 1].begin, cells_[*current - 1].end);
+        return true;
+    }
+    if (*current + 1 < cells_.size() && cells_[*current + 1].table == table_id) {
+        editor.select(cells_[*current + 1].begin, cells_[*current + 1].end);
+        return true;
+    }
+    if (can_edit && !can_edit())
+        return true;
+    const auto table = tables_[table_id];
+    const std::string newline = original_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+    auto at = table.source_end;
+    if (at && original_[at - 1] == '\r')
+        --at;
+    // A header-only table ends after its delimiter, not after its header text.
+    const auto next_line = original_.find('\n', at);
+    if (next_line != std::string::npos) {
+        auto delimiter_end = original_.find('\n', next_line + 1);
+        if (delimiter_end == std::string::npos)
+            delimiter_end = original_.size();
+        if (delimiter_row(original_, next_line + 1, delimiter_end)) {
+            at = delimiter_end;
+            if (at && original_[at - 1] == '\r')
+                --at;
+        }
+    }
+    std::string row = "|";
+    for (std::size_t column = 0; column < table.columns; ++column)
+        row += "  |";
+    auto next = original_;
+    next.insert(at, newline + row);
+    publish(next, false);
+    // Select the empty first cell so the next typed character replaces its hint.
+    const auto target = at + newline.size() + 1;
+    for (const auto& cell : cells_)
+        if (cell.source_begin >= target) {
+            editor.select(cell.begin, cell.end);
+            break;
+        }
+    return true;
+}
+
+void FormattedEditor::insert_table(std::size_t body_rows, std::size_t columns) {
+    refresh();
+    if (can_edit && !can_edit())
+        return;
+    if (body_rows < 1 || body_rows > 100 || columns < 1 || columns > 20) {
+        error = "Choose 1–100 body rows and 1–20 columns. A header row is included.";
+        return;
+    }
+    if (editor.composing()) {
+        error = "Finish composing text before inserting a table.";
+        return;
+    }
+    const std::string newline = original_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+    // Insert after the current block instead of splitting inline formatting,
+    // lists, an existing table, or a fenced block at the caret.
+    const auto cursor = source_cursor();
+    auto at = original_.size();
+    const auto table_rows = table_sources(parsed_, original_);
+    for (std::size_t i = 0; i < parsed_.blocks.size(); ++i) {
+        const auto& block = parsed_.blocks[i];
+        if (cursor <= block.source_end) {
+            auto last = block.source_end;
+            if (block.kind == BlockKind::list_item || block.kind == BlockKind::quote) {
+                error = "Insert a table from a normal paragraph outside lists and quotes.";
+                return;
+            }
+            if (block.kind == BlockKind::code &&
+                std::any_of(parsed_.fences.begin(), parsed_.fences.end(), [&](const auto& fence) {
+                    return !fence.closed && cursor >= fence.open_begin;
+                })) {
+                error = "Close the code fence before inserting a table after it.";
+                return;
+            }
+            if (table_rows[i]) {
+                const auto table = table_rows[i]->table;
+                last = table_rows[i]->end;
+                while (i + 1 < table_rows.size() && table_rows[i + 1] &&
+                       table_rows[i + 1]->table == table)
+                    last = table_rows[++i]->end;
+                // Preserve the delimiter of a header-only table.
+                const auto next_line = original_.find('\n', last);
+                if (table_rows[i]->header && next_line != std::string::npos) {
+                    const auto end = original_.find('\n', next_line + 1);
+                    last = end == std::string::npos ? original_.size() : end;
+                }
+            } else if (block.kind == BlockKind::table_row) {
+                error = "Insert a table outside this complex table, or use Source mode.";
+                return;
+            }
+            if (last && original_[last - 1] == '\n')
+                --last;
+            auto end = original_.find('\n', last);
+            if (block.kind == BlockKind::heading && end != std::string::npos) {
+                const auto underline_end = original_.find('\n', end + 1);
+                const auto underline = original_.substr(
+                    end + 1, (underline_end == std::string::npos ? original_.size() : underline_end) - end - 1);
+                static const std::regex setext(R"(^ {0,3}(=+|-+)[ \t\r]*$)");
+                if (std::regex_match(underline, setext))
+                    end = underline_end;
+            }
+            at = end == std::string::npos ? original_.size() : end;
+            if (at && original_[at - 1] == '\r')
+                --at;
+            break;
+        }
+    }
+    std::string table = "|";
+    for (std::size_t column = 1; column <= columns; ++column)
+        table += " Column " + std::to_string(column) + " |";
+    table += newline + "|";
+    for (std::size_t column = 0; column < columns; ++column)
+        table += " --- |";
+    for (std::size_t row = 0; row < body_rows; ++row) {
+        table += newline + "|";
+        for (std::size_t column = 0; column < columns; ++column)
+            table += "  |";
+    }
+    const auto prefix = at ? newline + newline : std::string{};
+    const auto suffix = newline + newline;
+    auto next = original_;
+    next.insert(at, prefix + table + suffix);
+    source_->break_undo_group();
+    publish(next, false);
+    select_source(at + prefix.size() + 10, at + prefix.size() + 2);
+}
+
 bool FormattedEditor::key(const ui::KeyEvent& event) {
     refresh();
+    if (!event.modifiers.ctrl && !event.modifiers.alt) {
+        const auto selection = editor.selection();
+        if (const auto current = cell_at(selection.first, selection.second)) {
+            const auto& cell = cells_[*current];
+            std::optional<std::size_t> destination;
+            if (event.keysym == XKB_KEY_Home || event.keysym == XKB_KEY_End)
+                destination = event.keysym == XKB_KEY_Home ? cell.begin : cell.end;
+            else if (event.keysym == XKB_KEY_Up || event.keysym == XKB_KEY_Down) {
+                const auto row = std::find_if(table_rows_.begin(), table_rows_.end(),
+                                              [&](const auto& item) {
+                                                  return *current >= item.first_cell &&
+                                                         *current < item.last_cell;
+                                              });
+                if (row != table_rows_.end()) {
+                    auto next = row;
+                    if (event.keysym == XKB_KEY_Up && row != table_rows_.begin())
+                        --next;
+                    else if (event.keysym == XKB_KEY_Down && row + 1 != table_rows_.end())
+                        ++next;
+                    if (next != row && next->table == row->table) {
+                        const auto& target = cells_[next->first_cell + cell.column];
+                        auto at = target.begin;
+                        for (auto from = cell.begin; from < editor.cursor && at < target.end;
+                             from = editor.document->next_grapheme(from))
+                            at = editor.document->next_grapheme(at);
+                        destination = at;
+                    }
+                }
+            }
+            if (destination && !editor.composing()) {
+                source_->break_undo_group();
+                insertion_caret_.reset();
+                editor.select(event.modifiers.shift ? editor.anchor : *destination, *destination);
+                return true;
+            }
+        }
+    }
+    if (!event.modifiers.ctrl && !event.modifiers.alt &&
+        (event.keysym == XKB_KEY_Tab || event.keysym == XKB_KEY_ISO_Left_Tab ||
+         event.keysym == XKB_KEY_Return) &&
+        next_cell(event.modifiers.shift || event.keysym == XKB_KEY_ISO_Left_Tab))
+        return true;
     if (event.keysym == XKB_KEY_Tab && !event.modifiers.ctrl && !controls_.empty()) {
         auto index = focused_control_.value_or(event.modifiers.shift ? 0 : controls_.size() - 1);
         index = (index + controls_.size() + (event.modifiers.shift ? -1 : 1)) % controls_.size();
@@ -567,9 +996,190 @@ bool FormattedEditor::key(const ui::KeyEvent& event) {
     return editor.key(event);
 }
 
+void FormattedEditor::layout_tables(ui::Renderer& renderer, ui::Rect bounds) {
+    const bool viewport_changed = table_view_width_ != std::max(1.F, bounds.width - 60);
+    table_view_width_ = std::max(1.F, bounds.width - 60);
+    auto measure = [&](std::size_t begin, std::size_t end) {
+        float width = 0;
+        for (auto at = begin; at < end;) {
+            auto stop = end;
+            unsigned flags = 0;
+            for (const auto& format : editor.formats) {
+                if (format.begin > at)
+                    stop = std::min(stop, format.begin);
+                if (format.begin <= at && format.end > at) {
+                    flags |= format.flags;
+                    stop = std::min(stop, format.end);
+                }
+            }
+            const auto face = flags & inline_code                      ? ui::Typeface::monospace
+                              : (flags & strong) && (flags & emphasis) ? ui::Typeface::bold_italic
+                              : flags & strong                         ? ui::Typeface::bold
+                              : flags & emphasis                       ? ui::Typeface::italic
+                                                                       : ui::Typeface::proportional;
+            width += renderer.fonts()
+                         .layout_uncached(std::string_view(visible_).substr(at, stop - at),
+                                          editor.font_size, renderer.scale(), face)
+                         .width /
+                     renderer.scale();
+            at = stop;
+        }
+        return width;
+    };
+    const bool remeasure = measured_version_ != version_ || measured_font_ != editor.font_size ||
+                           measured_scale_ != renderer.scale();
+    if (remeasure) {
+        measured_version_ = version_;
+        measured_font_ = editor.font_size;
+        measured_scale_ = renderer.scale();
+        cell_widths_.resize(cells_.size());
+        column_widths_.clear();
+        for (const auto& table : tables_)
+            column_widths_.emplace_back(table.columns, 100.F);
+        for (std::size_t i = 0; i < cells_.size(); ++i) {
+            const auto& cell = cells_[i];
+            cell_widths_[i] = measure(cell.begin, cell.end);
+            auto& width = column_widths_[cell.table][cell.column];
+            width = std::max(width, cell_widths_[i] + 24);
+        }
+        table_totals_.clear();
+        for (const auto& widths : column_widths_)
+            table_totals_.push_back(std::accumulate(widths.begin(), widths.end(), 0.F));
+    }
+    table_scroll_.resize(tables_.size(), 0);
+    for (std::size_t i = 0; i < table_scroll_.size(); ++i)
+        table_scroll_[i] = std::clamp(table_scroll_[i], 0.F,
+                                    std::max(0.F, table_totals_[i] - table_view_width_));
+    const auto selection = editor.selection();
+    if (remeasure || viewport_changed || last_table_selection_ != selection) {
+        if (const auto active = cell_at(selection.first, selection.second)) {
+            const auto& cell = cells_[*active];
+            const auto& widths = column_widths_[cell.table];
+            float left = std::accumulate(widths.begin(), widths.begin() + cell.column, 0.F);
+            float right = left + std::min(widths[cell.column], table_view_width_);
+            if (selection.first == selection.second) {
+                left += 12 + measure(cell.begin, editor.cursor);
+                right = left + 3;
+            }
+            auto& scroll = table_scroll_[cell.table];
+            if (left < scroll)
+                scroll = left;
+            if (right > scroll + table_view_width_)
+                scroll = right - table_view_width_;
+            scroll = std::clamp(scroll, 0.F,
+                                std::max(0.F, table_totals_[cell.table] - table_view_width_));
+        }
+        last_table_selection_ = selection;
+    }
+    std::vector<EditorSpacer> spacers;
+    std::vector<EditorUnwrappedLine> lines;
+    for (const auto& row : table_rows_) {
+        spacers.push_back({row.begin, row.begin + 1, 12});
+        for (auto i = row.first_cell; i < row.last_cell; ++i) {
+            const auto& cell = cells_[i];
+            spacers.push_back({cell.end, cell.end + 1,
+                               column_widths_[cell.table][cell.column] - cell_widths_[i]});
+        }
+        lines.push_back({row.begin, row.end, -table_scroll_[row.table]});
+    }
+    if (editor.spacers != spacers || editor.unwrapped_lines != lines) {
+        editor.spacers = std::move(spacers);
+        editor.unwrapped_lines = std::move(lines);
+        editor.invalidate_layout();
+    }
+}
+
+void FormattedEditor::draw_tables(ui::Renderer& renderer, ui::Rect bounds, const Palette& palette) {
+    const ui::Rect viewport{bounds.x + 30, bounds.y, table_view_width_, bounds.height};
+    renderer.push_clip(viewport);
+    cell_hits_.clear();
+    table_hits_.clear();
+    const auto selection = editor.selection();
+    const auto active = cell_at(selection.first, selection.second);
+    std::vector<std::size_t> row_numbers(tables_.size());
+    for (const auto& row : table_rows_) {
+        const auto row_number = row_numbers[row.table]++;
+        bool row_hit = false;
+        for (auto i = row.first_cell; i < row.last_cell; ++i) {
+            const auto& cell = cells_[i];
+            const auto text = editor.range_rects(cell.begin, cell.end);
+            if (text.empty())
+                continue;
+            const ui::Rect rect{text.front().x - 12, text.front().y - 8,
+                                column_widths_[cell.table][cell.column], editor.font_size * 3.1F};
+            const auto clipped = rect.intersect(viewport);
+            if (clipped.empty())
+                continue;
+            renderer.draw_box(rect, {.fill = row.header ? palette.raised : palette.panel,
+                                     .border_width = 1,
+                                     .border = palette.muted.with_alpha(.35F)});
+            if (row.header)
+                renderer.fill_rect({rect.x, rect.bottom() - 2, rect.width, 2},
+                                    palette.accent.with_alpha(.45F));
+            if (active == i && editor.focused)
+                renderer.draw_box(rect, {.fill = ui::Color::rgba(0),
+                                         .border_width = 2,
+                                         .border = palette.accent});
+            cell_hits_.emplace_back(clipped, i);
+            if (!row_hit) {
+                table_hits_.emplace_back(ui::Rect{viewport.x, rect.y, viewport.width, rect.height}
+                                            .intersect(viewport), row.table);
+                row_hit = true;
+            }
+            rummage::core::AccessibleNode node;
+            node.id = "formatted-table-" + std::to_string(row.table) + "-cell-" + std::to_string(i);
+            node.name = (row.header ? "Header" : "Row " + std::to_string(row_number)) +
+                        ", column " + std::to_string(cell.column + 1);
+            node.description = "Tab moves between cells. Shift and mouse wheel scroll horizontally.";
+            node.role = rummage::core::AccessibleRole::entry;
+            node.editable = !can_edit || can_edit();
+            node.focused = active == i && editor.focused;
+            node.text = cell.source_begin == cell.source_end
+                            ? ""
+                            : visible_.substr(cell.begin, cell.end - cell.begin);
+            node.perform = [this, alive = std::weak_ptr<int>(lifetime_), cell,
+                            version = version_](const rummage::core::AccessibleEdit& event) {
+                if (alive.expired() || version != source_->version())
+                    return false;
+                if (event.kind != rummage::core::AccessibleEdit::Kind::focus &&
+                    event.kind != rummage::core::AccessibleEdit::Kind::activate &&
+                    event.kind != rummage::core::AccessibleEdit::Kind::set_text)
+                    return false;
+                editor.select(cell.begin, cell.end);
+                if (event.kind == rummage::core::AccessibleEdit::Kind::set_text)
+                    insert(event.text);
+                return true;
+            };
+            renderer.accessible(node, clipped);
+        }
+    }
+    // A compact thumb advertises horizontally scrollable tables without adding
+    // document text. Keyboard navigation also reveals the focused cell.
+    for (std::size_t table = 0; table < table_totals_.size(); ++table) {
+        if (table_totals_[table] <= table_view_width_)
+            continue;
+        const auto row = std::find_if(table_rows_.rbegin(), table_rows_.rend(),
+                                      [&](const auto& item) { return item.table == table; });
+        if (row == table_rows_.rend())
+            continue;
+        const auto text = editor.range_rects(cells_[row->first_cell].begin,
+                                             cells_[row->first_cell].end);
+        if (text.empty())
+            continue;
+        const auto y = text.front().y - 8 + editor.font_size * 3.1F - 7;
+        renderer.fill_rect({viewport.x, y, viewport.width, 4}, palette.raised);
+        const float width = std::max(24.F, viewport.width * viewport.width / table_totals_[table]);
+        const float x = viewport.x + (viewport.width - width) * table_scroll_[table] /
+                                        (table_totals_[table] - viewport.width);
+        renderer.fill_rect({x, y, width, 4}, palette.muted);
+    }
+    renderer.pop_clip();
+}
+
 void FormattedEditor::draw(ui::Renderer& renderer, ui::Rect bounds, const Palette& palette) {
     refresh();
-    editor.draw(renderer, bounds, palette);
+    layout_tables(renderer, bounds);
+    editor.draw(renderer, bounds, palette, [&] { draw_tables(renderer, bounds, palette); });
     hits_.clear();
     renderer.push_clip(bounds);
     for (std::size_t i = 0; i < controls_.size(); ++i) {
@@ -636,11 +1246,31 @@ void FormattedEditor::draw(ui::Renderer& renderer, ui::Rect bounds, const Palett
 bool FormattedEditor::pointer(const ui::PointerEvent& event) {
     const bool stale = version_ != source_->version();
     refresh();
+    auto contains = [&](ui::Rect rect) {
+        return event.x >= rect.x && event.x < rect.right() && event.y >= rect.y &&
+               event.y < rect.bottom();
+    };
+    if (event.kind == ui::PointerEvent::Kind::scroll &&
+        (event.scroll_x != 0 || event.modifiers.shift))
+        for (const auto& [rect, table] : table_hits_)
+            if (contains(rect)) {
+                const auto amount = event.scroll_x != 0 ? event.scroll_x : event.scroll_y;
+                table_scroll_[table] =
+                    std::clamp(table_scroll_[table] + amount, 0.F,
+                                std::max(0.F, table_totals_[table] - table_view_width_));
+                return true;
+            }
     if (event.kind == ui::PointerEvent::Kind::press && event.button == ui::PointerButton::left) {
         source_->break_undo_group();
         insertion_caret_.reset();
+        dragging_cell_.reset();
         if (stale)
             return true;
+        for (const auto& [rect, cell] : cell_hits_)
+            if (contains(rect)) {
+                dragging_cell_ = cell;
+                break;
+            }
         for (const auto& [rect, index] : hits_)
             if (event.x >= rect.x && event.x < rect.right() && event.y >= rect.y &&
                 event.y < rect.bottom()) {
@@ -648,7 +1278,31 @@ bool FormattedEditor::pointer(const ui::PointerEvent& event) {
                 return true;
             }
     }
-    return editor.pointer(event);
+    auto adjusted = event;
+    if (dragging_cell_ && *dragging_cell_ < cells_.size() &&
+        (event.kind == ui::PointerEvent::Kind::press || event.kind == ui::PointerEvent::Kind::motion)) {
+        const auto& cell = cells_[*dragging_cell_];
+        const auto text = editor.range_rects(cell.begin, cell.end);
+        if (!text.empty()) {
+            adjusted.x = std::clamp(event.x, text.front().x, text.front().right());
+            adjusted.y = text.front().y + 5;
+        }
+    }
+    const auto handled = editor.pointer(adjusted);
+    if (event.kind == ui::PointerEvent::Kind::release || event.kind == ui::PointerEvent::Kind::leave)
+        dragging_cell_.reset();
+    if (event.kind == ui::PointerEvent::Kind::press && event.button == ui::PointerButton::left &&
+        editor.cursor == editor.anchor)
+        for (const auto& map : mappings_)
+            if (!map.editable && !map.separator && editor.cursor >= map.begin &&
+                editor.cursor < map.end)
+                for (const auto& cell : cells_)
+                    if (cell.end == map.begin || cell.begin == map.end) {
+                        const auto caret = cell.end == map.begin ? cell.end : cell.begin;
+                        editor.select(caret, caret);
+                        return handled;
+                    }
+    return handled;
 }
 
 void FormattedEditor::activate(const Control& control, std::uint64_t version) {

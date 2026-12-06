@@ -2,21 +2,37 @@
 
 [Documentation](README.md) · [Project README](../README.md)
 
-## Source, preview and formatted editing
+## Live edit, Read and Source
 
 Your Markdown source remains the document in all three modes. Preview does not rewrite it into a different format.
 
 | Mode | How to use it |
 | --- | --- |
-| Source | Edit Markdown directly. **Ctrl+P** switches between source and preview. |
-| Preview | Read rendered Markdown, follow links and interact with checklists and embedded tasks. |
-| Formatted editing | Choose **Edit formatted**, or press **Ctrl+Shift+P**, to type into rendered text. The same shortcut toggles read-only preview. |
+| Live edit | The default for Markdown notes in both main and scratch windows. Type into formatted text. |
+| Read | Read rendered Markdown, follow links and interact with checklists and embedded tasks. |
+| Source | Edit Markdown directly. Standalone source-code files always use this mode. |
+
+The selected mode is highlighted above the page. A window remembers your explicit choice when switching between Markdown notes; new windows start in Live edit. **Ctrl+P** switches between Source and the last rendered mode; **Ctrl+Shift+P** switches between Live edit and Read. Hover over buttons for their descriptions and shortcut hints. Rename a note with **Edit title**, its title, or **F2**.
 
 Formatted editing works in both the main and scratch windows. You can edit prose, headings, lists, inline formatting, link labels and code text. Enter starts a paragraph or continues a list; Enter on an empty list item exits the list. **Ctrl+P** returns to source with the corresponding selection.
 
-Select text within one paragraph, then use **B**, **I**, or **Link** (**Ctrl+B**, **Ctrl+I**, **Ctrl+K**) to format it. An empty link destination removes the link. Images and tables provide **Edit in Source**; they still display normally in read-only preview.
+Select text within one paragraph, then use **B**, **I**, or **Link** (**Ctrl+B**, **Ctrl+I**, **Ctrl+K**) to format it. An empty link destination removes the link. Images provide **Edit in Source**; they still display normally in read-only preview.
 
 Source and formatted editing share autosave and undo history. The editor supports grouped undo/redo, selection, drag autoscroll, copy/cut/paste, indentation, wrapping, Unicode navigation, bidirectional text and input-method composition.
+
+## Tables
+
+Choose **Table** in the live toolbar, or press **Ctrl+Alt+I**, to choose the table size. Set **Columns** (1–20) and **Body rows** (1–100); the table also includes one header row. Tab moves between fields, Enter inserts, and Escape cancels without changing the note.
+
+Regular Markdown tables support direct cell editing in a grid, with a shaded header and a visible active cell. Click or select a cell's text and type normally. **Tab** or **Enter** selects the next cell; **Shift+Tab** selects the previous one. Advancing past the final cell adds a body row. Undo and redo use the same document history as source editing.
+
+Wide tables scroll horizontally with a trackpad or **Shift+wheel**; keyboard navigation reveals the active cell. Long cell contents stay within their table row.
+
+See the [live editor and table grid](screenshots/live-edit.png) and the [table-size picker](screenshots/insert-table.png).
+
+Cell edits preserve the Markdown alignment row. Literal pipes in ordinary text are escaped, and pasted line breaks and tabs become spaces inside a cell. Separators are protected from cross-cell text edits. Pipes or backticks inside inline-code cells require source editing. Tables containing images or code spans with pipes, tables nested in lists or quotes, and irregular tables retain an **Edit in Source** fallback.
+
+Before saving a cell edit, the editor checks that the result still has the same table structure. Edits that would turn a table into another Markdown block are refused without changing the source.
 
 ## Checklists and links
 
