@@ -29,8 +29,10 @@ int main(int argc, char** argv) {
                 "while its continuation stays aligned beside the checkbox.\n\n"
                 "```task\nid: render-task\ntitle: Open this task\n```\n");
             FormattedEditor rich(source);
-            std::string opened;
+            std::string opened, toggled;
             rich.edit_task = [&](const std::string& id) { opened = id; };
+            rich.toggle_task = [&](const std::string& id) { toggled = id; };
+            ui::AccessibleFrame frame;
             renderer.begin_frame(800, 500, 1, Palette{}.background);
             rich.draw(renderer, {0, 0, 340, 500}, Palette{});
             renderer.end_frame();
@@ -44,10 +46,27 @@ int main(int argc, char** argv) {
             const auto task = view.find("Task:");
             const auto card = rich.editor.range_rects(task, task + 5).front();
             rich.pointer({.kind = ui::PointerEvent::Kind::press,
-                          .x = card.x + 5,
+                          .x = card.x + 50,
                           .y = card.y + 5,
                           .button = ui::PointerButton::left});
             require(opened == "render-task", "Rendered task button opens by identity");
+            opened.clear();
+            const auto completion = rich.editor.range_rects(task - 4, task).front();
+            rich.pointer({.kind = ui::PointerEvent::Kind::press,
+                          .x = completion.x + 15,
+                          .y = completion.y + 5,
+                          .button = ui::PointerButton::left});
+            require(toggled == "render-task" && opened.empty(),
+                    "Task checkbox has a separate pointer hit target");
+            const auto checkbox =
+                std::find_if(frame.nodes.begin(), frame.nodes.end(), [](const auto& node) {
+                    return node.name == "Completed: Open this task" && node.checkable &&
+                           !node.checked && node.role == rummage::core::AccessibleRole::check_box;
+                });
+            require(checkbox != frame.nodes.end(), "Task completion exposes checkbox semantics");
+            toggled.clear();
+            checkbox->perform({.kind = rummage::core::AccessibleEdit::Kind::activate});
+            require(toggled == "render-task", "Accessible task checkbox activates completion");
             const auto box = rich.editor.range_rects(0, 3).front();
             rich.pointer({.kind = ui::PointerEvent::Kind::press,
                           .x = box.x + 5,

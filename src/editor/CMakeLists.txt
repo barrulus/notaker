@@ -1,5 +1,6 @@
 add_library(notaker_editor editor.cpp formatted_editor.cpp)
 target_include_directories(notaker_editor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(notaker_editor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(notaker_editor PUBLIC notaker_document notaker_tools notaker_markdown notaker_tasks notaker_platform)
 target_compile_features(notaker_editor PUBLIC cxx_std_20)
 if(BUILD_TESTING)

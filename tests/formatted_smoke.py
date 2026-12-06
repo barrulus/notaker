@@ -9,6 +9,7 @@ from pathlib import Path
 from chrome_smoke import ChromeScenario
 from gui_smoke import require, wait_for
 from performance_smoke import events
+from tasks_smoke import task_fields
 
 
 def run(args):
@@ -24,6 +25,8 @@ def run(args):
                 "target: 2026-12-16\ndepends_on: []\norder: 1024\n"
                 "custom: retain this field\n```\n\n"
                 "- [ ] Stocking fillers\n- [x] Gift cards\n\nTail prose.\n"
+                "\n```task\nid: wrapping\ntitle: Wrap gifts\ndone: false\n"
+                "depends_on: [shopping]\n```\n"
             )
             note.write_text(original)
             state = s.library / ".notaker"
@@ -44,6 +47,18 @@ def run(args):
             s.screenshot("02-task-modal-from-preview")
             s.key("Escape")
             require(note.read_text() == original, "Cancelling task modal changed source")
+            before_completion = len(events(trace))
+            s.click("notaker", 312, 385)
+            wait_for("preview task completion", lambda: task_fields(note.read_text())["shopping"]["done"])
+            require(not any(e.get("event") == "task_form_opened" for e in events(trace)[before_completion:]),
+                    "Task checkbox opened the editor")
+            s.screenshot("02a-preview-task-completed")
+            s.click("notaker", 312, 385)
+            wait_for("preview task reopened", lambda: not task_fields(note.read_text())["shopping"]["done"])
+            s.key("z", ctrl=True)
+            wait_for("preview completion undo", lambda: task_fields(note.read_text())["shopping"]["done"])
+            s.key("z", ctrl=True, shift=True)
+            wait_for("preview completion redo", lambda: not task_fields(note.read_text())["shopping"]["done"])
             s.click("notaker", 400, 385)
             s.key("t")
             s.key("a", ctrl=True)
@@ -82,6 +97,21 @@ def run(args):
             s.key("s", ctrl=True)
             wait_for("formatted link saved", lambda: "[Rich](https://example.test/notes)" in note.read_text())
             # Task controls are keyboard reachable in the live editor.
+            # Checkbox, title, two Markdown checkboxes, then the blocked task checkbox.
+            for _ in range(5):
+                s.key("Tab")
+            s.key("space")
+            s.key("s", ctrl=True)
+            require(not task_fields(note.read_text())["wrapping"]["done"],
+                    "Formatted task checkbox bypassed prerequisites")
+            s.screenshot("04a-blocked-task-checkbox")
+            s.key("Home", ctrl=True)
+            s.key("Tab")
+            s.key("space")
+            wait_for("formatted task completion", lambda: task_fields(note.read_text())["shopping"]["done"])
+            s.key("z", ctrl=True)
+            wait_for("formatted completion undo", lambda: not task_fields(note.read_text())["shopping"]["done"])
+            s.key("Tab")
             s.key("Tab")
             before = len(events(trace))
             s.key("Return")
@@ -93,6 +123,13 @@ def run(args):
             s.run([args.binary.resolve(), "--library", s.library, "--scratch"])
             s.focus("notaker-scratch")
             s.key("p", ctrl=True, shift=True)
+            s.key("Tab")
+            s.key("space")
+            wait_for("scratch task completion", lambda: task_fields(note.read_text())["shopping"]["done"])
+            s.focus("notaker")
+            s.key("z", ctrl=True)
+            wait_for("shared task completion undo", lambda: not task_fields(note.read_text())["shopping"]["done"])
+            s.focus("notaker-scratch")
             s.copied_text(b"Tail prose.")
             s.key("End", ctrl=True)
             s.type_text("Shared tail.")
@@ -103,7 +140,7 @@ def run(args):
             s.key("z", ctrl=True)
             s.key("s", ctrl=True)
             wait_for("shared source undo", lambda: "Shared tail." not in note.read_text())
-            s.record("Task buttons, modal save/cancel, checkbox undo, live formatted typing and links preserve Markdown")
+            s.record("Preview/formatted task completion, prerequisites, shared undo, modal editing and prose preserve Markdown")
         finally:
             s.cleanup()
 

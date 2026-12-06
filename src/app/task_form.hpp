@@ -12,8 +12,15 @@ struct TaskFormFields {
     bool description_focused{}, dependencies_enabled{}, dependencies_open{};
     float scroll{}, dependency_scroll{}, max_scroll{}, dependency_max_scroll{};
     ui::Rect bounds{}, body_rect{}, description_rect{}, picker_rect{};
+    bool date_open{};
+    std::string date_focus;
+    float date_scroll{}, date_max_scroll{};
+    bool reveal_date{};
 };
 
+std::string task_today();
+void open_task_date_picker(TaskFormFields&, const Task&);
+bool task_date_key(TaskFormFields&, Task&, const ui::KeyEvent&);
 void initialize_task_form_fields(TaskFormFields&, const Task&);
 // Enables description editing and reveals its first lines in a short dialog.
 void focus_task_description(TaskFormFields&);

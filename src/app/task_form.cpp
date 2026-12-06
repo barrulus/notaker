@@ -1,7 +1,12 @@
 #include "task_form.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <set>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 #include "controls.hpp"
 #include "icons.hpp"
@@ -9,6 +14,29 @@
 namespace notaker {
 namespace {
 constexpr float description_top = 64.F;
+using namespace std::chrono;
+
+std::string date_string(year_month_day date) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%04d-%02u-%02u", int(date.year()), unsigned(date.month()),
+                  unsigned(date.day()));
+    return text;
+}
+
+year_month_day calendar_date(const std::string& value) {
+    return year{std::stoi(value.substr(0, 4))} / unsigned(std::stoi(value.substr(5, 2))) /
+           unsigned(std::stoi(value.substr(8, 2)));
+}
+
+void move_date_month(TaskFormFields& fields, int delta) {
+    const auto current = calendar_date(fields.date_focus);
+    const auto next = current.year() / current.month() + months{delta};
+    if (int(next.year()) < 1 || int(next.year()) > 9999)
+        return;
+    const auto last = year_month_day_last{next.year(), month_day_last{next.month()}};
+    fields.date_focus = date_string(next / std::min(current.day(), last.day()));
+    fields.reveal_date = true;
+}
 
 void blur_description(TaskFormFields& fields) {
     fields.description_focused = false;
@@ -30,7 +58,156 @@ void checkbox_semantics(const std::string& name, bool checked) {
                 break;
             }
 }
+
+void draw_date_picker(TaskFormFields& fields, Task& task, ui::Renderer& renderer,
+                      const Palette& palette, float width, float height,
+                      const TaskViewButton& draw_button) {
+    const auto focus = calendar_date(fields.date_focus);
+    const auto first = focus.year() / focus.month() / 1;
+    const auto offset = weekday{sys_days{first}}.iso_encoding() - 1;
+    const auto count =
+        unsigned(year_month_day_last{focus.year(), month_day_last{focus.month()}}.day());
+    const auto weeks = (offset + count + 6) / 7;
+    const float bw = std::min(400.F, width - 24), bh = std::min(144.F + weeks * 32, height - 24);
+    const ui::Rect box{(width - bw) / 2, (height - bh) / 2, bw, bh};
+    fields.bounds = box;
+    fields.body_rect = {box.x + 12, box.y + 92, bw - 24, std::max(1.F, bh - 144)};
+    fields.date_max_scroll = std::max(0.F, weeks * 32.F - fields.body_rect.height);
+    if (fields.reveal_date) {
+        const auto row = (offset + unsigned(focus.day()) - 1) / 7;
+        const float top = row * 32.F;
+        if (top < fields.date_scroll)
+            fields.date_scroll = top;
+        else if (top + 30 > fields.date_scroll + fields.body_rect.height)
+            fields.date_scroll = top + 30 - fields.body_rect.height;
+        fields.reveal_date = false;
+    }
+    fields.date_scroll = std::clamp(fields.date_scroll, 0.F, fields.date_max_scroll);
+    renderer.draw_box(box, {.fill = palette.panel,
+                            .radius = ui::Corners::all(10),
+                            .border_width = 1,
+                            .border = palette.accent});
+    if (auto* frame = ui::AccessibleFrame::current())
+        frame->dialog("Target date", box);
+    renderer.draw_text("Target date", box.x + 16, box.y + 10, 19, palette.accent, bw - 32);
+    auto button = [&](ui::Rect rect, const std::string& label, const std::string& name,
+                      std::function<void()> action, bool selected = false) {
+        draw_button(rect, label, std::move(action), selected);
+        if (auto* frame = ui::AccessibleFrame::current())
+            for (auto it = frame->nodes.rbegin(); it != frame->nodes.rend(); ++it)
+                if (it->role == rummage::core::AccessibleRole::button) {
+                    it->name = name;
+                    break;
+                }
+    };
+    button({box.x + 12, box.y + 40, 30, 28}, "<", "Previous month",
+           [&fields] { move_date_month(fields, -1); });
+    button({box.right() - 42, box.y + 40, 30, 28}, ">", "Next month",
+           [&fields] { move_date_month(fields, 1); });
+    constexpr std::array names{"January",   "February", "March",    "April",
+                               "May",       "June",     "July",     "August",
+                               "September", "October",  "November", "December"};
+    renderer.draw_text(
+        std::string(names[unsigned(focus.month()) - 1]) + " " + std::to_string(int(focus.year())),
+        box.x + 52, box.y + 46, 14, palette.text, bw - 104);
+    const auto body = fields.body_rect;
+    const float cell = body.width / 7;
+    constexpr std::array weekdays{"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+    for (unsigned i = 0; i < weekdays.size(); ++i)
+        renderer.draw_text(weekdays[i], body.x + i * cell + 7, box.y + 75, 11, palette.muted, cell);
+    const auto today = task_today();
+    renderer.push_clip(body);
+    for (unsigned day = 1; day <= count; ++day) {
+        const auto position = offset + day - 1;
+        const auto date = date_string(focus.year() / focus.month() / day);
+        const ui::Rect rect{body.x + (position % 7) * cell,
+                            body.y + (position / 7) * 32 - fields.date_scroll, cell - 3, 30};
+        if (rect.intersect(body).empty())
+            continue;
+        if (rect.y >= body.y && rect.bottom() <= body.bottom())
+            button(
+                rect, std::to_string(day), "Choose date: " + date,
+                [&fields, &task, date] {
+                    task.target = date;
+                    fields.date_open = false;
+                },
+                task.target == date);
+        else {
+            draw_glass_control(renderer, rect, palette, task.target == date);
+            renderer.draw_text(std::to_string(day), rect.x + 10, rect.y + 7, 12, palette.text,
+                               rect.width - 12);
+        }
+        if (date == fields.date_focus || date == today)
+            renderer.draw_box(
+                rect, {.fill = ui::Color::rgba(0),
+                       .radius = ui::Corners::all(6),
+                       .border_width = date == fields.date_focus ? 2.F : 1.F,
+                       .border = date == fields.date_focus ? palette.accent : palette.muted});
+    }
+    renderer.pop_clip();
+    const float footer_width = (bw - 32) / 3;
+    button({box.x + 12, box.bottom() - 38, footer_width, 28}, "Today", "Use today",
+           [&fields, &task] {
+               task.target = task_today();
+               fields.date_open = false;
+           });
+    button({box.x + 16 + footer_width, box.bottom() - 38, footer_width, 28}, "No date",
+           "Clear target date", [&fields, &task] {
+               task.target.reset();
+               fields.date_open = false;
+           });
+    button({box.x + 20 + 2 * footer_width, box.bottom() - 38, footer_width, 28}, "Cancel",
+           "Cancel date selection", [&fields] { fields.date_open = false; });
+}
 }  // namespace
+
+std::string task_today() {
+    const auto now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    return date_string(year{local.tm_year + 1900} / unsigned(local.tm_mon + 1) /
+                       unsigned(local.tm_mday));
+}
+
+void open_task_date_picker(TaskFormFields& fields, const Task& task) {
+    blur_description(fields);
+    fields.date_focus = task.target.value_or(task_today());
+    fields.date_scroll = 0;
+    fields.reveal_date = true;
+    fields.date_open = true;
+}
+
+bool task_date_key(TaskFormFields& fields, Task& task, const ui::KeyEvent& event) {
+    if (!fields.date_open)
+        return false;
+    const auto key = event.keysym;
+    if (key == XKB_KEY_Escape)
+        fields.date_open = false;
+    else if (key == XKB_KEY_Return || key == XKB_KEY_KP_Enter || key == XKB_KEY_space) {
+        task.target = fields.date_focus;
+        fields.date_open = false;
+    } else if (key == XKB_KEY_Delete || key == XKB_KEY_BackSpace) {
+        task.target.reset();
+        fields.date_open = false;
+    } else if (key == XKB_KEY_Home) {
+        fields.date_focus = task_today();
+        fields.reveal_date = true;
+    } else if (key == XKB_KEY_Page_Up || key == XKB_KEY_Page_Down)
+        move_date_month(fields, key == XKB_KEY_Page_Up ? -1 : 1);
+    else if (key == XKB_KEY_Left || key == XKB_KEY_Right || key == XKB_KEY_Up ||
+             key == XKB_KEY_Down) {
+        const int delta = key == XKB_KEY_Left    ? -1
+                          : key == XKB_KEY_Right ? 1
+                          : key == XKB_KEY_Up    ? -7
+                                                 : 7;
+        const year_month_day next{sys_days{calendar_date(fields.date_focus)} + days{delta}};
+        if (int(next.year()) >= 1 && int(next.year()) <= 9999) {
+            fields.date_focus = date_string(next);
+            fields.reveal_date = true;
+        }
+    }
+    return true;
+}
 
 void initialize_task_form_fields(TaskFormFields& fields, const Task& task) {
     fields.description = std::make_shared<Document>(task.description);
@@ -40,6 +217,7 @@ void initialize_task_form_fields(TaskFormFields& fields, const Task& task) {
     fields.description_focused = false;
     fields.dependencies_enabled = !task.depends_on.empty();
     fields.dependencies_open = false;
+    fields.date_open = false;
     fields.scroll = fields.dependency_scroll = 0;
 }
 
@@ -58,6 +236,10 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
                            const std::string& error, ui::Renderer& renderer, const Palette& palette,
                            float width, float height, const TaskViewButton& draw_button,
                            const TaskFormEmit& emit) {
+    if (fields.date_open) {
+        draw_date_picker(fields, task, renderer, palette, width, height, draw_button);
+        return;
+    }
     std::vector<TaskViewEntry> choices;
     std::set<std::string> ids;
     for (const auto& entry : entries)
@@ -173,7 +355,7 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
                     break;
                 }
     }
-    button(date_top, 30, "Target: " + task.target.value_or("None") + " · edit date",
+    button(date_top, 30, "Target: " + task.target.value_or("None") + " · choose date",
            [emit] { emit(TaskFormAction::EditDate); });
     checkbox({left, top + dependencies_top, field_width, 28}, body, "Has prerequisites",
              "Has prerequisites", fields.dependencies_enabled, [&fields, &task] {
@@ -248,6 +430,14 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
 }
 
 bool task_form_pointer(TaskFormFields& fields, const ui::PointerEvent& event) {
+    if (fields.date_open) {
+        if (event.kind == ui::PointerEvent::Kind::scroll) {
+            fields.date_scroll =
+                std::clamp(fields.date_scroll + event.scroll_y, 0.F, fields.date_max_scroll);
+            return true;
+        }
+        return false;
+    }
     auto& editor = *fields.description_editor;
     const auto visible = fields.description_rect.intersect(fields.body_rect);
     if (editor.dragging() && (event.kind == ui::PointerEvent::Kind::motion ||

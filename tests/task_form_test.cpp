@@ -75,7 +75,12 @@ struct Harness {
                                    rect.width - 20);
                 buttons.push_back({rect, std::move(label), std::move(action)});
             },
-            [this](TaskFormAction action) { actions.push_back(action); });
+            [this](TaskFormAction action) {
+                if (action == TaskFormAction::EditDate)
+                    open_task_date_picker(fields, task);
+                else
+                    actions.push_back(action);
+            });
         renderer.end_frame();
         nodes = std::move(frame.nodes);
     }
@@ -215,6 +220,66 @@ int main(int argc, char** argv) {
         h.click("Cancel");
         require(h.actions == std::vector<TaskFormAction>{TaskFormAction::Cancel},
                 "Cancel emits one action");
+
+        h.click("Target:");
+        require(h.fields.date_open && h.fields.date_focus == "2027-01-02",
+                "Date picker opens on an existing target's month and selected day");
+        require(h.has("Choose date: 2027-01-31") && !h.has("Task description"),
+                "Date picker shows calendar days instead of a text prompt");
+        h.click("Previous month");
+        require(h.fields.date_focus == "2026-12-02" && h.task.target == "2027-01-02",
+                "Month navigation crosses years without changing the draft target");
+        h.click("Choose date: 2026-12-16");
+        require(!h.fields.date_open && h.task.target == "2026-12-16",
+                "Choosing a calendar day updates the draft and returns to the task form");
+        h.task.target = "2028-01-31";
+        open_task_date_picker(h.fields, h.task);
+        h.draw();
+        h.click("Next month");
+        require(h.fields.date_focus == "2028-02-29" && h.has("Choose date: 2028-02-29") &&
+                    !h.has("Choose date: 2028-02-30"),
+                "Calendar respects leap years and clamps month navigation to valid days");
+        if (!output.empty())
+            h.snapshot(output / "task-date-calendar.ppm");
+        task_date_key(h.fields, h.task, {.keysym = XKB_KEY_Return, .text = {}});
+        require(h.task.target == "2028-02-29", "Enter accepts the focused calendar day");
+        open_task_date_picker(h.fields, h.task);
+        task_date_key(h.fields, h.task, {.keysym = XKB_KEY_Right, .text = {}});
+        require(h.fields.date_focus == "2028-03-01", "Arrow navigation crosses month boundaries");
+        task_date_key(h.fields, h.task, {.keysym = XKB_KEY_Escape, .text = {}});
+        require(!h.fields.date_open && h.task.target == "2028-02-29",
+                "Escape cancels date selection without changing the task draft");
+        open_task_date_picker(h.fields, h.task);
+        h.draw();
+        h.click("Clear target date");
+        require(!h.task.target, "No date keeps undated tasks available");
+        open_task_date_picker(h.fields, h.task);
+        require(h.fields.date_focus == task_today(), "Undated tasks open on today");
+        h.draw();
+        h.click("Use today");
+        require(h.task.target == task_today(), "Today selects the local calendar date");
+
+        h.width = 320;
+        h.height = 200;
+        h.task.target = "2028-02-29";
+        open_task_date_picker(h.fields, h.task);
+        h.draw();
+        require(h.has("Choose date: 2028-02-29"), "Compact calendar reveals its focused day");
+        require(h.has("Use today") && h.has("Clear target date") && h.has("Cancel date selection"),
+                "Compact calendar keeps its footer actions visible");
+        if (!output.empty())
+            h.snapshot(output / "task-date-tiny.ppm");
+        std::set<std::string> dates;
+        h.fields.date_scroll = 0;
+        for (int i = 0; i < 20; ++i) {
+            h.draw();
+            for (const auto& node : h.nodes)
+                if (node.name.starts_with("Choose date:"))
+                    dates.insert(node.name);
+            task_form_pointer(h.fields, {.kind = ui::PointerEvent::Kind::scroll, .scroll_y = 16});
+        }
+        require(dates.size() == 29, "Every day is reachable in the minimum scratch window");
+        h.click("Cancel date selection");
 
         h.width = 320;
         h.height = 200;

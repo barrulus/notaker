@@ -136,10 +136,11 @@ class TaskScenario(ChromeScenario):
         }
         window = self.window("notaker")
         self.click("notaker", window["w"] - 39, first_row + 18)  # Edit first task.
-        self.key("d")  # Target-date prompt in task form.
-        self.key("a", ctrl=True)
+        self.key("d")  # Calendar date picker in task form.
+        self.screenshot("03a-task-date-picker")
+        self.key("Home")  # Today, independent of the existing target month.
         new_target = (today + datetime.timedelta(days=7)).isoformat()
-        self.type_text(new_target)
+        self.key("Down")  # One week later.
         self.key("Return")
         self.key("Return", ctrl=True)
         wait_for(
@@ -192,6 +193,7 @@ class TaskScenario(ChromeScenario):
 
         created_task = wait_for("new task persisted in source note", created)
         require(created_task["id"], "Created task has no stable ID")
+        require(created_task.get("target") == today.isoformat(), "New tasks should default to today")
         require(
             created_task.get("description") == description,
             "Multiline description was not saved",

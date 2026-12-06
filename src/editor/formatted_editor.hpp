@@ -13,6 +13,7 @@ public:
     std::function<void()> changed;
     std::function<bool()> can_edit;
     std::function<void(const std::string&)> edit_task;
+    std::function<void(const std::string&)> toggle_task;
     std::function<void()> edit_source;
     std::function<std::string(const std::string&)> task_status;
     std::string error;
@@ -39,7 +40,7 @@ private:
         std::size_t begin{}, end{};
         std::string task_id, label;
         std::optional<std::size_t> marker{};
-        bool checked{}, source_only{};
+        bool checked{}, source_only{}, task_toggle{};
     };
 
     std::shared_ptr<Document> source_;

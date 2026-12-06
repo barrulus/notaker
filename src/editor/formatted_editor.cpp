@@ -1,4 +1,5 @@
 #include "formatted_editor.hpp"
+#include "app/task_card.hpp"
 
 #include <algorithm>
 #include <regex>
@@ -170,11 +171,20 @@ void FormattedEditor::build() {
                 return block.kind == BlockKind::code && item.begin == raw_begin;
             });
         if (task != tasks.blocks.end()) {
-            std::string label = (task->task.done ? "✓ " : "Task: ") + task->task.title;
+            std::string label = "Task: " + task->task.title;
             if (task->task.target)
                 label += " · " + *task->task.target;
-            append(label, task->begin, task->end, strong, false);
-            controls_.push_back({at, visible_.size(), task->task.id, label});
+            const std::string marker = task->task.done ? "☑ " : "☐ ";
+            append(marker + label, task->begin, task->end, strong, false);
+            controls_.push_back({at,
+                                 at + marker.size(),
+                                 task->task.id,
+                                 "Completed: " + task->task.title,
+                                 {},
+                                 task->task.done,
+                                 false,
+                                 true});
+            controls_.push_back({at + marker.size(), visible_.size(), task->task.id, label});
         } else if (block.kind == BlockKind::table_row ||
                    std::any_of(block.runs.begin(), block.runs.end(),
                                [](const MarkdownRun& run) { return run.flags & image; })) {
@@ -292,7 +302,7 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
         if (!map.editable) {
             const auto control = std::find_if(
                 controls_.begin(), controls_.end(),
-                [&](const Control& c) { return c.begin == map.begin && c.end == map.end; });
+                [&](const Control& c) { return c.begin == map.begin && c.end <= map.end; });
             const bool atom = control != controls_.end() && !control->marker;
             if (atom && (control->source_only || at > map.begin || end < map.end)) {
                 error = "Use the task button or Source mode to edit this item.";
@@ -564,31 +574,51 @@ void FormattedEditor::draw(ui::Renderer& renderer, ui::Rect bounds, const Palett
     renderer.push_clip(bounds);
     for (std::size_t i = 0; i < controls_.size(); ++i) {
         const auto& control = controls_[i];
-        for (auto rect : editor.range_rects(control.begin, control.end)) {
+        auto rectangles = editor.range_rects(control.begin, control.end);
+        if (!control.task_id.empty()) {
+            // Both controls share a single row, including when its text wraps.
+            const auto first = control.task_toggle ? i : i - 1;
+            const auto& checkbox = controls_[first];
+            const auto& title = controls_[first + 1];
+            const auto spans = editor.range_rects(checkbox.begin, title.end);
+            if (spans.empty())
+                continue;
+            auto row = spans.front();
+            float bottom = row.bottom();
+            for (const auto& span : spans) {
+                row.x = std::min(row.x, span.x);
+                bottom = std::max(bottom, span.bottom());
+            }
+            row.y -= 4;
+            row.width = std::max(44.F, bounds.right() - 30 - row.x);
+            row.height = std::max(36.F, bottom + 4 - row.y);
+            if (control.task_toggle) {
+                const auto suffix = task_status ? task_status(control.task_id) : std::string{};
+                draw_task_card(renderer, row, palette, title.label.substr(6) + suffix,
+                               checkbox.checked, focused_control_ == first);
+                if (focused_control_ == first + 1)
+                    renderer.draw_box(row, {.fill = ui::Color::rgba(0),
+                                             .radius = ui::Corners::all(9),
+                                             .border_width = 1,
+                                             .border = palette.accent});
+            }
+            rectangles = {control.task_toggle
+                              ? task_card_checkbox(row)
+                              : ui::Rect{row.x + 40, row.y, row.width - 40, row.height}};
+        }
+        for (auto rect : rectangles) {
             rect = rect.intersect(bounds);
             if (rect.empty())
                 continue;
-            if (!control.task_id.empty()) {
-                const auto suffix = task_status ? task_status(control.task_id) : std::string{};
-                rect.width = std::max(rect.width, bounds.right() - 30 - rect.x);
-                rect.y = std::max(bounds.y, rect.y - 3);
-                rect.height = std::min(rect.height + 6, bounds.bottom() - rect.y);
-                renderer.draw_box(rect, {.fill = palette.raised,
-                                         .radius = ui::Corners::all(4),
-                                         .border_width = 1,
-                                         .border = palette.accent});
-                renderer.draw_text(control.label + suffix, rect.x + 5, rect.y + 2, editor.font_size,
-                                   palette.text, std::max(1.F, rect.width - 10));
-            }
             hits_.emplace_back(rect, i);
             rummage::core::AccessibleNode node;
             node.id = "formatted-control-" + std::to_string(i);
             node.name = control.label;
             node.role = rummage::core::AccessibleRole::button;
             node.enabled = true;
-            node.checkable = control.marker.has_value();
+            node.checkable = control.marker.has_value() || control.task_toggle;
             node.checked = control.checked;
-            if (control.marker)
+            if (node.checkable)
                 node.role = rummage::core::AccessibleRole::check_box;
             node.perform = [this, alive = std::weak_ptr<int>(lifetime_), control,
                             version = version_](const rummage::core::AccessibleEdit& event) {
@@ -631,7 +661,10 @@ void FormattedEditor::activate(const Control& control, std::uint64_t version) {
         error = "Finish composing text before activating this control.";
         return;
     }
-    if (!control.task_id.empty() && edit_task)
+    if (control.task_toggle) {
+        if (toggle_task && (!can_edit || can_edit()))
+            toggle_task(control.task_id);
+    } else if (!control.task_id.empty() && edit_task)
         edit_task(control.task_id);
     else if (control.source_only && edit_source) {
         editor.select(control.begin, control.end);

@@ -51,6 +51,7 @@
 #include "editor/formatted_editor.hpp"
 #include "icons.hpp"
 #include "settings_view.hpp"
+#include "task_card.hpp"
 #include "task_form.hpp"
 #include "task_view.hpp"
 #include "theme_view.hpp"
@@ -1765,6 +1766,13 @@ private:
         v.formatted->editor.paste_text = v.editor->paste_text;
         v.formatted->edit_task = [this, ptr](const std::string& id) {
             task_action(*ptr, {TaskViewActionKind::Edit, id, {}});
+        };
+        v.formatted->toggle_task = [this, ptr](const std::string& id) {
+            const auto version = ptr->session->document->version();
+            ptr->status.clear();
+            task_action(*ptr, {TaskViewActionKind::ToggleDone, id, {}});
+            ptr->formatted->error =
+                version == ptr->session->document->version() ? ptr->status : std::string{};
         };
         v.formatted->task_status = [this](const std::string& id) {
             index_tasks();
@@ -3725,29 +3733,25 @@ private:
     void edit_task_field(View& v, bool date) {
         if (!v.task_form)
             return;
+        if (date) {
+            open_task_date_picker(v.task_form->fields, v.task_form->task);
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
         auto* ptr = &v;
         const auto id = v.task_form->task.id;
         if (v.task_form->fields.description_editor->composing())
             v.task_form->fields.description_editor->key(
                 {.text = {}, .input_edit = ui::TextInputEdit{}});
         v.task_form->fields.description_focused = false;
-        prompt(v, date ? "Target date · YYYY-MM-DD (empty clears)" : "Task title",
-               date ? v.task_form->task.target.value_or("") : v.task_form->task.title,
-               [this, ptr, id, date](std::string value) {
-                   if (!live(ptr) || !ptr->task_form || ptr->task_form->task.id != id)
-                       return;
-                   auto& form = *ptr->task_form;
-                   if (date) {
-                       if (!value.empty() && !valid_task_date(value)) {
-                           form.error = "Use a real calendar date in YYYY-MM-DD format.";
-                           return;
-                       }
-                       form.task.target = value.empty() ? std::nullopt : std::optional(value);
-                   } else {
-                       form.task.title = std::move(value);
-                   }
-                   form.error.clear();
-               });
+        prompt(v, "Task title", v.task_form->task.title, [this, ptr, id](std::string value) {
+            if (!live(ptr) || !ptr->task_form || ptr->task_form->task.id != id)
+                return;
+            auto& form = *ptr->task_form;
+            form.task.title = std::move(value);
+            form.error.clear();
+        });
     }
 
     void new_task(View& v, std::optional<std::pair<std::size_t, std::size_t>> trigger = {}) {
@@ -3771,6 +3775,7 @@ private:
         form.begin = trigger ? trigger->first : v.session->document->size();
         form.end = trigger ? trigger->second : form.begin;
         form.task.id = Library::new_id();
+        form.task.target = task_today();
         // Append at the end of the priority queue, irrespective of dates.
         std::int64_t last = 0;
         for (const auto& entry : task_entries_)
@@ -4150,6 +4155,11 @@ private:
             return;
         }
         if (v.task_form) {
+            if (task_date_key(v.task_form->fields, v.task_form->task, e)) {
+                seat_.update_text_input();
+                redraw();
+                return;
+            }
             if (sym == XKB_KEY_Escape)
                 v.task_form.reset();
             else if (ctrl && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter))
@@ -5165,7 +5175,8 @@ private:
                     if (task != embedded.blocks.end()) {
                         PreviewPiece card;
                         card.task_id = task->task.id;
-                        card.text = (task->task.done ? "✓  " : "Task  ") + task->task.title;
+                        card.text = task->task.title;
+                        card.task_checked = task->task.done;
                         if (task->task.target)
                             card.text += "   ·   " + *task->task.target;
                         card.x = 30;
@@ -5367,15 +5378,44 @@ private:
                 const auto label =
                     piece.text +
                     (entry != task_entries_.end() && entry->blocked ? " · Blocked" : "");
-                button(v, r, {x, y, piece.width, piece.height}, label,
-                       [this, ptr, id = piece.task_id, session, version] {
-                           if (ptr->session != session || session->document->version() != version) {
-                               ptr->status = "The note changed. Click the refreshed task again.";
-                               return;
-                           }
-                           task_action(*ptr, {TaskViewActionKind::Edit, id, {}});
-                       });
+                auto activate = [this, ptr, id = piece.task_id, session, version](auto kind) {
+                    if (!live(ptr))
+                        return;
+                    if (ptr->session != session || session->document->version() != version) {
+                        ptr->status = "The note changed. Click the refreshed task again.";
+                        return;
+                    }
+                    task_action(*ptr, {kind, id, {}});
+                };
+                const ui::Rect row{x, y, piece.width, piece.height};
+                button(v, r, row, "",
+                       [activate] { activate(TaskViewActionKind::Edit); });
                 v.buttons.back().first = v.buttons.back().first.intersect(bounds);
+                if (auto* frame = ui::AccessibleFrame::current())
+                    for (auto it = frame->nodes.rbegin(); it != frame->nodes.rend(); ++it)
+                        if (it->role == rummage::core::AccessibleRole::button) {
+                            it->name = "Edit task: " + label;
+                            break;
+                        }
+                const bool checked = piece.task_checked.value_or(false);
+                draw_task_card(r, row, palette_, label, checked);
+                const auto hit = task_card_checkbox(row).intersect(bounds);
+                auto toggle = [activate] { activate(TaskViewActionKind::ToggleDone); };
+                v.buttons.emplace_back(hit, toggle);
+                rummage::core::AccessibleNode node;
+                node.id = "task-completed-" + piece.task_id;
+                node.name = "Completed: " + piece.text;
+                node.role = rummage::core::AccessibleRole::check_box;
+                node.checkable = true;
+                node.checked = checked;
+                node.perform = [this, toggle](const rummage::core::AccessibleEdit& event) {
+                    if (event.kind != rummage::core::AccessibleEdit::Kind::activate)
+                        return false;
+                    toggle();
+                    redraw();
+                    return true;
+                };
+                r.accessible(std::move(node), hit);
                 continue;
             }
             if (piece.task_checked) {

@@ -193,6 +193,8 @@ Headless software rendering is not representative of hardware GPU latency, physi
 
 ## Formatted editing and embedded tasks
 
+The follow-up task-control checks cover separate completion checkboxes in preview and formatted editing, including scratch, prerequisite blocking, undo/redo and shared-window undo. The task form tests exercise the calendar date picker, year boundaries, leap days, cancellation, clearing dates and day reachability at 320×200. The isolated tasks scenario checks calendar selection and the default of today for newly created tasks.
+
 The December 6, 2026 formatted-editing validation passed all 18 CTest suites and the offscreen editor render test. The new `formatted_editor` suite checks source-preserving edits, Unicode and escaped characters, inline formatting and links, paragraph/list continuation, multiline paste, undo/redo, composition, external changes and protected task metadata. The offscreen check also exercises wrapped checklist indentation and pointer activation of task buttons and checkboxes.
 
 The isolated desktop scenario opens and cancels a task modal from preview, saves a changed task title while retaining an unknown metadata field, toggles and undoes a checkbox, edits bold text and a link in formatted mode, opens a task with the keyboard, and returns to source. It also edits the same note in formatted scratch and undoes that edit from the main window:

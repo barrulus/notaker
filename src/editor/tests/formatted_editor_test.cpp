@@ -184,6 +184,26 @@ int main() {
         require(
             source->text().find("id: shopping\ntitle: Buy gifts\ndone: false") != std::string::npos,
             "Editing prose preserves task metadata");
+        std::string toggled, opened;
+        e.toggle_task = [&](const std::string& id) { toggled = id; };
+        e.edit_task = [&](const std::string& id) { opened = id; };
+        e.key(key(XKB_KEY_Tab));
+        e.key(key(XKB_KEY_space));
+        require(toggled == "shopping" && opened.empty(),
+                "First task control toggles completion without opening the task editor");
+        e.key(key(XKB_KEY_Tab));
+        e.key(key(XKB_KEY_Return));
+        require(opened == "shopping", "Task title remains a separate edit action");
+        e.key(key(XKB_KEY_Tab, false, true));
+        toggled.clear();
+        e.can_edit = [] { return false; };
+        e.key(key(XKB_KEY_space));
+        require(toggled.empty(), "Frozen source cannot toggle embedded task completion");
+        e.can_edit = {};
+        e.editor.key({.input_edit = ui::TextInputEdit{.preedit = "draft"}});
+        e.key(key(XKB_KEY_space));
+        require(toggled.empty(), "Task completion waits for composition to finish");
+        e.editor.key({.input_edit = ui::TextInputEdit{}});
         e.key(key(XKB_KEY_a, true));
         e.insert("Replacement");
         require(source->text() == "Replacement",

@@ -8,13 +8,21 @@ Embedded tasks live inside your notes and appear in library-wide **Tasks** and *
 
 1. Open the note that should contain the task.
 2. Type `::task` (or `::Task::`) and press **Space** or **Enter**. Alternatively, press **Ctrl+Alt+T** to add a task at the end of the note. The typed command is ignored inside code.
-3. Give the task a title and, optionally, a Markdown description and target date.
+3. Give the task a title and, optionally, a Markdown description. The target date defaults to today; click **Target** to choose another day or **No date**.
 4. If it depends on another task, check **Has prerequisites** and choose the prerequisites.
 5. Choose **Create task** (**Ctrl+Enter**).
 
 Escape cancels without removing a typed command. In the task dialog, T and D edit title and date when the description is not focused; Tab focuses the description and Ctrl+Tab leaves it. Compact dialogs scroll when needed.
 
-In preview and formatted editing, a task appears as a button showing its title, completion state, date and blocked state. Click it to edit; **Save** updates that task and **Cancel** leaves it unchanged. In formatted editing, Tab selects embedded controls and Enter activates them. Malformed task blocks remain visible as code so you can repair their source.
+In preview and formatted editing, each task has a completion checkbox beside its title, date and blocked state. Click the checkbox to mark it complete or incomplete, or click the title to edit it. Completion uses the same prerequisite checks as the Tasks view and supports undo. **Save** in the task editor updates the task; **Cancel** leaves it unchanged. In formatted editing, Tab selects the checkbox and title separately; Space or Enter activates the selected control. These controls also work in scratch. Malformed task blocks remain visible as code so you can repair their source.
+
+## Choose a target date
+
+Click **Target** in the task editor, or press **D** while the description is not focused, to open a calendar. New tasks start on today in the current month. An existing dated task opens on its selected date; an undated task opens on today without assigning a date until you choose one.
+
+Use the month arrows and click a day, choose **Today**, or choose **No date** to clear the target. The picker returns to the task editor; save the task to keep the change. **Cancel** or Escape closes the picker without changing its date.
+
+With the picker open, arrow keys move by day or week, Page Up/Page Down change months, Home focuses today, and Enter or Space chooses the focused day. Delete or Backspace clears the date. In very small windows, scroll the day grid; keyboard navigation also reveals the focused day.
 
 ## Manage the task list
 
