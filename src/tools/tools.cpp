@@ -116,13 +116,30 @@ std::size_t source_offset(std::string_view source, std::size_t row, std::size_t 
 }
 
 ToolResult format_code(std::string_view language, std::string_view source,
-                       const ToolOptions& options, std::stop_token stop) {
+                       const ToolOptions& configured, std::stop_token stop) {
+    auto options = configured;
+    const auto lang = canonical_language(language);
     ToolResult result;
+    if (!formatter_configured(lang, options)) {
+        result.message = "No formatter configured for " + std::string(language) +
+                         "; scan or add one in Settings → Code";
+        return result;
+    }
+    if (const auto adapter = options.adapters.find(lang); adapter != options.adapters.end()) {
+        auto* executable = lang == "c" || lang == "cpp" ? &options.clang_format
+                           : lang == "python"           ? &options.ruff
+                           : lang == "rust"             ? &options.rustfmt
+                           : lang == "zig"              ? &options.zig
+                           : lang == "nix"              ? &options.nixfmt
+                           : lang == "bash"             ? &options.shfmt
+                           : lang == "lua"              ? &options.stylua
+                                                        : &options.biome;
+        *executable = adapter->second;
+    }
     ProcessRequest request;
     request.input = source;
     request.timeout = options.timeout;
     request.working_directory = options.working_directory;
-    const auto lang = canonical_language(language);
     if (!valid_utf8(source)) {
         result.message = "Source is not valid UTF-8";
         return result;

@@ -58,6 +58,9 @@ def run(args):
             )
             journal.write_text(original)
             s.start()
+            adapter_config = {"adapters": {"python": shutil.which("ruff"), "cpp": shutil.which("clang-format")}}
+            (s.library / ".notaker").mkdir(exist_ok=True)
+            (s.library / ".notaker/tools.json").write_text(json.dumps(adapter_config))
             trace = s.root / "formatting-events.jsonl"
             s.env["NOTAKER_TRACE_PRESENTATION"] = str(trace)
             binary = args.binary.resolve()
@@ -121,7 +124,7 @@ def run(args):
             s.key("Tab")
             s.key("Tab")
             s.key("Return")
-            for _ in range(9):
+            for _ in range(10):
                 s.key("Tab")
             s.key("Return")
             s.key("s", ctrl=True)
@@ -310,7 +313,7 @@ def run(args):
             )
 
             # Reset the adapter to real clang-format for shared scratch editing.
-            (s.library / ".notaker" / "tools.json").write_text("{}")
+            (s.library / ".notaker" / "tools.json").write_text(json.dumps(adapter_config))
             s.run([binary, "--library", s.library, "--scratch"])
             s.focus("notaker-scratch")
             scratch = "Shared scratch formatting\n\n```cpp\nint shared=3;\n```\n"

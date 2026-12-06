@@ -26,7 +26,7 @@ using ThemeViewEmit = std::function<void(ThemeViewAction)>;
 
 struct ThemeViewState {
     float scroll{}, max_scroll{}, drag_opacity{};
-    bool picking{}, dragging{};
+    bool picking{}, dragging{}, saving{};
     std::string error;
     ui::Rect bounds{}, body{}, slider{};
 };

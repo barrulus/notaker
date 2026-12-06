@@ -17,7 +17,8 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
     const float content = s.tab == SettingsTab::library      ? 320
                           : s.tab == SettingsTab::appearance ? 260
                           : s.tab == SettingsTab::history    ? 280
-                                                          : 108 + shortcut_actions().size() * 40.F;
+                          : s.tab == SettingsTab::code       ? 212 + s.formatters.size() * 64.F
+                                                       : 108 + shortcut_actions().size() * 40.F;
     s.max_scroll = std::max(0.F, content - s.body.height);
     s.scroll = std::clamp(s.scroll, 0.F, s.max_scroll);
     r.fill_rect({0, 0, width, height}, ui::Color::rgba(0x00000066));
@@ -43,9 +44,9 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
                         .border_width = 1,
                         .border = palette.accent});
     };
-    const char* tabs[] = {"Library", "Style", "History", "Keys"};
-    const float tab_width = (w - 50) / 4;
-    for (int i = 0; i < 4; ++i)
+    const char* tabs[] = {"Library", "Style", "History", "Keys", "Code"};
+    const float tab_width = (w - 56) / 5;
+    for (int i = 0; i < 5; ++i)
         button(
             {box.x + 16 + i * (tab_width + 6), box.y + (compact ? 42.F : 70.F), tab_width, 28},
             tabs[i],
@@ -124,6 +125,34 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
         text(184, "Newest revision always kept.");
         text(210, "Notes and recovery copies stay intact.");
         row(240, "Keep unlimited history", [&s] { s.limits = {}; });
+    } else if (s.tab == SettingsTab::code) {
+        text(0, "Language formatters", true);
+        text(28, "Read code from stdin; write formatted code to stdout.");
+        text(48, "Clear a command to remove it. Save to apply changes.");
+        if (!s.tools_error.empty()) {
+            text(80, "Cannot edit tools.json: " + s.tools_error);
+            row(112, "Reload tools.json",
+                [emit] { emit({SettingsActionKind::RefreshFormatters, {}}); });
+        } else {
+            row(76, "Add language…", [emit] { emit({SettingsActionKind::AddFormatter, {}}); });
+            row(116, "Scan for formatters",
+                [emit] { emit({SettingsActionKind::ScanFormatters, {}}); });
+            text(158, s.scan_status.empty()
+                          ? "Scan adds installed tools; keeps your existing choices."
+                          : s.scan_status);
+            if (s.formatters.empty())
+                text(188, "No formatters added. Scan or add a language to get started.");
+            float offset = 196;
+            for (const auto& formatter : s.formatters) {
+                row(offset, formatter.language + "  ·  " + formatter.command,
+                    [emit, language = formatter.language] {
+                        emit({SettingsActionKind::EditFormatter, language});
+                    });
+                text(offset + 36, std::string(formatter.custom ? "Custom · " : "Detected · ") +
+                                      formatter.status);
+                offset += 64;
+            }
+        }
     } else {
         text(0, "Keyboard shortcuts", true);
         text(28, s.recording.empty() ? "Choose an action, then press new keys."

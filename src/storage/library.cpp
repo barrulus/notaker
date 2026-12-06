@@ -770,8 +770,19 @@ std::vector<Note> Library::list_notes(const std::string& notebook, std::stop_tok
                     iter.disable_recursion_pending();
                 continue;
             }
-            if (iter->is_regular_file() && is_note(iter->path()))
-                notes.push_back(load(iter->path()));
+            if (iter->is_regular_file()) {
+                bool recognized = is_note(iter->path());
+                if (!recognized) {
+                    // Explicitly created source files may use any extension.
+                    // Keep discovering them without treating attachments as notes.
+                    std::lock_guard lock(mutex_);
+                    ensure_metadata();
+                    recognized =
+                        path_ids_.contains(iter->path().lexically_relative(root_).generic_string());
+                }
+                if (recognized)
+                    notes.push_back(load(iter->path()));
+            }
         }
     }
     std::sort(notes.begin(), notes.end(), [](const Note& a, const Note& b) {
@@ -849,9 +860,10 @@ Note Library::create_source(const std::string& notebook, const std::string& name
         throw std::invalid_argument("Source files belong in a notebook, not Journal");
     notebook_name(name);
     const fs::path file(name);
-    if (!is_note(file) || file.extension() == ".md" || file.extension() == ".markdown")
+    if (file.extension().string().size() < 2 || file.extension() == ".md" ||
+        file.extension() == ".markdown")
         throw std::invalid_argument(
-            "Choose a supported source or plain text extension, such as .cpp, .py or .txt");
+            "Choose a source or plain text extension, such as .cpp, .py or .txt");
     if (!Document::valid_utf8(body) || body.find('\0') != std::string::npos)
         throw std::invalid_argument("Source must be UTF-8 text without NUL bytes");
     create_notebook(notebook);

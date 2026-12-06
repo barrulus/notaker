@@ -282,6 +282,47 @@ void highlight_tests() {
     auto markdown = notaker::highlight_document("# Title\n\n```cpp\nreturn 42;\n```\n");
     for (std::size_t i = 1; i < markdown.size(); ++i)
         require(markdown[i].begin >= markdown[i - 1].end, "sorted non-overlapping source styles");
+    auto kind_at = [](std::string_view code, std::string_view lang, std::size_t offset) {
+        const auto tokens = notaker::highlight_code(code, lang);
+        std::size_t end = 0;
+        for (const auto& token : tokens) {
+            require(token.begin >= end && token.end <= code.size() && token.begin < token.end,
+                    "highlighter returns sorted valid byte spans");
+            end = token.end;
+        }
+        for (const auto& token : tokens)
+            if (token.begin <= offset && offset < token.end)
+                return token.kind;
+        return notaker::SyntaxKind::plain;
+    };
+    using Kind = notaker::SyntaxKind;
+    const std::string lua = "--[[ multi\nline comment ]]\nlocal value = 42\n";
+    require(kind_at(lua, "lua", lua.find("line comment")) == Kind::comment,
+            "Lua multiline comments use their language grammar");
+    const std::string js = "const greeting = `hello café`;\n";
+    require(kind_at(js, "js", js.find("café")) == Kind::string,
+            "JavaScript template strings and UTF-8 byte ranges");
+    require(kind_at("SELECT value FROM items", "sql", 0) == Kind::keyword,
+            "SQL keyword highlighting");
+    require(kind_at("interface User { name: string }", "typescript", 0) == Kind::keyword,
+            "TypeScript grammar is bundled");
+    require(kind_at("# comment\n{ value = 42; }", "nix", 2) == Kind::comment,
+            "Nix grammar is bundled");
+    require(kind_at("package main\n", "go", 0) == Kind::keyword,
+            "Go highlighting works without a formatter adapter");
+    require(notaker::highlight_code("return 42; // text", "unknown-language").empty(),
+            "unknown languages remain plain text");
+    require(notaker::highlight_code(std::string("bad\xff", 4), "cpp").empty(),
+            "invalid UTF-8 never crosses the highlighting ABI");
+    const std::string nested = "> ```lua\n> --[[ café\n> comment ]]\n> ```\n";
+    const auto nested_spans = notaker::highlight_document(nested);
+    require(std::any_of(nested_spans.begin(), nested_spans.end(),
+                        [&](const auto& span) {
+                            return span.kind == Kind::comment &&
+                                   span.begin <= nested.find("comment") &&
+                                   span.end > nested.find("comment");
+                        }),
+            "grammar spans map back through nested Markdown prefixes");
 }
 
 void coordinate_tests() {

@@ -1,109 +1,36 @@
 #include <algorithm>
-#include <cctype>
+#include <cstdint>
 #include <notaker/markdown.hpp>
-#include <string>
-#include <unordered_set>
+
+extern "C" bool notaker_highlight(const char*, std::size_t, const char*, std::size_t, void*,
+                                  void (*)(void*, std::size_t, std::size_t, std::uint32_t));
 
 namespace notaker {
-namespace {
-bool ident(unsigned char c) { return std::isalnum(c) || c == '_' || c >= 128; }
-
-bool alpha(unsigned char c) { return std::isalpha(c) || c == '_' || c >= 128; }
-
-std::size_t quoted(std::string_view s, std::size_t at, bool triple) {
-    const char quote = s[at];
-    const std::size_t width = triple ? 3 : 1;
-    at += width;
-    while (at < s.size()) {
-        if (s[at] == '\\') {
-            at = std::min(s.size(), at + 2);
-            continue;
-        }
-        if (s[at] == quote && (!triple || s.substr(at, 3) == std::string(3, quote)))
-            return at + width;
-        if (!triple && (s[at] == '\n' || s[at] == '\r'))
-            return at;
-        ++at;
-    }
-    return at;
-}
-}  // namespace
-
 std::vector<SyntaxSpan> highlight_code(std::string_view source, std::string_view language) {
-    std::string lang(language);
-    std::transform(lang.begin(), lang.end(), lang.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool py = lang == "python" || lang == "py" || lang == "python3";
-    const bool hash_comments = py || lang == "bash" || lang == "sh" || lang == "shell" ||
-                               lang == "nix" || lang == "yaml" || lang == "toml" || lang == "ruby";
-    static const std::unordered_set<std::string_view> keywords{
-        "alignas",      "alignof",   "and",     "as",        "asm",       "assert",    "async",
-        "await",        "auto",      "break",   "case",      "catch",     "class",     "co_await",
-        "co_return",    "co_yield",  "concept", "const",     "consteval", "constexpr", "constinit",
-        "continue",     "def",       "default", "del",       "delete",    "do",        "elif",
-        "else",         "enum",      "except",  "explicit",  "export",    "extern",    "False",
-        "false",        "final",     "finally", "for",       "friend",    "from",      "global",
-        "goto",         "if",        "import",  "in",        "inline",    "is",        "lambda",
-        "match",        "module",    "mutable", "namespace", "new",       "noexcept",  "None",
-        "nonlocal",     "not",       "nullptr", "operator",  "or",        "override",  "pass",
-        "private",      "protected", "public",  "raise",     "register",  "requires",  "return",
-        "sizeof",       "static",    "struct",  "super",     "switch",    "template",  "this",
-        "thread_local", "throw",     "True",    "true",      "try",       "typedef",   "typename",
-        "union",        "using",     "virtual", "volatile",  "while",     "with",      "yield"};
-    static const std::unordered_set<std::string_view> types{
-        "bool",   "char",        "char8_t", "char16_t", "char32_t", "double", "float",
-        "int",    "long",        "short",   "signed",   "unsigned", "void",   "wchar_t",
-        "str",    "list",        "dict",    "set",      "tuple",    "bytes",  "size_t",
-        "string", "string_view", "vector",  "optional"};
-    std::vector<SyntaxSpan> spans;
-    for (std::size_t at = 0; at < source.size();) {
-        const auto begin = at;
-        SyntaxKind kind = SyntaxKind::plain;
-        if ((hash_comments && source[at] == '#') ||
-            (!hash_comments && source.substr(at, 2) == "//")) {
-            at = source.find('\n', at);
-            if (at == source.npos)
-                at = source.size();
-            kind = SyntaxKind::comment;
-        } else if (!hash_comments && source.substr(at, 2) == "/*") {
-            at = source.find("*/", at + 2);
-            at = at == source.npos ? source.size() : at + 2;
-            kind = SyntaxKind::comment;
-        } else if (!py && source.substr(at, 2) == "R\"") {
-            const auto paren = source.find('(', at + 2);
-            if (paren != source.npos && paren - at <= 18) {
-                const auto marker = ")" + std::string(source.substr(at + 2, paren - at - 2)) + "\"";
-                const auto end = source.find(marker, paren + 1);
-                at = end == source.npos ? source.size() : end + marker.size();
-                kind = SyntaxKind::string;
-            } else
-                ++at;
-        } else if (source[at] == '\'' || source[at] == '"') {
-            const bool triple = py && source.substr(at, 3) == std::string(3, source[at]);
-            at = quoted(source, at, triple);
-            kind = SyntaxKind::string;
-        } else if (std::isdigit(static_cast<unsigned char>(source[at]))) {
-            ++at;
-            while (at < source.size() &&
-                   (std::isalnum(static_cast<unsigned char>(source[at])) || source[at] == '.' ||
-                    source[at] == '_' || source[at] == '\''))
-                ++at;
-            kind = SyntaxKind::number;
-        } else if (alpha(static_cast<unsigned char>(source[at]))) {
-            ++at;
-            while (at < source.size() && ident(static_cast<unsigned char>(source[at])))
-                ++at;
-            const auto word = source.substr(begin, at - begin);
-            if (keywords.contains(word))
-                kind = SyntaxKind::keyword;
-            else if (types.contains(word))
-                kind = SyntaxKind::type;
-        } else
-            ++at;
-        if (kind != SyntaxKind::plain)
-            spans.push_back({begin, at, kind});
-    }
-    return spans;
+    if (source.empty() || language.empty())
+        return {};
+
+    struct Result {
+        std::vector<SyntaxSpan> spans;
+        bool failed{};
+    } result;
+
+    static_assert(static_cast<unsigned>(SyntaxKind::type) == 5);
+    const bool success = notaker_highlight(
+        source.data(), source.size(), language.data(), language.size(), &result,
+        [](void* context, std::size_t begin, std::size_t end, std::uint32_t kind) noexcept {
+            auto& out = *static_cast<Result*>(context);
+            if (out.failed)
+                return;
+            try {
+                out.spans.push_back({begin, end, static_cast<SyntaxKind>(kind)});
+            } catch (...) {
+                out.failed = true;
+            }
+        });
+    if (!success || result.failed)
+        return {};
+    return std::move(result.spans);
 }
 
 std::vector<SyntaxSpan> highlight_document(std::string_view source, std::string_view language) {

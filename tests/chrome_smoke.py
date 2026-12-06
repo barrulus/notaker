@@ -134,7 +134,7 @@ class ChromeScenario(Scenario):
 
     def settings_tab(self, index, app_id="notaker"):
         x, y, width, height = self.settings_geometry(app_id)
-        tab_width = (width - 50) / 4
+        tab_width = (width - 56) / 5
         self.click(
             app_id,
             x + 16 + index * (tab_width + 6) + tab_width / 2,
@@ -391,6 +391,7 @@ class ChromeScenario(Scenario):
             "theme from settings gear",
             lambda: self.ui().get("light", False) != original_theme,
         )
+        self.settings(0)
         self.click("notaker", theme_x + 100, theme_body_y + 55)
         self.type_text("Smoke palette")
         self.key("Return")
@@ -403,6 +404,7 @@ class ChromeScenario(Scenario):
             "named colour set saved",
             lambda: theme_state().get("active") == "Smoke palette",
         )
+        self.settings(0)
         self.click("notaker", theme_x + 100, theme_body_y + 99)
         self.key("a", ctrl=True)
         self.type_text("70")
@@ -422,6 +424,7 @@ class ChromeScenario(Scenario):
                 < 0.001
             ),
         )
+        self.settings(0)
         self.click("notaker", theme_x + 100, theme_body_y + 232)
         self.key("a", ctrl=True)
         self.type_text("#E5EEE0")
@@ -442,6 +445,7 @@ class ChromeScenario(Scenario):
                 == "#E5EEE0"
             ),
         )
+        self.settings(0)
         self.screenshot("05-custom-colours-and-opacity")
         require(
             self.ui().get("icon_style") == "bold", "Theme save overwrote icon choice"

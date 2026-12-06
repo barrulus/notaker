@@ -1,0 +1,15 @@
+[package]
+name = "notaker-highlight"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+two-face = "=0.5.3"
+
+[profile.release]
+opt-level = 2
+debug = false

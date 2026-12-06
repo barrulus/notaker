@@ -312,6 +312,8 @@ struct View {
     std::vector<std::pair<ui::Rect, std::string>> tabs, tab_positions, tooltips;
 
     std::string prompt_title;
+    bool prompt_confirmation{}, confirm_yes_focus{};
+    std::size_t prompt_first_button{};
     std::function<void(std::string)> prompt_done;
     std::vector<std::string> panel_lines;
     std::vector<std::function<void()>> panel_actions;
@@ -565,7 +567,7 @@ class Application {
     Preferences preferences_;
     bool settings_saving_{};
     std::optional<LibraryChange> next_library_;
-    bool light_{}, format_as_you_type_{};
+    bool light_{}, format_as_you_type_{}, formatter_offer_dismissed_{};
     bool refreshing_{};
     std::string scratch_path_;
     int main_width_{1180}, main_height_{780}, scratch_width_{480}, scratch_height_{400};
@@ -594,6 +596,7 @@ public:
                 nlohmann::json::parse(read_file(library_.root() / ".notaker" / "ui.json"));
             light_ = config.value("light", false);
             format_as_you_type_ = config.value("format_as_you_type", false);
+            formatter_offer_dismissed_ = config.value("formatter_offer_dismissed", false);
             if (config.contains("icon_style") && config["icon_style"].is_string())
                 icon_style_ = parse_icon_style(config["icon_style"].get<std::string>());
             if (config.contains("notebook_order") && config["notebook_order"].is_array())
@@ -703,7 +706,7 @@ public:
                 if (v->menu != View::Menu::none)
                     return ui::TextInputState{};
                 if (v->prompt)
-                    return v->prompt->input_state();
+                    return v->prompt_confirmation ? ui::TextInputState{} : v->prompt->input_state();
                 if (v->task_form && v->task_form->fields.description_focused)
                     return v->task_form->fields.description_editor->input_state();
                 if (v->theme_open || v->settings_open)
@@ -775,6 +778,118 @@ public:
     std::optional<LibraryChange> requested_library() const { return next_library_; }
 
 private:
+    void refresh_formatter_settings(SettingsViewState& state) {
+        const auto options = parse_tool_options(state.tools_config.dump(), state.current_library);
+        std::map<std::string, std::vector<std::string>> commands;
+        for (const auto& [language, executable] : options.adapters)
+            commands[language] = {executable};
+        for (const auto& [language, command] : options.formatters)
+            commands[language] = command;
+        state.formatters.clear();
+        for (const auto& [language, command] : commands) {
+            const auto executable =
+                find_tool_executable(command.front(), options.working_directory);
+            const bool custom = options.formatters.contains(language);
+            state.formatters.push_back({language, display_formatter_command(command),
+                                        executable.empty() ? "Not found: " + command.front()
+                                                           : "Available: " + executable.string(),
+                                        custom, !executable.empty()});
+        }
+    }
+
+    void scan_formatter_settings(SettingsViewState& state) {
+        try {
+            auto updated = state.tools_config;
+            const auto options = parse_tool_options(updated.dump(), state.current_library);
+            const auto found = scan_formatters(options);
+            for (const auto& [language, executable] : found)
+                updated["adapters"][language] = executable;
+            parse_tool_options(updated.dump(2) + "\n", state.current_library);
+            state.tools_config = std::move(updated);
+            state.tools_changed = state.tools_changed || !found.empty();
+            state.scan_status =
+                found.empty() ? "No additional formatters found on PATH."
+                              : "Added " + std::to_string(found.size()) +
+                                    (found.size() == 1 ? " language. Save settings to keep it."
+                                                       : " languages. Save settings to keep them.");
+            refresh_formatter_settings(state);
+            formatter_offer_dismissed_ = true;
+            config();
+        } catch (const std::exception& e) {
+            state.error = e.what();
+        }
+    }
+
+    void load_formatter_settings(SettingsViewState& state) {
+        try {
+            state.tools_original =
+                read_tool_configuration(state.current_library / ".notaker/tools.json");
+            // Validate before enabling edits; preserve servers and unknown settings.
+            parse_tool_options(state.tools_original, state.current_library);
+            state.tools_config = nlohmann::json::parse(state.tools_original);
+            state.tools_error.clear();
+            refresh_formatter_settings(state);
+        } catch (const std::exception& e) {
+            state.tools_error = e.what();
+        }
+    }
+
+    void edit_formatter(View& v, std::string label) {
+        const auto language = canonical_language(label);
+        auto* ptr = &v;
+        try {
+            // Use the same language validation as the on-disk configuration.
+            auto probe = nlohmann::json::object();
+            probe["formatters"][language] = std::vector<std::string>{"formatter"};
+            parse_tool_options(probe.dump(), v.settings.current_library);
+            const auto options =
+                parse_tool_options(v.settings.tools_config.dump(), v.settings.current_library);
+            auto commands = formatter_presets(options);
+            for (const auto& [name, executable] : options.adapters)
+                commands.at(name).front() = executable;
+            for (const auto& [name, command] : options.formatters)
+                commands[name] = command;
+            const auto current = commands.find(language);
+            const auto initial =
+                current == commands.end() ? "" : display_formatter_command(current->second);
+            const bool was_adapter =
+                options.adapters.contains(language) && !options.formatters.contains(language);
+            prompt(v, language + " command · empty removes formatter", initial,
+                   [this, ptr, language, initial, was_adapter](std::string value) {
+                       if (!live(ptr) || !ptr->settings_open)
+                           return;
+                       try {
+                           if (was_adapter && value == initial)
+                               return;
+                           const auto command = parse_formatter_command(value);
+                           auto updated = ptr->settings.tools_config;
+                           for (const auto* key : {"formatters", "adapters"}) {
+                               if (!updated.contains(key))
+                                   continue;
+                               auto& entries = updated[key];
+                               for (auto it = entries.begin(); it != entries.end();)
+                                   if (canonical_language(it.key()) == language)
+                                       it = entries.erase(it);
+                                   else
+                                       ++it;
+                           }
+                           if (!command.empty())
+                               updated["formatters"][language] = command;
+                           parse_tool_options(updated.dump(2) + "\n",
+                                              ptr->settings.current_library);
+                           ptr->settings.tools_config = std::move(updated);
+                           ptr->settings.tools_changed = true;
+                           refresh_formatter_settings(ptr->settings);
+                       } catch (const std::exception& e) {
+                           ptr->settings.error = e.what();
+                       }
+                       redraw();
+                   });
+        } catch (const std::exception& e) {
+            v.settings.error = e.what();
+        }
+    }
+
     void open_settings(View& v, SettingsTab tab = SettingsTab::library) {
         if (settings_saving_)
             return;
@@ -786,13 +901,15 @@ private:
         close_menu(v);
         v.help = false;
         v.settings_open = true;
-        v.settings = {};
+        SettingsViewState fresh_settings;
+        v.settings = std::move(fresh_settings);
         v.settings.tab = tab;
         v.settings.draft = preferences_;
         v.settings.draft.icons = icon_style_;
         v.settings.draft.format_as_you_type = format_as_you_type_;
         v.settings.limits = library_.history_limits();
         v.settings.current_library = library_.root();
+        load_formatter_settings(v.settings);
         if (v.editor)
             v.editor->key({.text = {}, .input_edit = ui::TextInputEdit{}});
         seat_.update_text_input();
@@ -815,12 +932,34 @@ private:
             state.recording = action.value;
         else if (action.kind == SettingsActionKind::Theme)
             open_theme(v);
-        else if (action.kind == SettingsActionKind::Save) {
+        else if (action.kind == SettingsActionKind::RefreshFormatters) {
+            if (!state.tools_error.empty())
+                load_formatter_settings(state);
+            else
+                refresh_formatter_settings(state);
+        } else if (action.kind == SettingsActionKind::ScanFormatters) {
+            if (state.tools_error.empty())
+                scan_formatter_settings(state);
+        } else if (action.kind == SettingsActionKind::EditFormatter) {
+            if (state.tools_error.empty())
+                edit_formatter(v, action.value);
+        } else if (action.kind == SettingsActionKind::AddFormatter) {
+            if (state.tools_error.empty())
+                prompt(v, "Language name or fence label · e.g. go, ruby, sql", "",
+                       [this, ptr](std::string value) {
+                           if (live(ptr) && ptr->settings_open)
+                               edit_formatter(*ptr, std::move(value));
+                       });
+        } else if (action.kind == SettingsActionKind::Save) {
             const auto draft = state.draft;
             const auto limits = state.limits;
             const auto change = state.change;
+            const auto tools_changed = state.tools_changed;
+            const auto tools_config = state.tools_config;
+            const auto tools_original = state.tools_original;
             settings_saving_ = state.saving = true;
-            worker_.post([this, ptr, draft, limits, change] {
+            worker_.post([this, ptr, draft, limits, change, tools_changed, tools_config,
+                          tools_original] {
                 try {
                     if (change) {
                         if (change->move) {
@@ -834,13 +973,30 @@ private:
                                     "Move requires a new or empty destination folder");
                         }
                     }
+                    if (tools_changed) {
+                        parse_tool_options(tools_config.dump(2) + "\n", library_.root());
+                        if (read_tool_configuration(library_.root() / ".notaker/tools.json") !=
+                            tools_original)
+                            throw std::runtime_error(
+                                "tools.json changed outside Settings. Reopen Settings and try "
+                                "again.");
+                    }
                     const auto previous = library_.history_limits();
                     library_.set_history_limits(limits);
+                    bool wrote_tools = false;
                     try {
+                        if (tools_changed) {
+                            write_preferences(library_.root() / ".notaker/tools.json",
+                                              tools_config);
+                            wrote_tools = true;
+                        }
                         write_preferences(library_.root() / ".notaker" / "preferences.json",
                                           serialize_preferences(draft));
                     } catch (...) {
                         library_.set_history_limits(previous);
+                        if (wrote_tools)
+                            write_preferences(library_.root() / ".notaker/tools.json",
+                                              nlohmann::json::parse(tools_original));
                         throw;
                     }
                     loop_.post([this, ptr, draft, change] {
@@ -959,10 +1115,14 @@ private:
         }
     }
 
-    void publish_theme(ThemeSettings next) {
+    void publish_theme(ThemeSettings next, std::function<void(bool)> done = {}) {
         const auto value = serialize_theme_settings(next).dump(2) + "\n";
-        if (!theme_write_failed_ && value == serialize_theme_settings(themes_).dump(2) + "\n")
+        if (!theme_write_failed_ && !pending_theme_writes_ &&
+            value == serialize_theme_settings(themes_).dump(2) + "\n") {
+            if (done)
+                done(true);
             return;
+        }
         themes_ = std::move(next);
         const auto generation = ++theme_generation_;
         apply_palette();
@@ -970,7 +1130,7 @@ private:
         redraw();
         ++pending_theme_writes_;
         const auto path = library_.root() / ".notaker" / "theme.json";
-        worker_.post([this, path, value, generation] {
+        worker_.post([this, path, value, generation, done = std::move(done)] {
             auto temp = path.parent_path() / (".theme-" + Library::new_id() + ".tmp");
             std::string error;
             try {
@@ -987,7 +1147,7 @@ private:
                 std::error_code ignored;
                 fs::remove(temp, ignored);
             }
-            loop_.post([this, generation, error] {
+            loop_.post([this, generation, error, done] {
                 --pending_theme_writes_;
                 if (generation == theme_generation_)
                     theme_write_failed_ = !error.empty();
@@ -999,11 +1159,34 @@ private:
                     }
                     redraw();
                 }
+                if (done)
+                    done(error.empty());
             });
         });
     }
 
+    void save_theme_dialog(View& v, ThemeSettings next) {
+        auto* ptr = &v;
+        const auto dialog = v.theme_dialog_generation;
+        v.theme_view.saving = true;
+        publish_theme(std::move(next), [this, ptr, dialog](bool success) {
+            if (!live(ptr) || ptr->theme_dialog_generation != dialog)
+                return;
+            ptr->theme_view.saving = false;
+            if (success) {
+                ptr->theme_open = false;
+                ptr->theme_view.dragging = false;
+                ptr->status = "Colours saved";
+                apply_palette();
+            }
+            seat_.update_text_input();
+            redraw();
+        });
+    }
+
     void theme_action(View& v, ThemeViewAction action) {
+        if (v.theme_view.saving)
+            return;
         auto* ptr = &v;
         const auto generation = theme_generation_;
         try {
@@ -1056,7 +1239,7 @@ private:
                             if (needs_name) {
                                 if (value.empty())
                                     throw std::invalid_argument("Enter a name for the colour set");
-                                publish_theme(next.save(value));
+                                save_theme_dialog(*ptr, next.save(value));
                                 ptr->theme_base_generation = theme_generation_;
                             } else if (action.kind == ThemeViewActionKind::EditColor)
                                 next.color(action.value, value);
@@ -1096,7 +1279,7 @@ private:
             else if (action.kind == ThemeViewActionKind::Reset)
                 next.reset();
             else if (action.kind == ThemeViewActionKind::Save) {
-                publish_theme(next.save());
+                save_theme_dialog(v, next.save());
                 v.theme_base_generation = theme_generation_;
             } else if (action.kind == ThemeViewActionKind::Delete) {
                 publish_theme(next.erase());
@@ -1439,6 +1622,7 @@ private:
                 : fs::path(scratch_path_).lexically_relative(library_.root()).generic_string();
         nlohmann::json j{{"light", theme_appearance(themes_).light},
                          {"format_as_you_type", format_as_you_type_},
+                         {"formatter_offer_dismissed", formatter_offer_dismissed_},
                          {"icon_style", icon_style_choice(icon_style_).key},
                          {"notebook_order", notebook_order_},
                          {"scratch", relative_scratch},
@@ -1934,6 +2118,7 @@ private:
         v.pressed_tab.clear();
         v.tab_dragging = false;
         ++v.prompt_generation;
+        v.prompt_confirmation = false;
         v.prompt_title = std::move(title);
         v.prompt = std::make_unique<ui::TextField>(std::move(initial));
         v.prompt->select_all();
@@ -1941,6 +2126,19 @@ private:
         v.prompt_done = std::move(done);
         v.window->request_redraw();
         seat_.update_text_input();
+    }
+
+    void finish_confirmation(View& v, bool yes) {
+        if (!v.prompt || !v.prompt_confirmation)
+            return;
+        auto done = std::move(v.prompt_done);
+        v.prompt.reset();
+        v.prompt_confirmation = false;
+        ui::TextField::focus_input(nullptr);
+        if (yes && done)
+            done("yes");
+        seat_.update_text_input();
+        redraw();
     }
 
     void new_note(View& v) { attach(v, blank(v.notebook)); }
@@ -2203,7 +2401,7 @@ private:
         const auto s = v.session;
         if (!s || s->note.path.empty())
             return;
-        prompt(v, "Move note to trash? Type yes", "", [this, ptr, s](std::string answer) {
+        prompt(v, "Move this note to trash?", "", [this, ptr, s](std::string answer) {
             if (answer != "yes" || !live(ptr) || ptr->session != s)
                 return;
             if (s->saving || s->operation || s->conflict) {
@@ -2255,6 +2453,10 @@ private:
                 }
             });
         });
+        v.prompt_confirmation = true;
+        v.confirm_yes_focus = false;
+        ui::TextField::focus_input(nullptr);
+        seat_.update_text_input();
     }
 
     void restore_revision(View* ptr, const std::shared_ptr<Session>& s, const Revision& revision) {
@@ -3799,6 +4001,16 @@ private:
         auto sym = e.keysym;
         bool ctrl = e.modifiers.ctrl, shift = e.modifiers.shift;
         if (v.prompt) {
+            if (v.prompt_confirmation) {
+                if (sym == XKB_KEY_Escape)
+                    finish_confirmation(v, false);
+                else if (sym == XKB_KEY_Tab || sym == XKB_KEY_Left || sym == XKB_KEY_Right)
+                    v.confirm_yes_focus = !v.confirm_yes_focus;
+                else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space)
+                    finish_confirmation(v, v.confirm_yes_focus);
+                redraw();
+                return;
+            }
             if (sym == XKB_KEY_Escape) {
                 v.prompt.reset();
                 ui::TextField::focus_input(nullptr);
@@ -4232,7 +4444,16 @@ private:
         v.pointer_inside = e.kind != ui::PointerEvent::Kind::leave;
         v.window->request_redraw();
         if (v.prompt) {
-            v.prompt->pointer(e);
+            if (v.prompt_confirmation) {
+                if (e.kind == ui::PointerEvent::Kind::press && e.button == ui::PointerButton::left)
+                    for (std::size_t i = v.buttons.size(); i-- > v.prompt_first_button;)
+                        if (inside(v.buttons[i].first, e.x, e.y)) {
+                            auto action = v.buttons[i].second;
+                            action();
+                            break;
+                        }
+            } else
+                v.prompt->pointer(e);
             redraw();
             return;
         }
@@ -5288,14 +5509,28 @@ private:
             (v.task_undo_session->dirty() || v.task_undo_session->saving ||
              v.task_undo_session->conflict))
             status = v.task_undo_session->note.title + ": " + v.task_undo_session->status;
-        r.draw_text(status, 16, height - 22, 11, palette_.muted, width - 150);
+        const bool offer_formatters =
+            !formatter_offer_dismissed_ && !(v.session && v.session->importing);
+        r.draw_text(status, 16, height - 22, 11, palette_.muted,
+                    std::max(0.F, width - (offer_formatters ? 300.F : 150.F)));
         if (v.session && v.session->importing)
             button(v, r, {width - 130, height - 29, 116, 27}, "Cancel import", [this, ptr] {
                 ptr->session->import_cancel.request_stop();
                 ptr->status = "Cancelling import…";
                 redraw();
             });
-        else if (v.session)
+        else if (offer_formatters) {
+            button(v, r, {width - 280, height - 28, 190, 26}, "Scan for formatters…", [this, ptr] {
+                open_settings(*ptr, SettingsTab::code);
+                scan_formatter_settings(ptr->settings);
+                redraw();
+            });
+            button(v, r, {width - 82, height - 28, 70, 26}, "Not now", [this] {
+                formatter_offer_dismissed_ = true;
+                config();
+                redraw();
+            });
+        } else if (v.session)
             r.draw_text(std::to_string(v.session->document->line_count()) + " lines", width - 110,
                         height - 22, 11, palette_.muted, 100);
         menu_overlay(v, r, width, height);
@@ -5365,11 +5600,23 @@ private:
                              .border_width = 1,
                              .border = palette_.accent});
             r.draw_text(v.prompt_title, box.x + 20, box.y + 18, 16, palette_.text, box.width - 40);
-            v.prompt->draw(r, {box.x + 20, box.y + 55, box.width - 40, 40}, 16,
-                           {palette_.background, palette_.muted, palette_.text, palette_.selection,
-                            palette_.accent});
-            r.draw_text("Enter to confirm  ·  Escape to cancel", box.x + 20, box.y + 112, 12,
-                        palette_.muted);
+            if (v.prompt_confirmation) {
+                r.draw_text(v.session ? v.session->title() : "", box.x + 20, box.y + 52, 14,
+                            palette_.muted, box.width - 40);
+                v.prompt_first_button = v.buttons.size();
+                button(
+                    v, r, {box.right() - 186, box.bottom() - 44, 78, 28}, "No",
+                    [this, ptr] { finish_confirmation(*ptr, false); }, !v.confirm_yes_focus);
+                button(
+                    v, r, {box.right() - 98, box.bottom() - 44, 78, 28}, "Yes",
+                    [this, ptr] { finish_confirmation(*ptr, true); }, v.confirm_yes_focus);
+            } else {
+                v.prompt->draw(r, {box.x + 20, box.y + 55, box.width - 40, 40}, 16,
+                               {palette_.background, palette_.muted, palette_.text,
+                                palette_.selection, palette_.accent});
+                r.draw_text("Enter to confirm  ·  Escape to cancel", box.x + 20, box.y + 112, 12,
+                            palette_.muted);
+            }
         }
         accessibility_.update_window(
             v.scratch ? "scratch" : "main", v.scratch ? "NoTaker Scratch" : "NoTaker",

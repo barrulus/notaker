@@ -139,7 +139,7 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
         {box.x + 16, box.bottom() - 38, 88, 28}, "Reset",
         [emit] { emit({ThemeViewActionKind::Reset, {}, 0}); }, false);
     draw_button(
-        {box.right() - 166, box.bottom() - 38, 60, 28}, "Save",
+        {box.right() - 166, box.bottom() - 38, 60, 28}, state.saving ? "Saving…" : "Save",
         [emit] { emit({ThemeViewActionKind::Save, {}, 0}); }, true);
     draw_button(
         {box.right() - 98, box.bottom() - 38, 82, 28}, "Cancel",

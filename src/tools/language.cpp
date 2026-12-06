@@ -26,6 +26,12 @@ std::string canonical_language(std::string_view label) {
         return "rust";
     if (s == "sh" || s == "shell" || s == "shellscript")
         return "bash";
+    if (s == "rb")
+        return "ruby";
+    if (s == "cs" || s == "c#")
+        return "csharp";
+    if (s == "yml")
+        return "yaml";
     return s;
 }
 
@@ -60,7 +66,9 @@ std::string language_for_path(const std::filesystem::path& path) {
     if (extension.size() < 2)
         return {};
     const auto language = canonical_language(std::string_view(extension).substr(1));
-    return supported_formatter(language) ? language : std::string{};
+    if (language == "md" || language == "markdown" || language == "txt")
+        return {};
+    return language;
 }
 
 namespace {
@@ -71,10 +79,12 @@ bool valid_arg(const std::string& arg) {
 
 ToolOptions load_tool_options(const std::filesystem::path& config_path,
                               const std::filesystem::path& library_root) {
-    ToolOptions options;
-    options.working_directory = library_root;
+    return parse_tool_options(read_tool_configuration(config_path), library_root);
+}
+
+std::string read_tool_configuration(const std::filesystem::path& config_path) {
     if (!std::filesystem::exists(config_path))
-        return options;
+        return "{}";
     if (!std::filesystem::is_regular_file(config_path))
         throw std::runtime_error("tools.json must be a regular file");
     std::ifstream input(config_path, std::ios::binary);
@@ -84,6 +94,15 @@ ToolOptions load_tool_options(const std::filesystem::path& config_path,
     std::string bytes(64 * 1024 + 1, '\0');
     input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     bytes.resize(static_cast<std::size_t>(input.gcount()));
+    if (bytes.size() > 64 * 1024)
+        throw std::runtime_error("tools.json exceeds 64 KiB");
+    return bytes;
+}
+
+ToolOptions parse_tool_options(std::string_view bytes, const std::filesystem::path& library_root) {
+    ToolOptions options;
+    options.require_configured_formatter = true;
+    options.working_directory = library_root;
     if (bytes.size() > 64 * 1024)
         throw std::runtime_error("tools.json exceeds 64 KiB");
     const auto config = nlohmann::json::parse(bytes);
@@ -123,9 +142,8 @@ ToolOptions load_tool_options(const std::filesystem::path& config_path,
         for (const auto& [label, value] : formatters.items()) {
             const auto language = canonical_language(label);
             if (language.empty() || language.size() > 128 ||
-                !std::all_of(language.begin(), language.end(), [](unsigned char c) {
-                    return std::isalnum(c) || c == '+' || c == '-' || c == '_' || c == '.';
-                }))
+                !std::all_of(language.begin(), language.end(),
+                             [](unsigned char c) { return c > ' ' && c != 127; }))
                 throw std::runtime_error("Invalid formatter language in tools.json");
             const auto command = value.get<std::vector<std::string>>();
             if (command.empty() || command.size() > 32 ||
@@ -134,6 +152,19 @@ ToolOptions load_tool_options(const std::filesystem::path& config_path,
                     "Formatter command must be a nonempty array of at most 32 valid arguments");
             if (!options.formatters.emplace(language, command).second)
                 throw std::runtime_error("Duplicate formatter aliases for " + language);
+        }
+    }
+    if (config.contains("adapters")) {
+        const auto& adapters = config.at("adapters");
+        if (!adapters.is_object() || adapters.size() > 64)
+            throw std::runtime_error("adapters must be an object with at most 64 languages");
+        for (const auto& [label, value] : adapters.items()) {
+            const auto language = canonical_language(label);
+            const auto executable = value.get<std::string>();
+            if (!supported_formatter(language) || !valid_arg(executable))
+                throw std::runtime_error("Invalid formatter adapter in tools.json");
+            if (!options.adapters.emplace(language, executable).second)
+                throw std::runtime_error("Duplicate adapter aliases for " + language);
         }
     }
     return options;

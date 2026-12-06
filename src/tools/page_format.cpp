@@ -224,8 +224,9 @@ FormatPageResult format_page(std::string_view source, std::string_view language,
             skip("Unlabelled code block kept unchanged; add a language label");
             return;
         }
-        if (!supported_formatter(canonical) && !options.formatters.contains(canonical)) {
-            skip("No formatter configured for " + std::string(lang));
+        if (!formatter_configured(canonical, options)) {
+            skip("No formatter configured for " + std::string(lang) +
+                 "; scan or add one in Settings → Code");
             return;
         }
         if (fence && !fence->source_verified) {

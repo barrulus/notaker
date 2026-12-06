@@ -47,6 +47,10 @@ struct ToolOptions {
     std::string shfmt{"shfmt"}, stylua{"stylua"};
     // Canonical language => executable and arguments. Source is stdin, result is stdout.
     std::map<std::string, std::vector<std::string>> formatters;
+    // Explicitly selected isolated adapters (language => executable).
+    std::map<std::string, std::string> adapters;
+    // Low-level callers may exercise adapters directly; library configuration is opt-in.
+    bool require_configured_formatter{};
 };
 
 // Unknown labels are lowercased and retained so custom formatter languages work.
@@ -55,9 +59,21 @@ std::string language_for_path(const std::filesystem::path& path);
 // Includes the leading dot; unknown languages return an empty string.
 std::string language_extension(std::string_view language);
 bool supported_formatter(std::string_view language);
-// Missing configuration uses defaults. Invalid/oversized configuration throws.
+// Library configuration enables only explicitly selected formatters/adapters.
+// Missing configuration enables none. Invalid/oversized configuration throws.
 ToolOptions load_tool_options(const std::filesystem::path& config_path,
                               const std::filesystem::path& library_root);
+std::string read_tool_configuration(const std::filesystem::path& config_path);
+ToolOptions parse_tool_options(std::string_view bytes, const std::filesystem::path& library_root);
+// Command-line quoting only; never invokes a shell or expands variables.
+std::vector<std::string> parse_formatter_command(std::string_view command);
+std::string display_formatter_command(const std::vector<std::string>& command);
+std::filesystem::path find_tool_executable(std::string_view executable,
+                                           const std::filesystem::path& working_directory);
+// Editable starting commands for built-in adapters. Custom commands run as written.
+std::map<std::string, std::vector<std::string>> formatter_presets(const ToolOptions& options);
+std::map<std::string, std::string> scan_formatters(const ToolOptions& options);
+bool formatter_configured(std::string_view language, const ToolOptions& options);
 
 struct ToolResult {
     bool success{};

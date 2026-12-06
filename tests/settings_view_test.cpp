@@ -22,11 +22,15 @@ int main() {
         Palette palette;
         for (auto [width, height] : {std::pair{800, 720}, {480, 400}, {320, 200}}) {
             for (auto tab : {SettingsTab::library, SettingsTab::appearance, SettingsTab::history,
-                             SettingsTab::shortcuts}) {
+                             SettingsTab::shortcuts, SettingsTab::code}) {
                 SettingsViewState state;
                 state.tab = tab;
                 state.error = "Example validation error";
                 state.current_library = "/tmp/Notes";
+                state.formatters.push_back(
+                    {"python", "/bin/ruff", "Available: /bin/ruff", false, true});
+                state.formatters.push_back({"customlang", "missing-formatter --stdin",
+                                            "Not found: missing-formatter", true, false});
                 std::set<std::string> reached;
                 for (int step = 0; step < 300; ++step) {
                     ui::AccessibleFrame frame;
@@ -75,6 +79,11 @@ int main() {
                         require(reached.contains(std::string(action.label) + "  ·  " +
                                                  shortcut_label(action.defaults)),
                                 "Shortcut cannot be reached by scrolling");
+                if (tab == SettingsTab::code)
+                    require(reached.contains("Add language…") &&
+                                reached.contains("Scan for formatters") &&
+                                reached.contains("customlang  ·  missing-formatter --stdin"),
+                            "Formatter controls unreachable");
             }
         }
         std::cout << "All Settings sections and controls fit and remain reachable at "

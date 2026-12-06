@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <barrier>
 #include <csignal>
 #include <filesystem>
@@ -221,9 +222,9 @@ int main() {
                   "created source identity survives load");
             const auto languages_before = library.list_notes("Work").size();
             const std::vector<std::string> source_extensions{
-                ".js",  ".jsx", ".mjs", ".cjs",  ".ts",  ".tsx", ".mts", ".cts",
-                ".rs",  ".c",   ".C",   ".H",    ".cc",  ".cxx", ".hh",  ".hxx",
-                ".zig", ".nix", ".sh",  ".bash", ".lua", ".py",  ".pyi"};
+                ".js", ".jsx",  ".mjs", ".cjs", ".ts",  ".tsx",        ".mts", ".cts", ".rs",
+                ".c",  ".C",    ".H",   ".cc",  ".cxx", ".hh",         ".hxx", ".zig", ".nix",
+                ".sh", ".bash", ".lua", ".py",  ".pyi", ".customlang", ".rb",  ".cs"};
             for (const auto& extension : source_extensions) {
                 const auto code = library.create_source("Work", "language" + extension, "source\n");
                 check(read(code.path) == "source\n", "language source bytes remain intact");
@@ -342,6 +343,11 @@ int main() {
         {
             Library reopened(directory);
             check(!reopened.list_notes().empty(), "library survives reopen");
+            const auto custom_sources = reopened.list_notes("Work");
+            check(std::any_of(
+                      custom_sources.begin(), custom_sources.end(),
+                      [](const auto& note) { return note.path.extension() == ".customlang"; }),
+                  "arbitrary source extensions remain discoverable after restart");
             check(fs::exists(destination) && !fs::exists(recovery_note.path),
                   "interrupted move completes after restart");
             check(!fs::exists(transaction_dir), "completed move recovery staging removed");

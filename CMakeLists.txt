@@ -87,6 +87,7 @@ if(NOTAKER_GUI)
   install(TARGETS notaker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(FILES data/notaker.desktop data/notaker-scratch.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
   install(FILES data/notaker.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+  install(FILES data/highlighting-licenses.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/notaker)
 endif()
 
 if(BUILD_TESTING)

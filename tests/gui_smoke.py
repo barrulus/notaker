@@ -586,6 +586,10 @@ default_floating = true
             lambda: source_file.read_text() == "int main(){return 0;}\n",
         )
         self.screenshot("06-notebook-source")
+        tools_path = self.library / ".notaker/tools.json"
+        tools_config = json.loads(tools_path.read_text()) if tools_path.exists() else {}
+        tools_config.setdefault("adapters", {})["cpp"] = shutil.which("clang-format")
+        tools_path.write_text(json.dumps(tools_config))
         self.key("F6")
         time.sleep(1)
         self.screenshot("07-formatter-preview")

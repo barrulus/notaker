@@ -4,3 +4,4 @@
 /result-*
 *.core
 __pycache__/
+/src/markdown/syntect/target/

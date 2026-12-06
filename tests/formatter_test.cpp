@@ -116,8 +116,12 @@ void registry() {
                                                           {"a.py", "python"},
                                                           {"a.pyi", "python"},
                                                           {"a.md", ""},
-                                                          {"a.zsh", ""},
-                                                          {"a.lisp", ""}})
+                                                          {"a.zsh", "zsh"},
+                                                          {"a.lisp", "lisp"},
+                                                          {"a.go", "go"},
+                                                          {"a.json", "json"},
+                                                          {"a.yml", "yaml"},
+                                                          {"a.customlang", "customlang"}})
         require(notaker::language_for_path(path) == language, "path language " + path);
     require(notaker::language_extension("ts") == ".ts", "typescript extension");
     require(notaker::language_extension("c") == ".c", "C extension");
@@ -130,6 +134,10 @@ void configuration(const fs::path& root) {
     const auto path = root / "tools.json";
     require(notaker::load_tool_options(path, root).working_directory == root,
             "missing config defaults");
+    const auto empty = notaker::load_tool_options(path, root);
+    require(!notaker::formatter_configured("python", empty) &&
+                !notaker::format_code("python", "x=1", empty).success,
+            "unconfigured libraries must not silently run installed formatters");
     write(
         path,
         R"({"biome":"my-biome","zig":"my-zig","timeout_ms":1234,"working_directory":"project","formatters":{"JS":["custom","--stdin"],"python":["custom-py"]},"servers":{}})");
@@ -164,6 +172,88 @@ void configuration(const fs::path& root) {
         failed = true;
     }
     require(failed, "excessive argv accepted");
+}
+
+void discovery(const fs::path& root) {
+    const auto bin = root / "scan-bin";
+    fs::create_directory(bin);
+    for (const auto* tool : {"ruff", "biome", "shfmt", "stylua"}) {
+        write(bin / tool, "This executable must never be run during discovery\n");
+        fs::permissions(bin / tool, fs::perms::owner_read | fs::perms::owner_exec);
+    }
+    fs::permissions(bin / "stylua", fs::perms::owner_read);
+    const char* old_path = std::getenv("PATH");
+    const std::string previous = old_path ? old_path : "";
+    const bool had_path = old_path != nullptr;
+    setenv("PATH", bin.c_str(), 1);
+    auto options = notaker::parse_tool_options("{}", root);
+    auto found = notaker::scan_formatters(options);
+    require(found.size() == 6 && found.at("python") == (bin / "ruff").string() &&
+                found.contains("typescript") && !found.contains("lua") && !found.contains("cpp"),
+            "scan adds only executable known tools, including language families");
+    options.formatters["javascript"] = {"my-custom-command"};
+    options.adapters["python"] = "/previously/selected/ruff";
+    found = notaker::scan_formatters(options);
+    require(found.size() == 4 && !found.contains("javascript") && !found.contains("python"),
+            "scan preserves existing custom and detected choices, even missing ones");
+    for (const auto& [language, executable] : found)
+        options.adapters[language] = executable;
+    require(notaker::scan_formatters(options).empty(), "scan is idempotent");
+    if (had_path)
+        setenv("PATH", previous.c_str(), 1);
+    else
+        unsetenv("PATH");
+    const auto configured = notaker::parse_tool_options(
+        R"({"adapters":{"py":"/selected/ruff"},"formatters":{"JS":["custom"]}})", root);
+    require(notaker::formatter_configured("python", configured) &&
+                configured.adapters.at("python") == "/selected/ruff" &&
+                !notaker::formatter_configured("cpp", configured),
+            "discovered adapters are opt-in and canonicalized");
+    for (const auto* invalid :
+         {R"({"adapters":[]})", R"({"adapters":{"python":""}})",
+          R"({"adapters":{"unknown":"tool"}})", R"({"adapters":{"py":"a","python":"b"}})"}) {
+        bool rejected = false;
+        try {
+            notaker::parse_tool_options(invalid, root);
+        } catch (...) {
+            rejected = true;
+        }
+        require(rejected, "invalid discovered adapter accepted");
+    }
+}
+
+void command_settings(const fs::path& root) {
+    const std::vector<std::string> command{"/a path/formatter", "--literal", "two words",
+                                           "it's quoted",       "$HOME",     "$(touch nope)",
+                                           "back\\slash"};
+    require(
+        notaker::parse_formatter_command(notaker::display_formatter_command(command)) == command,
+        "command quoting must preserve every argument literally");
+    require(notaker::parse_formatter_command("formatter --style='two words' \"x y\"") ==
+                std::vector<std::string>{"formatter", "--style=two words", "x y"},
+            "editable command quoting");
+    require(notaker::parse_formatter_command("  \t ").empty(), "blank command restores defaults");
+    for (const auto& invalid : {"x 'unfinished", "x \\", "x ''"}) {
+        bool rejected = false;
+        try {
+            notaker::parse_formatter_command(invalid);
+        } catch (...) {
+            rejected = true;
+        }
+        require(rejected, "invalid command accepted");
+    }
+    const auto executable = root / "formatter with spaces";
+    write(executable, "#!/bin/sh\n");
+    fs::permissions(executable, fs::perms::owner_read | fs::perms::owner_exec);
+    require(notaker::find_tool_executable(executable.string(), root) == executable,
+            "absolute executable availability");
+    require(notaker::find_tool_executable("./formatter with spaces", root) == executable,
+            "relative executable uses tool working directory");
+    require(notaker::find_tool_executable("definitely-not-installed-notaker-fixture", root).empty(),
+            "missing executable reported available");
+    fs::permissions(executable, fs::perms::owner_read);
+    require(notaker::find_tool_executable(executable.string(), root).empty(),
+            "nonexecutable file reported available");
 }
 
 void adapters(const fs::path& root) {
@@ -317,6 +407,8 @@ int main(int argc, char** argv) {
         Temporary temporary;
         registry();
         configuration(temporary.path);
+        command_settings(temporary.path);
+        discovery(temporary.path);
         adapters(temporary.path);
         real_tools(temporary.path);
         std::cout << "Formatter tests passed\n";
