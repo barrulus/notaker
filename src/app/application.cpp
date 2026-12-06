@@ -233,6 +233,7 @@ struct PreviewPiece {
     float x{}, y{}, width{}, height{}, size{};
     ui::Typeface face{ui::Typeface::proportional};
     bool is_image{}, rule{}, code{}, heading{};
+    std::optional<bool> task_checked{};
 };
 
 struct LanguageServerState {
@@ -5003,7 +5004,21 @@ private:
                                        ? std::max(18.F, 32.F - static_cast<float>(block.level) * 3)
                                        : 16;
                 const float line_height = size * 1.6F;
-                float x = 0;
+                const bool list_item = block.kind == BlockKind::list_item;
+                const float indent = list_item && block.level > 1
+                                         ? std::min((block.level - 1) * 20.F,
+                                                    std::max(0.F, available - 60))
+                                         : 0;
+                const float content_start = indent + (block.task_checked ? 24.F : 0.F);
+                float x = content_start;
+                if (block.task_checked) {
+                    PreviewPiece marker;
+                    marker.x = 30 + indent;
+                    marker.y = y + 3;
+                    marker.width = marker.height = 14;
+                    marker.task_checked = block.task_checked;
+                    v.preview_pieces.push_back(std::move(marker));
+                }
                 if (block.kind == BlockKind::rule) {
                     v.preview_pieces.push_back({{},
                                                 {},
@@ -5020,12 +5035,12 @@ private:
                     continue;
                 }
                 auto newline = [&] {
-                    x = 0;
+                    x = content_start;
                     y += line_height;
                 };
                 for (const auto& run : block.runs) {
                     if (run.flags & RunFlag::image) {
-                        if (x > 0)
+                        if (x > content_start)
                             newline();
                         float height = 160;
                         auto path = image_path(v, run.target);
@@ -5038,13 +5053,15 @@ private:
                                 height = 32;
                             else
                                 height =
-                                    std::min(360.F, std::min(available, static_cast<float>(p.w)) *
+                                    std::min(360.F, std::min(available - content_start,
+                                                           static_cast<float>(p.w)) *
                                                         static_cast<float>(p.h) /
                                                         static_cast<float>(p.w)) +
                                     16;
                         }
-                        v.preview_pieces.push_back({run.text, run.target, run.flags, 30, y,
-                                                    available, height, size,
+                        v.preview_pieces.push_back({run.text, run.target, run.flags,
+                                                    30 + content_start, y,
+                                                    available - content_start, height, size,
                                                     ui::Typeface::proportional, true, false});
                         y += height;
                         continue;
@@ -5093,9 +5110,9 @@ private:
                         if (!code && whitespace)
                             token = " ";
                         float extent = width(token);
-                        if (x > 0 && x + extent > available)
+                        if (x > content_start && x + extent > available)
                             newline();
-                        if (!code && whitespace && x == 0)
+                        if (!code && whitespace && x == content_start)
                             continue;
                         // Split long tokens only at grapheme boundaries, using measured widths.
                         Document graphemes(token);
@@ -5126,7 +5143,7 @@ private:
                         }
                     }
                 }
-                y += line_height + 14;
+                y += line_height + (list_item ? 4 : 14);
             }
             v.preview_height = y;
             v.preview_width = available;
@@ -5160,6 +5177,17 @@ private:
                 continue;
             if (piece.rule) {
                 r.fill_rect({x, y, piece.width, 1}, palette_.raised);
+                continue;
+            }
+            if (piece.task_checked) {
+                r.draw_box({x, y, piece.width, piece.height},
+                           {.fill = ui::Color::rgba(0),
+                            .radius = ui::Corners::all(2),
+                            .border_width = 1,
+                            .border = *piece.task_checked ? palette_.accent : palette_.muted});
+                if (*piece.task_checked)
+                    draw_icon(r, {x, y, piece.width, piece.height}, Icon::check, palette_.accent,
+                              palette_.icon_style);
                 continue;
             }
             if (piece.is_image) {

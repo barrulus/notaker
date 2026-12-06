@@ -18,6 +18,58 @@ void require(bool condition, const char* message) {
 }
 
 void markdown_tests() {
+    const auto shopping = notaker::parse_markdown(
+        "Things we need to get:\n\n- [ ] Stocking fillers\n"
+        "- [ ] Face masks for Emma\n- [x] Gift cards for the boys\n");
+    require(shopping.blocks.size() == 4 &&
+                shopping.blocks[0].text == "Things we need to get:",
+            "tight checklist items must not merge into the preceding paragraph");
+    for (std::size_t i = 1; i < shopping.blocks.size(); ++i)
+        require(shopping.blocks[i].kind == notaker::BlockKind::list_item &&
+                    shopping.blocks[i].task_checked == (i == 3),
+                "checklist items retain their own checked state");
+    require(shopping.blocks[1].text == "Stocking fillers" &&
+                shopping.blocks[2].text == "Face masks for Emma" &&
+                shopping.blocks[3].text == "Gift cards for the boys",
+            "checkbox markers are separate from item text");
+    for (const auto& source : {"- [ ] **One**\n- [X] [Two](#two)\n",
+                               "- [ ] **One**\n\n- [X] [Two](#two)\n",
+                               "- [ ] **One**\r\n- [X] [Two](#two)\r\n"}) {
+        const auto list = notaker::parse_markdown(source);
+        require(list.blocks.size() == 2 && list.blocks[0].task_checked == false &&
+                    list.blocks[1].task_checked == true &&
+                    list.blocks[0].runs.front().flags == notaker::strong &&
+                    list.blocks[1].runs.front().target == "#two",
+                "tight, loose and CRLF checklists preserve inline styles and links");
+    }
+    const auto nested = notaker::parse_markdown(
+        "- [ ] Parent\n  - [x] Child\n- [ ] Sibling\n\nAfter.\n");
+    require(nested.blocks.size() == 4 && nested.blocks[0].level == 1 &&
+                nested.blocks[1].level == 2 && nested.blocks[2].level == 1 &&
+                nested.blocks[1].task_checked == true &&
+                nested.blocks[2].task_checked == false &&
+                nested.blocks[3].kind == notaker::BlockKind::paragraph &&
+                !nested.blocks[3].task_checked.has_value(),
+            "nested checklists retain indentation and do not leak state after the list");
+    const auto ordinary = notaker::parse_markdown(
+        "Before.\n\n- One\n- Two\n\n0. Zero\n1. One\n\nAfter.\n");
+    require(ordinary.blocks.size() == 6 && ordinary.blocks[1].text == "• One" &&
+                ordinary.blocks[2].text == "• Two" && ordinary.blocks[3].text == "0. Zero" &&
+                ordinary.blocks[4].text == "1. One" && ordinary.blocks[5].text == "After.",
+            "tight bullet and numbered lists have separate items including zero-based lists");
+    const auto paragraphs = notaker::parse_markdown(
+        "- First paragraph.\n\n  Second paragraph.\n\n- Next item.\n");
+    require(paragraphs.blocks.size() == 3 &&
+                paragraphs.blocks[1].kind == notaker::BlockKind::paragraph &&
+                paragraphs.blocks[1].text == "Second paragraph." &&
+                paragraphs.blocks[2].text == "• Next item.",
+            "loose list continuation paragraphs do not duplicate list markers");
+    const auto quoted_item = notaker::parse_markdown("- Parent\n  > Quoted child\n- Sibling\n");
+    require(quoted_item.blocks.size() == 3 && quoted_item.blocks[0].text == "• Parent" &&
+                quoted_item.blocks[1].kind == notaker::BlockKind::quote &&
+                quoted_item.blocks[1].text == "Quoted child" &&
+                quoted_item.blocks[2].text == "• Sibling",
+            "a quote inside a tight list starts a separate block");
     auto doc = notaker::parse_markdown(
         "# Title\n\nHello **bold** [site](https://example.test) "
         "![alt](../attachments/pic.png)\n\n- [x] Done\n\n```python\nx=1\n```\n");

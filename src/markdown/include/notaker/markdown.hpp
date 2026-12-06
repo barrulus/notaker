@@ -31,6 +31,7 @@ struct MarkdownBlock {
     std::vector<MarkdownRun> runs;
     std::string language;
     std::string id;  // Heading fragment identifier; empty for other blocks.
+    std::optional<bool> task_checked{};  // Checklist marker, separate from inline text.
 };
 
 struct CodeSourceRange {

@@ -86,19 +86,21 @@ struct Span {
 struct Parser {
     MarkdownDocument doc;
     std::vector<Span> spans{{}};
-    std::vector<unsigned> ordered;
+    std::vector<std::optional<unsigned>> ordered;
     unsigned quote_depth{}, list_depth{};
-    bool item_pending{}, task{}, checked{};
+    bool item_pending{};
     unsigned image_depth{};
     std::string image_text;
     std::size_t active{std::numeric_limits<std::size_t>::max()};
 
     void block(BlockKind kind, unsigned level = 0) {
+        item_pending = false;
         doc.blocks.push_back({kind, level, {}, {}, {}, {}});
         active = doc.blocks.size() - 1;
     }
 
     void append(std::string_view text) {
+        item_pending = false;
         if (image_depth) {
             image_text.append(text);
             return;
@@ -123,33 +125,34 @@ int enter_block(MD_BLOCKTYPE kind, void* detail, void* user) {
             break;
         case MD_BLOCK_UL:
             ++p.list_depth;
-            p.ordered.push_back(0);
+            p.ordered.push_back(std::nullopt);
             break;
         case MD_BLOCK_OL:
             ++p.list_depth;
             p.ordered.push_back(static_cast<MD_BLOCK_OL_DETAIL*>(detail)->start);
             break;
         case MD_BLOCK_LI: {
-            p.item_pending = true;
+            // Tight lists omit MD_BLOCK_P callbacks. Start the item here so its
+            // inline content cannot be appended to the preceding paragraph/item.
+            p.block(BlockKind::list_item, p.list_depth);
             const auto& d = *static_cast<MD_BLOCK_LI_DETAIL*>(detail);
-            p.task = d.is_task != 0;
-            p.checked = d.task_mark == 'x' || d.task_mark == 'X';
+            if (d.is_task)
+                p.doc.blocks.back().task_checked = d.task_mark == 'x' || d.task_mark == 'X';
+            else if (!p.ordered.empty() && p.ordered.back())
+                p.append(std::to_string(*p.ordered.back()) + ". ");
+            else
+                p.append("• ");
+            if (!p.ordered.empty() && p.ordered.back())
+                ++*p.ordered.back();
+            p.item_pending = true;
             break;
         }
         case MD_BLOCK_P:
-            p.block(p.item_pending  ? BlockKind::list_item
-                    : p.quote_depth ? BlockKind::quote
-                                    : BlockKind::paragraph,
-                    p.item_pending ? p.list_depth : p.quote_depth);
-            if (p.item_pending) {
-                if (p.task)
-                    p.append(p.checked ? "[x] " : "[ ] ");
-                else if (!p.ordered.empty() && p.ordered.back())
-                    p.append(std::to_string(p.ordered.back()++) + ". ");
-                else
-                    p.append("• ");
-                p.item_pending = false;
-            }
+            // Loose lists emit a paragraph for their first item body; reuse the
+            // item block. Later paragraphs remain distinct blocks.
+            if (!p.item_pending)
+                p.block(p.quote_depth ? BlockKind::quote : BlockKind::paragraph, p.quote_depth);
+            p.item_pending = false;
             break;
         case MD_BLOCK_H:
             p.block(BlockKind::heading, static_cast<MD_BLOCK_H_DETAIL*>(detail)->level);
