@@ -27,6 +27,7 @@ enum class Icon {
     close,
     chevron_down,
     chevron_up,
+    more,
 };
 
 namespace icon_detail {
@@ -169,6 +170,8 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
             case Icon::chevron_up:
                 shade.line(6, 15, 12, 9);
                 break;
+            case Icon::more:
+                break;
         }
     }
     icon_detail::Painter p{renderer, bounds, color, style == IconStyle::bold ? 2.65F : 1.75F};
@@ -289,6 +292,11 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
         case Icon::chevron_down:
             p.line(6, 9, 12, 15);
             p.line(12, 15, 18, 9);
+            break;
+        case Icon::more:
+            p.disc(5, 12, 1.6F);
+            p.disc(12, 12, 1.6F);
+            p.disc(19, 12, 1.6F);
             break;
     }
 }

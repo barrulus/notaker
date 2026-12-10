@@ -76,11 +76,19 @@ python3 tests/git_history_smoke.py --binary build-release/notaker \
 
 ## Notebook controls and scratch destinations
 
+`tests/notebook_hierarchy_smoke.py` also covers right-click subpage creation, actions on an unselected page, per-row overflow buttons, keyboard menus, search-result context menus, and menu placement at the minimum window size. `tests/scratch_destination_smoke.py` checks distinct capture identities, preservation of dirty saved notes and new drafts, shared main-window isolation, selecting the same notebook, switching back, and restart recovery:
+
+```sh
+python3 tests/scratch_destination_smoke.py --binary build/notaker \
+  --pointer-client /tmp/notaker-desktop-helpers/notaker-pointer-client \
+  --artifacts /tmp/notaker-scratch-destination
+```
+
 The updated [notebook toolbar](screenshots/notebook-toolbar.png) uses native icons with hover labels and accessible names. Notebook tabs overlap, drag to reorder, and retain their order after restart. New notebook sits to the left; New note sits at the right. The obsolete tab arrows are removed; wheel/trackpad scrolling and Ctrl+Tab reveal overflow. Theme and Keyboard shortcuts are available through the settings gear.
 
-The [scratch notebook selector](screenshots/scratch-notebook-selector.png) changes the capture destination. A saved, dirty Journal capture is saved and moved to the selected notebook while retaining its ID and current content; a shared main-window view follows the move. New and cold reopen retain the selected notebook. Historical attachment links are rebased when restoring a pre-move revision, without modifying snapshot bytes.
+The [scratch notebook selector](screenshots/scratch-notebook-selector.png) changes the capture destination. Changing notebooks saves a dirty capture in its original notebook and starts a separate, empty capture in the selected notebook; a shared main-window view keeps the original note and notebook. New and cold reopen retain the selected notebook. Historical attachment links are rebased when restoring a pre-move revision, without modifying snapshot bytes.
 
-`tests/chrome_smoke.py` exercises these actions through the real UI, including tab order after restart, prompt isolation from tab dragging, the 760-pixel minimum window width, overflowing tabs, dirty scratch moves, and the distinct scratch workspace identity. [Recorded observations](measurements/chrome.json) and screenshots retain the results. The accessibility client also verifies icon labels and Settings → Theme before returning to the editor.
+`tests/chrome_smoke.py` exercises these actions through the real UI, including tab order after restart, prompt isolation from tab dragging, the 760-pixel minimum window width, overflowing tabs, preservation of dirty scratch notes when starting a capture in another notebook, and the distinct scratch workspace identity. [Recorded observations](measurements/chrome.json) and screenshots retain the results. The accessibility client also verifies icon labels and Settings → Theme before returning to the editor.
 
 ```sh
 python3 tests/chrome_smoke.py --binary build/notaker \

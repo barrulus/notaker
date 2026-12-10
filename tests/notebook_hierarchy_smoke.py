@@ -53,7 +53,7 @@ def run(args):
                 )
 
             def page_action(index):
-                s.click("notaker", 128, 180)
+                s.key("F10", shift=True)
                 s.key("Home")
                 for _ in range(index):
                     s.key("Down")
@@ -62,11 +62,34 @@ def run(args):
             s.key("n", ctrl=True)
             parent = save_page("Release planning")
             parent_id = metadata(s.library, parent)["id"]
-            page_action(1)
+            s.pointer("notaker", 140, 236, "click", "273")
+            s.key("Home")
+            s.key("Down")
+            s.key("Return")
             child = save_page("Implementation details")
             wait_for("child relation saved", lambda: metadata(s.library, child).get("parent_id") == parent_id)
             s.screenshot("01-section-with-subpage")
             require(parent.parent == child.parent == section, "Nesting must keep ordinary sibling files")
+
+            # Right-click targets the row under the pointer, not the selected child.
+            s.pointer("notaker", 140, 236, "click", "273")
+            wait_for("context targets parent", lambda: any(
+                e.get("event") == "page_menu_opened" and e.get("id") == parent_id
+                for e in events(trace)))
+            s.screenshot("01b-page-context-menu")
+            s.key("Home")
+            for _ in range(8):
+                s.key("Down")
+            s.key("Return")
+            s.key("a", ctrl=True)
+            s.type_text("Release roadmap")
+            s.key("Return")
+            wait_for("context rename", lambda: 'title: "Release roadmap"' in parent.read_text())
+            require('title: "Implementation details"' in child.read_text(),
+                    "Context action renamed the previously selected child")
+            # The child's visible overflow button opens the same menu.
+            s.click("notaker", 225, 288)
+            s.key("Escape")
 
             # Promote, drag to reorder, then drop in the parent's centre to nest.
             page_action(3)
@@ -88,6 +111,12 @@ def run(args):
             s.key("Return")
             wait_for("search finds hidden child", lambda: any(e.get("event") == "search_complete" and e.get("matches") == 1 for e in events(trace)))
             s.screenshot("03-search-finds-subpage")
+            s.pointer("notaker", 140, 200, "click", "273")
+            child_id = metadata(s.library, child)["id"]
+            wait_for("search result context", lambda: any(
+                e.get("event") == "page_menu_opened" and e.get("id") == child_id
+                for e in events(trace)))
+            s.key("Escape")
             s.key("Escape")
 
             # Moving a parent files all descendants into the destination section.
@@ -114,6 +143,12 @@ def run(args):
             s.drag("notaker", (main["w"] - 2, main["h"] / 2), (400, main["h"] / 2))
             wait_for("minimum width", lambda: s.window("notaker")["w"] == 760)
             s.screenshot("05-minimum-width-hierarchy")
+            main = s.window("notaker")
+            s.drag("notaker", (main["w"] / 2, main["h"] - 2), (main["w"] / 2, 300))
+            wait_for("minimum height", lambda: s.window("notaker")["h"] == 460)
+            s.pointer("notaker", 140, 236, "click", "273")
+            s.screenshot("06-minimum-size-context-menu")
+            s.key("Escape")
 
             # Reordering notebook tabs is content metadata, not ignored window state.
             s.drag("notaker", (270, 92), (70, 92))

@@ -9,6 +9,7 @@ These are the default bindings. Open **Settings → Keys** (F1) to change them. 
 | New entry in the selected notebook | Ctrl+N |
 | New notebook | Ctrl+Shift+N |
 | New section / choose section | Ctrl+Alt+S / Ctrl+Alt+O |
+| Page actions for the selected page | Shift+F10 or Menu key |
 | New subpage beneath the selected page | Ctrl+Shift+Enter |
 | Page actions | Ctrl+Alt+P |
 | New standalone source file | Ctrl+Alt+N |

@@ -42,9 +42,9 @@ Drag notebook tabs to reorder them. If they overflow, scroll over the tab strip 
 
 Inside a notebook, use the section selector above the page list to switch between sections. **Unfiled pages** contains notes directly in the notebook folder. Use **New section** beside the selector to create a section; new notes go into the selected section. Journal keeps its chronological entry list.
 
-Open **Page actions** to create a subpage beneath the selected page, promote a subpage, change sibling order, or move a page to another notebook or section. The chevron beside a parent page collapses or expands its children. Moving a parent moves its descendants together and updates local Markdown links.
+Use **New page** above the list for a fresh page. Right-click any page or click its **…** button to open actions for that page. Use this menu to create subpages, promote or reorder pages, move them between sections or notebooks, rename them, or move them to trash. The chevron beside a parent page collapses or expands its children. Moving a parent moves its descendants together and updates local Markdown links.
 
-You can also drag a page onto another page's centre to make it a subpage, or onto the top/bottom edge to place it before/after that page. Dropping a parent into its own descendants is rejected. Keyboard users can open Page actions with **Ctrl+Alt+P** and navigate with arrow keys and Enter.
+You can also drag a page onto another page's centre to make it a subpage, or onto the top/bottom edge to place it before/after that page. Dropping a parent into its own descendants is rejected. Keyboard users can open Page actions with **Shift+F10**, the **Menu** key, or **Ctrl+Alt+P** and navigate with arrow keys and Enter.
 
 Sections are ordinary folders. Page relationships, page order and notebook order are portable library metadata, so keep that metadata alongside the notes when committing the library to Git. Search still finds notes across the library, including pages inside collapsed groups.
 

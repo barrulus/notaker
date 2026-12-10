@@ -475,8 +475,8 @@ class ChromeScenario(Scenario):
         self.key("j", ctrl=True)
         scratch = self.focus("notaker-scratch")
         require(
-            scratch["workspace"].endswith(":2"),
-            "Scratch lost its distinct compositor identity",
+            scratch["workspace"] == "ws-2" or scratch["workspace"].endswith(":2"),
+            f"Scratch lost its distinct compositor identity: {scratch}",
         )
         seed = "Shared scratch starts in Journal.\n"
         self.type_text(seed)
@@ -500,31 +500,23 @@ class ChromeScenario(Scenario):
         self.key("End", ctrl=True)
         dirty = "Dirty edit retained while changing destination.\n"
         self.type_text(dirty)
-        # Move before the 750ms autosave interval, exercising the dirty-session path.
+        # Switching destinations must save the old note and start a separate capture.
         self.click("notaker-scratch", 100, 66)
         self.click("notaker-scratch", 100, 108 + 34 * expected.index("Gamma"))
-        moved = wait_for(
-            "dirty scratch moved to Gamma",
-            lambda: next(iter(self.notebook_notes("Gamma", seed + dirty)), None),
-        )
-        wait_for("old Journal path removed", lambda: not journal_scratch.exists())
-        require(
-            original_id in moved.read_text().splitlines(),
-            "Scratch move changed document identity",
-        )
+        wait_for("previous scratch saved in Journal",
+                 lambda: journal_scratch.exists() and seed + dirty in journal_scratch.read_text())
+        require(original_id in journal_scratch.read_text().splitlines(),
+                "Changing destination changed the previous capture's identity")
+        require(not self.notebook_notes("Gamma", seed),
+                "Changing destination moved or copied the previous capture")
         self.focus("notaker")
         require(
             (seed + dirty).encode() in self.copied_text((seed + dirty).encode()),
             "Shared main buffer lost the dirty scratch edit",
         )
-        self.create_note_with_button(
-            "Gamma", "Main followed the moved scratch notebook.\n"
-        )
-        self.record(
-            "Moving a saved, dirty Journal scratch preserves its ID/content and updates the shared main-window notebook"
-        )
+        self.create_note_with_button("Journal", "Main stayed in the original scratch notebook.\n")
+        self.record("Changing Scratch destination preserves the old note and the main window's notebook")
         scratch = self.focus("notaker-scratch")
-        self.click("notaker-scratch", scratch["w"] - 165, 23)
         marker = "Scratch selected Gamma and retained this entry.\n"
         self.type_text(marker)
         self.key("s", ctrl=True)
@@ -532,6 +524,10 @@ class ChromeScenario(Scenario):
             "scratch saved to selected notebook",
             lambda: next(iter(self.notebook_notes("Gamma", marker)), None),
         )
+        require(seed not in scratch_note.read_text() and dirty not in scratch_note.read_text(),
+                "New capture inherited the previous note content")
+        require(original_id not in scratch_note.read_text().splitlines(),
+                "New capture reused the previous note identity")
         require(
             scratch_note != gamma_note,
             "Scratch New overwrote the earlier notebook note",
@@ -563,7 +559,7 @@ class ChromeScenario(Scenario):
         )
         scratch = self.focus("notaker-scratch")
         require(
-            scratch["workspace"].endswith(":2"),
+            scratch["workspace"] == "ws-2" or scratch["workspace"].endswith(":2"),
             "Cold scratch restart lost workspace/app ID rule",
         )
         require(
@@ -600,8 +596,8 @@ class ChromeScenario(Scenario):
                     "minimum_width": 760,
                     "overflow_keyboard_reveal": True,
                     "overflow_wheel": True,
-                    "dirty_scratch_move": True,
-                    "shared_main_follows_move": True,
+                    "dirty_scratch_preserved": True,
+                    "shared_main_keeps_notebook": True,
                     "scratch_destination": "Gamma",
                     "scratch_reopened": True,
                     "scratch_app_id": "notaker-scratch",
