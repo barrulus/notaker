@@ -400,7 +400,13 @@ void FormattedEditor::build() {
             line_begin = raw_begin;
         const auto gap_end = std::max(previous_end, line_begin);
         const auto gap = std::string_view(original_).substr(previous_end, gap_end - previous_end);
-        if (gap.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+        if (table_row && !table_rows_.empty() && table_rows_.back().table == table_row->table) {
+            // Table chrome reserves two text lines per row. Keep that padding
+            // in the projection for every row, not just the hidden delimiter
+            // between header and body. It is decoration, not editable source.
+            append("\n\n", previous_end, gap_end, 0, false);
+            mappings_.back().separator = true;
+        } else if (gap.find_first_not_of(" \t\r\n") == std::string_view::npos) {
             // Blank source lines remain editable space. Collapsing them as in
             // a read-only Markdown view makes text jump up as soon as it is typed.
             std::string spacing;
@@ -579,6 +585,10 @@ void FormattedEditor::build() {
     }
     if (mappings_.empty())
         append("", 0, original_.size());
+    // Reserve the final row's bottom padding even when the file ends at the
+    // table. This lets the editor scroll the whole cell into view.
+    if (!table_rows_.empty() && table_rows_.back().end == visible_.size())
+        append("\n", original_.size(), original_.size(), 0, false);
     editor.document->reset(visible_);
     editor.invalidate_layout();
 }
@@ -1363,7 +1373,8 @@ void FormattedEditor::layout_tables(ui::Renderer& renderer, ui::Rect bounds) {
             column_widths_.emplace_back(table.columns, 100.F);
         for (std::size_t i = 0; i < cells_.size(); ++i) {
             const auto& cell = cells_[i];
-            cell_widths_[i] = measure(cell.begin, cell.end);
+            cell_widths_[i] =
+                cell.source_begin == cell.source_end ? 0 : measure(cell.begin, cell.end);
             auto& width = column_widths_[cell.table][cell.column];
             width = std::max(width, cell_widths_[i] + 24);
         }
@@ -1402,6 +1413,10 @@ void FormattedEditor::layout_tables(ui::Renderer& renderer, ui::Rect bounds) {
         spacers.push_back({row.begin, row.begin + 1, 12});
         for (auto i = row.first_cell; i < row.last_cell; ++i) {
             const auto& cell = cells_[i];
+            // Empty cells have a source-mapping placeholder, not a visible
+            // space. Both caret edges must sit where the first character lands.
+            if (cell.source_begin == cell.source_end)
+                spacers.push_back({cell.begin, cell.end, 0});
             spacers.push_back({cell.end, cell.end + 1,
                                column_widths_[cell.table][cell.column] - cell_widths_[i]});
         }
@@ -1431,7 +1446,7 @@ void FormattedEditor::draw_tables(ui::Renderer& renderer, ui::Rect bounds, const
             if (text.empty())
                 continue;
             const ui::Rect rect{text.front().x - 12, text.front().y - 8,
-                                column_widths_[cell.table][cell.column], editor.font_size * 3.1F};
+                                column_widths_[cell.table][cell.column], text.front().height * 2};
             const auto clipped = rect.intersect(viewport);
             if (clipped.empty())
                 continue;
@@ -1491,7 +1506,7 @@ void FormattedEditor::draw_tables(ui::Renderer& renderer, ui::Rect bounds, const
                                              cells_[row->first_cell].end);
         if (text.empty())
             continue;
-        const auto y = text.front().y - 8 + editor.font_size * 3.1F - 7;
+        const auto y = text.front().y - 8 + text.front().height * 2 - 7;
         renderer.fill_rect({viewport.x, y, viewport.width, 4}, palette.raised);
         const float width = std::max(24.F, viewport.width * viewport.width / table_totals_[table]);
         const float x = viewport.x + (viewport.width - width) * table_scroll_[table] /
