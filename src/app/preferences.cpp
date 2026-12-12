@@ -55,6 +55,7 @@ const std::vector<ShortcutAction>& shortcut_actions() {
         {"help", "Keyboard shortcuts", "F1"},
         {"close", "Close window", "Ctrl+w"},
         {"quit", "Quit application", "Ctrl+q"},
+        {"formatting_menu", "All Markdown formatting", "F10"},
     };
     return actions;
 }
@@ -201,7 +202,8 @@ Preferences parse_preferences(const nlohmann::json& json, Preferences fallback) 
             if (bindings.contains(action.id))
                 next[action.id].clear();
         // New formatting defaults must not displace a saved older binding.
-        for (const auto* added : {"formatted_edit", "bold", "italic", "edit_link"}) {
+        for (const auto* added :
+             {"formatted_edit", "bold", "italic", "edit_link", "formatting_menu"}) {
             if (bindings.contains(added))
                 continue;
             for (const auto& action : shortcut_actions())

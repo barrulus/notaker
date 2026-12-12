@@ -10,6 +10,15 @@
 namespace notaker {
 
 enum class Icon {
+    bold,
+    italic,
+    strikethrough,
+    bullets,
+    quote,
+    undo,
+    redo,
+    picture,
+    divider,
     settings,
     preview,
     source,
@@ -170,6 +179,15 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
             case Icon::chevron_up:
                 shade.line(6, 15, 12, 9);
                 break;
+            case Icon::bold:
+            case Icon::italic:
+            case Icon::strikethrough:
+            case Icon::bullets:
+            case Icon::quote:
+            case Icon::undo:
+            case Icon::redo:
+            case Icon::picture:
+            case Icon::divider:
             case Icon::more:
                 break;
         }
@@ -177,6 +195,57 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
     icon_detail::Painter p{renderer, bounds, color, style == IconStyle::bold ? 2.65F : 1.75F};
     constexpr float pi = icon_detail::Painter::pi;
     switch (icon) {
+        case Icon::bold:
+            p.line(7, 5, 7, 19);
+            p.line(7, 5, 12, 5);
+            p.line(7, 12, 12, 12);
+            p.line(7, 19, 12, 19);
+            p.arc(12, 8.5F, 3.5F, -pi / 2, pi);
+            p.arc(12, 15.5F, 3.5F, -pi / 2, pi);
+            break;
+        case Icon::italic:
+            p.line(10, 5, 18, 5);
+            p.line(6, 19, 14, 19);
+            p.line(14, 5, 10, 19);
+            break;
+        case Icon::strikethrough:
+            p.arc(12, 8.5F, 4, pi / 2, 1.3F * pi);
+            p.arc(12, 15.5F, 4, -pi / 2, 1.3F * pi);
+            p.line(3, 12, 21, 12);
+            break;
+        case Icon::bullets:
+            for (float y : {6.F, 12.F, 18.F}) {
+                p.disc(4, y, 1.2F);
+                p.line(9, y, 21, y);
+            }
+            break;
+        case Icon::quote:
+            p.box(4, 6, 5, 6, 1);
+            p.line(9, 12, 5, 18);
+            p.box(14, 6, 5, 6, 1);
+            p.line(19, 12, 15, 18);
+            break;
+        case Icon::undo:
+            p.line(4, 5, 4, 11);
+            p.line(4, 11, 10, 11);
+            p.arc(12, 13, 7, -3 * pi / 4, 5 * pi / 4);
+            break;
+        case Icon::redo:
+            p.line(20, 5, 20, 11);
+            p.line(20, 11, 14, 11);
+            p.arc(12, 13, 7, pi / 2, 5 * pi / 4);
+            break;
+        case Icon::picture:
+            p.box(3, 4, 18, 16);
+            p.disc(16, 9, 1.5F);
+            p.line(4, 18, 9, 11);
+            p.line(9, 11, 14, 17);
+            p.line(14, 17, 17, 14);
+            p.line(17, 14, 20, 18);
+            break;
+        case Icon::divider:
+            p.line(3, 12, 21, 12);
+            break;
         case Icon::settings:
             p.arc(12, 12, 6.5F);
             p.arc(12, 12, 2.5F);

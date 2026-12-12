@@ -78,7 +78,7 @@ int main() {
         e.editor.select(5, 5);
         e.key(key(XKB_KEY_Return));
         e.insert("Second");
-        require(source->text() == "First\n\nSecond", "Enter starts an editable paragraph");
+        require(source->text() == "First\nSecond", "Enter adds one editable line break");
         for (const std::string newline : {"\n", "\r\n"}) {
             source->reset("First" + newline);
             e.refresh();
@@ -164,7 +164,7 @@ int main() {
         e.editor.select(e.editor.document->size(), e.editor.document->size());
         e.key(key(XKB_KEY_Return));
         e.insert("Body");
-        require(source->text() == "# Title\n\nBody", "Enter after a heading starts paragraph text");
+        require(source->text() == "# Title\nBody", "Enter after a heading starts paragraph text");
         source->reset("3. First");
         e.refresh();
         e.editor.select(e.editor.document->size(), e.editor.document->size());

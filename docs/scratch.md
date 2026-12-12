@@ -25,7 +25,7 @@ From a local build, with a specific library:
 
 Changing **Save to** starts a new, empty capture in the chosen notebook. Pending edits to the previous capture are saved in its original notebook; its content, identity and any main-window view stay there. Selecting the current notebook keeps the current capture. Use **New** for another capture in the same notebook. To move an existing note, open it in the main window and use **Move to notebook…** from its page menu. Scratch opens Markdown notes in **Live edit**, with the same **Live edit / Read / Source** controls as the main window. Use **Ctrl+P** and **Ctrl+Shift+P** to switch modes, or **Ctrl+Alt+I** to choose dimensions for a new table.
 
-Closing flushes pending edits. Reopening resumes the last scratch entry, including after moving the complete library. Save errors keep the window open and visible, and conflicts preserve local content in recovery files. See [Storage and recovery](storage.md).
+Closing flushes pending edits. Reopening starts an empty Journal capture, including after restarting the app. Calling Scratch while its window is already open retains the current capture. Previous captures remain saved in their chosen notebook. Save errors keep the window open and visible, and conflicts preserve local content in recovery files. See [Storage and recovery](storage.md).
 
 ## Put scratch on its own workspace
 

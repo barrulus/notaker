@@ -136,31 +136,6 @@ bool markdown_path(const fs::path& path) {
     return path.empty() || extension == ".md" || extension == ".markdown";
 }
 
-fs::path scratch_location(const fs::path& root, const std::string& stored) {
-    if (stored.empty())
-        return {};
-    const auto path = fs::path(stored).lexically_normal();
-    auto relative = path.is_absolute() ? path.lexically_relative(root) : path;
-    if (!relative.empty() && (*relative.begin() == "Journal" || *relative.begin() == "Notebooks"))
-        return (root / relative).lexically_normal();
-    // Early builds stored an absolute path. Recover its library-relative suffix
-    // after moving the whole library, without opening files outside this library.
-    if (path.is_absolute()) {
-        for (auto component = path.begin(); component != path.end(); ++component) {
-            if (*component != "Journal" && *component != "Notebooks")
-                continue;
-            fs::path suffix;
-            for (auto part = component; part != path.end(); ++part)
-                suffix /= *part;
-            const auto candidate = root / suffix;
-            std::error_code error;
-            if (fs::is_regular_file(candidate, error))
-                return candidate;
-        }
-    }
-    return {};
-}
-
 struct Worker {
     std::mutex mutex;
     std::condition_variable cv;
@@ -226,7 +201,20 @@ struct Session {
 
     bool dirty() const { return document->version() != saved || pending_title.has_value(); }
 
-    const std::string& title() const { return pending_title ? *pending_title : note.title; }
+    mutable std::uint64_t title_version{~std::uint64_t{0}};
+    mutable std::string derived_title;
+
+    const std::string& title() const {
+        if (pending_title)
+            return *pending_title;
+        if (!note.automatic_title)
+            return note.title;
+        if (title_version != document->version()) {
+            derived_title = first_line_title(document->text());
+            title_version = document->version();
+        }
+        return derived_title;
+    }
 };
 
 struct PreviewPiece {
@@ -275,6 +263,7 @@ struct TablePicker {
     std::uint64_t version{}, generation{};
     std::string error;
     std::size_t first_button{};
+    bool source_mode{};
 };
 
 struct View {
@@ -331,12 +320,27 @@ struct View {
     std::vector<std::pair<ui::Rect, std::function<void()>>> buttons;
     std::unique_ptr<ui::TextField> prompt;
     std::uint64_t prompt_generation{};
-    enum class Menu { none, scratch_notebooks, sections, pages, table };
+    enum class Menu {
+        none,
+        scratch_notebooks,
+        sections,
+        pages,
+        table,
+        styles,
+        lists,
+        insert,
+        formatting
+    };
     Menu menu{Menu::none};
     std::optional<ui::Rect> menu_anchor;
     std::shared_ptr<Session> page_menu_session;
     std::shared_ptr<Session> table_menu_session;
     std::uint64_t table_menu_version{};
+    std::shared_ptr<Session> formatting_session;
+    std::uint64_t formatting_version{}, toolbar_version{~std::uint64_t{0}};
+    std::pair<std::size_t, std::size_t> toolbar_selection{};
+    MarkupState toolbar_state;
+    ui::Rect formatting_rect{};
     std::size_t menu_index{}, menu_first_button{}, menu_scroll{};
     ui::Rect menu_rect{}, tab_strip{};
     float tab_scroll{}, tab_extent{}, pointer_x{}, pointer_y{};
@@ -605,7 +609,6 @@ class Application {
     std::optional<LibraryChange> next_library_;
     bool light_{}, format_as_you_type_{}, formatter_offer_dismissed_{};
     bool refreshing_{};
-    std::string scratch_path_;
     int main_width_{1180}, main_height_{780}, scratch_width_{480}, scratch_height_{400};
     // Workers are destroyed before UI/platform/library state, so callbacks cannot race destruction.
     int theme_watch_{-1};
@@ -640,7 +643,6 @@ public:
             formatter_offer_dismissed_ = config.value("formatter_offer_dismissed", false);
             if (config.contains("icon_style") && config["icon_style"].is_string())
                 icon_style_ = parse_icon_style(config["icon_style"].get<std::string>());
-            scratch_path_ = scratch_location(library_.root(), config.value("scratch", "")).string();
             main_width_ = std::clamp(config.value("main_width", 1180), 760, 4096);
             main_height_ = std::clamp(config.value("main_height", 780), 460, 2160);
             scratch_width_ = std::clamp(config.value("scratch_width", 480), 320, 1600);
@@ -1630,7 +1632,7 @@ private:
                                  {"notes", notes_.size()},
                                  {"generation", generation}});
                     for (auto& view : views_)
-                        if (view->awaiting_initial) {
+                        if (view->awaiting_initial && !view->scratch) {
                             view->awaiting_initial = false;
                             if (!view->session || view->session->dirty() || view->session->saving ||
                                 view->session->operation ||
@@ -1638,9 +1640,7 @@ private:
                                 view->session->note.title != "Untitled")
                                 continue;
                             for (const auto& note : notes_)
-                                if (view->scratch
-                                        ? (!scratch_path_.empty() && note.path == scratch_path_)
-                                        : note.notebook == view->notebook) {
+                                if (note.notebook == view->notebook) {
                                     select_note(*view, note);
                                     break;
                                 }
@@ -1683,16 +1683,11 @@ private:
     }
 
     void config() {
-        const auto relative_scratch =
-            scratch_path_.empty()
-                ? std::string{}
-                : fs::path(scratch_path_).lexically_relative(library_.root()).generic_string();
         nlohmann::json j{{"light", theme_appearance(themes_).light},
                          {"format_as_you_type", format_as_you_type_},
                          {"formatter_offer_dismissed", formatter_offer_dismissed_},
                          {"icon_style", icon_style_choice(icon_style_).key},
                          {"notebook_order", notebook_order_}, // Preserve legacy order until explicitly reordered.
-                         {"scratch", relative_scratch},
                          {"main_width", main_width_},
                          {"main_height", main_height_},
                          {"scratch_width", scratch_width_},
@@ -1765,6 +1760,7 @@ private:
         s->note.section = std::move(section);
         s->note.parent_id = std::move(parent_id);
         s->note.title = "Untitled";
+        s->note.automatic_title = true;
         s->note.kind = s->note.notebook == "Journal" ? "journal" : "note";
         s->document = std::make_shared<Document>();
         s->saved = s->document->version();
@@ -1789,6 +1785,7 @@ private:
             save(v.session, "leave");
         v.awaiting_initial = false;
         v.session = std::move(s);
+        v.toolbar_version = ~std::uint64_t{0};
         v.table_picker.reset();
         const auto mode = markdown_path(v.session->note.path) ? v.markdown_mode : View::PageMode::source;
         v.preview = mode != View::PageMode::source;
@@ -1965,13 +1962,6 @@ private:
             });
         views_.push_back(std::move(v));
         bool selected = false;
-        if (scratch && !scratch_path_.empty())
-            for (auto& n : notes_)
-                if (n.path == scratch_path_) {
-                    select_note(*raw, n);
-                    selected = true;
-                    break;
-                }
         if (!selected && !scratch)
             for (auto& n : notes_)
                 if (n.notebook == "Journal") {
@@ -1981,27 +1971,7 @@ private:
                 }
         if (!selected)
             attach(*raw, blank("Journal"));
-        raw->awaiting_initial = !library_loaded_;
-        if (scratch && !selected && !scratch_path_.empty()) {
-            const auto path = fs::path(scratch_path_);
-            const auto initial = raw->session;
-            const auto generation = raw->navigation_generation;
-            worker_.post([this, raw, path, initial, generation] {
-                try {
-                    if (!fs::exists(path))
-                        return;
-                    auto note = library_.load(path);
-                    loop_.post([this, raw, initial, generation, note = std::move(note)] {
-                        if (live(raw) && raw->navigation_generation == generation &&
-                            raw->session == initial && !initial->dirty() && !initial->saving &&
-                            !initial->operation && initial->document->size() == 0)
-                            select_note(*raw, note);
-                    });
-                } catch (const std::exception& error) {
-                    report(raw, "Scratch recovery: " + std::string(error.what()));
-                }
-            });
-        }
+        raw->awaiting_initial = !scratch && !library_loaded_;
         raw->window->request_redraw();
     }
 
@@ -2059,14 +2029,6 @@ private:
                 ++it;
         }
         sessions_[s->note.path.empty() ? "draft:" + Library::new_id() : s->note.path.string()] = s;
-        bool scratch = false;
-        for (auto& v : views_)
-            if (v->scratch && v->session == s)
-                scratch = true;
-        if (scratch && !s->note.path.empty()) {
-            scratch_path_ = s->note.path.string();
-            config();
-        }
     }
 
     void failed_save(const std::shared_ptr<Session>& s, const std::string& error, bool conflict) {
@@ -2131,8 +2093,10 @@ private:
         }
         auto note = s->note;
         const auto requested_title = s->pending_title;
-        if (requested_title)
+        if (requested_title) {
             note.title = *requested_title;
+            note.automatic_title = false;
+        }
         const auto recreate_source = s->recreate_source;
         const auto version = s->document->version();
         s->saving = true;
@@ -2145,18 +2109,11 @@ private:
                       recreate_source, requested_title]() mutable {
             try {
                 if (note.path.empty()) {
-                    auto title = note.title;
-                    if (title == "Untitled" && !requested_title) {
-                        auto first = body.substr(0, body.find('\n'));
-                        while (!first.empty() && (first[0] == '#' || first[0] == ' '))
-                            first.erase(0, 1);
-                        title = first.empty() ? "Journal entry" : first.substr(0, 80);
-                        while (!Document::valid_utf8(title))
-                            title.pop_back();
-                    }
                     note = recreate_source.empty()
-                               ? library_.create_note(note.notebook, title, body, note.section, note.parent_id)
-                               : library_.create_source(note.notebook, recreate_source, body, note.section);
+                               ? library_.create_note(note.notebook, note.title, body, note.section,
+                                                      note.parent_id, note.automatic_title)
+                               : library_.create_source(note.notebook, recreate_source, body,
+                                                        note.section);
                 } else
                     library_.save(note, body, reason);
                 if (reason != "autosave")
@@ -2659,7 +2616,7 @@ private:
                 redraw();
                 return;
             }
-            if (title == s->title())
+            if (title == s->title() && !s->note.automatic_title)
                 return;
             s->pending_title = std::move(title);
             save(s, "rename");
@@ -2808,10 +2765,6 @@ private:
                                 it = sessions_.erase(it);
                             else
                                 ++it;
-                        if (scratch_path_ == note.path.string()) {
-                            scratch_path_.clear();
-                            config();
-                        }
                         for (auto& view : views_)
                             if (view->session == s) {
                                 attach(*view, blank(view->notebook, view->section));
@@ -3143,7 +3096,8 @@ private:
                 if (stop.stop_requested())
                     throw CancelledError{};
                 if (note.path.empty())
-                    note = library_.create_note(note.notebook, note.title, body, note.section, note.parent_id);
+                    note = library_.create_note(note.notebook, note.title, body, note.section,
+                                                note.parent_id, note.automatic_title);
                 if (type == "text/uri-list") {
                     std::istringstream lines(bytes);
                     std::string uri;
@@ -4207,8 +4161,10 @@ private:
             if (form.begin && source[form.begin - 1] != '\n')
                 block.insert(0, "\n");
             if (form.session->note.path.empty() && form.session->note.title == "Untitled" &&
-                (source.empty() || source == "::task" || source == "::Task::"))
+                (source.empty() || source == "::task" || source == "::Task::")) {
                 form.session->note.title = form.task.title;
+                form.session->note.automatic_title = false;
+            }
             task_replace(form.session, form.begin, form.end, block);
             record_task_change(v, {form.session, form.begin,
                                    source.substr(form.begin, form.end - form.begin), block});
@@ -4508,6 +4464,23 @@ private:
                     auto callback = v.buttons[index].second;
                     callback();
                 }
+            } else if (state.focus >= 0 && state.focus < 5 &&
+                       (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Home ||
+                        sym == XKB_KEY_End)) {
+                const auto next =
+                    sym == XKB_KEY_Home ? 0
+                    : sym == XKB_KEY_End
+                        ? 4
+                        : std::clamp(state.focus + (sym == XKB_KEY_Up ? -1 : 1), 0, 4);
+                const auto index = v.settings_first_button + next;
+                if (index < v.buttons.size()) {
+                    auto callback = v.buttons[index].second;
+                    callback();
+                }
+            } else if (sym == XKB_KEY_Right && state.focus >= 0 && state.focus < 5) {
+                state.focus = 5;
+            } else if (sym == XKB_KEY_Left && state.focus >= 5) {
+                state.focus = static_cast<int>(state.tab);
             } else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Page_Up ||
                        sym == XKB_KEY_Page_Down) {
                 state.scroll = std::clamp(
@@ -4581,16 +4554,18 @@ private:
             redraw();
             return;
         }
-        if (v.preview && v.editing_formatted && (action == "bold" || action == "italic")) {
-            v.formatted->format(action == "bold" ? strong : emphasis);
-            v.status = v.formatted->error;
-            seat_.update_text_input();
-            redraw();
-            return;
-        }
-        if (v.preview && v.editing_formatted && action == "edit_link") {
-            formatted_link(v);
-            return;
+        if (!v.showing_tasks && markdown_path(v.session->note.path) &&
+            (!v.preview || v.editing_formatted)) {
+            if (action == "formatting_menu") {
+                open_format_menu(v, View::Menu::formatting, v.formatting_rect);
+                return;
+            }
+            if (action == "bold" || action == "italic" || action == "edit_link") {
+                formatting_action(v, action == "bold"     ? Markup::bold
+                                     : action == "italic" ? Markup::italic
+                                                          : Markup::link);
+                return;
+            }
         }
         if (action == "settings" || action == "help") {
             open_settings(v, action == "help" ? SettingsTab::shortcuts : SettingsTab::library);
@@ -5312,7 +5287,49 @@ private:
         trace_event({{"event", "page_menu_opened"}, {"id", note.id}});
     }
 
+    static std::vector<Markup> formatting_actions(View::Menu menu) {
+        if (menu == View::Menu::styles)
+            return {Markup::paragraph, Markup::heading1, Markup::heading2, Markup::heading3,
+                    Markup::heading4,  Markup::heading5, Markup::heading6};
+        if (menu == View::Menu::lists)
+            return {Markup::bullets, Markup::numbers, Markup::checklist, Markup::indent,
+                    Markup::outdent};
+        if (menu == View::Menu::insert)
+            return {Markup::link,       Markup::image, Markup::attachment,
+                    Markup::code_block, Markup::table, Markup::rule};
+        if (menu == View::Menu::formatting)
+            return {
+                Markup::bold,       Markup::italic,    Markup::strikethrough, Markup::code,
+                Markup::link,       Markup::paragraph, Markup::heading1,      Markup::heading2,
+                Markup::heading3,   Markup::heading4,  Markup::heading5,      Markup::heading6,
+                Markup::bullets,    Markup::numbers,   Markup::checklist,     Markup::quote,
+                Markup::code_block, Markup::table,     Markup::image,         Markup::attachment,
+                Markup::rule,       Markup::indent,    Markup::outdent,       Markup::clear,
+                Markup::undo,       Markup::redo};
+        return {};
+    }
+
+    void open_format_menu(View& v, View::Menu menu, ui::Rect anchor) {
+        auto& editor = v.preview && v.editing_formatted ? v.formatted->editor : *v.editor;
+        if (editor.composing()) {
+            v.status = "Finish composing text before formatting.";
+            redraw();
+            return;
+        }
+        toggle_menu(v, menu);
+        v.menu_anchor = ui::Rect{anchor.x, anchor.bottom() + 4, 0, 0};
+        v.formatting_session = v.session;
+        v.formatting_version = v.session->document->version();
+    }
+
     std::vector<std::string> menu_labels(const View& v) const {
+        const auto formatting = formatting_actions(v.menu);
+        if (!formatting.empty()) {
+            std::vector<std::string> labels;
+            for (auto action : formatting)
+                labels.emplace_back(markup_label(action));
+            return labels;
+        }
         if (v.menu == View::Menu::table)
             return {"Insert row above",    "Insert row below", "Delete row",
                     "Move row up",         "Move row down",    "Insert column left",
@@ -5393,6 +5410,17 @@ private:
     }
 
     void activate_menu(View& v, std::size_t index) {
+        const auto formatting = formatting_actions(v.menu);
+        if (!formatting.empty()) {
+            close_menu(v);
+            if (v.session != v.formatting_session ||
+                v.session->document->version() != v.formatting_version)
+                v.status = "The note changed. Select the text again.";
+            else if (index < formatting.size())
+                formatting_action(v, formatting[index]);
+            redraw();
+            return;
+        }
         if (v.menu == View::Menu::table) {
             close_menu(v);
             if (v.session != v.table_menu_session ||
@@ -5536,10 +5564,11 @@ private:
                                : 16;
         v.menu_rect = {left, top, menu_width, 16 + static_cast<float>(visible) * 34};
         if (auto* frame = ui::AccessibleFrame::current())
-            frame->dialog(v.menu == View::Menu::scratch_notebooks ? "Start a capture in notebook"
-                          : v.menu == View::Menu::sections        ? "Sections"
-                          : v.menu == View::Menu::table           ? "Table actions"
-                                                                  : "Page actions: " + v.session->title(),
+            frame->dialog(!formatting_actions(v.menu).empty()       ? "Formatting"
+                          : v.menu == View::Menu::scratch_notebooks ? "Start a capture in notebook"
+                          : v.menu == View::Menu::sections          ? "Sections"
+                          : v.menu == View::Menu::table             ? "Table actions"
+                                                        : "Page actions: " + v.session->title(),
                           v.menu_rect);
         r.draw_shadow(v.menu_rect, ui::Corners::all(9), 8, palette_.background.with_alpha(.8F));
         r.draw_box(v.menu_rect, {.fill = palette_.panel,
@@ -5556,7 +5585,9 @@ private:
                 v, r, rect, label, [this, ptr = &v, index] { activate_menu(*ptr, index); },
                 index == v.menu_index, {}, false, 0, {},
                 v.menu != View::Menu::pages || page_action_enabled(v, index));
-            if ((v.menu == View::Menu::scratch_notebooks && labels[index] == v.notebook) ||
+            const auto formatting = formatting_actions(v.menu);
+            if ((!formatting.empty() && v.toolbar_state.active(formatting[index])) ||
+                (v.menu == View::Menu::scratch_notebooks && labels[index] == v.notebook) ||
                 (v.menu == View::Menu::sections && sections_.at(v.notebook)[index] == v.section))
                 draw_icon(r, {rect.right() - 24, rect.y + 6, 18, 18}, Icon::check, palette_.accent,
                           icon_style_);
@@ -5840,12 +5871,15 @@ private:
             redraw();
             return;
         }
-        if (!v.preview || !v.editing_formatted)
+        if (v.preview && !v.editing_formatted)
             select_page_mode(v, View::PageMode::live);
-        if (!v.preview || !v.editing_formatted || v.formatted->editor.composing())
+        if (v.editor->composing() || v.formatted->editor.composing())
             return;
         v.formatted->refresh();
+        if (!v.preview)
+            v.formatted->select_source(v.editor->cursor, v.editor->anchor);
         v.table_picker.emplace();
+        v.table_picker->source_mode = !v.preview;
         auto& picker = *v.table_picker;
         picker.session = v.session;
         picker.version = v.session->document->version();
@@ -5884,10 +5918,13 @@ private:
             redraw();
             return;
         }
+        const bool source_mode = picker.source_mode;
         v.table_picker.reset();
         ui::TextField::focus_input(nullptr);
         const auto version = v.session->document->version();
         v.formatted->insert_table(*rows, *columns);
+        if (source_mode)
+            v.editor->select(v.formatted->source_anchor(), v.formatted->source_cursor());
         v.status = v.formatted->error;
         trace_event({{"event", "table_inserted"}, {"rows", *rows}, {"columns", *columns},
                      {"changed", version != v.session->document->version()}, {"error", v.status}});
@@ -6028,66 +6065,207 @@ private:
                {}, false, 0, "Insert the table (Enter)");
     }
 
-    void formatting_controls(View& v, ui::Renderer& r, float x, float y, bool compact = false) {
-        auto* ptr = &v;
-        if (!compact) {
-            button(v, r, {x, y, 30, 30}, "B", [this, ptr] {
-                ptr->formatted->format(strong);
-                ptr->status = ptr->formatted->error;
-                seat_.update_text_input();
-            }, false, {}, false, 0, action_label("bold", "Bold"));
-            x += 36;
-            button(v, r, {x, y, 30, 30}, "I", [this, ptr] {
-                ptr->formatted->format(emphasis);
-                ptr->status = ptr->formatted->error;
-                seat_.update_text_input();
-            }, false, {}, false, 0, action_label("italic", "Italic"));
-            x += 36;
+    std::pair<std::size_t, std::size_t> formatting_selection(View& v) {
+        if (v.preview && v.editing_formatted) {
+            v.formatted->refresh();
+            return v.formatted->source_selection();
         }
-        button(v, r, {x, y, 30, 30}, action_label("edit_link", "Edit link"),
-               [this, ptr] { formatted_link(*ptr); }, false, Icon::link);
-        x += 36;
-        const bool table = v.formatted && v.formatted->in_table();
-        button(
-            v, r, {x, y, 30, 30},
-            table ? "Table rows and columns" : action_label("insert_table", "Insert table"),
-            [this, ptr] {
-                if (ptr->formatted && ptr->formatted->editor.composing()) {
-                    ptr->status = "Finish composing text before changing a table.";
-                    return;
-                }
-                if (ptr->formatted && ptr->formatted->in_table())
-                    toggle_menu(*ptr, View::Menu::table);
-                else
-                    open_table_picker(*ptr);
-            },
-            v.menu == View::Menu::table, Icon::table);
+        return v.editor->selection();
     }
 
-    void formatted_link(View& v) {
-        if (!v.formatted || !v.preview || !v.editing_formatted)
-            return;
-        v.formatted->refresh();
-        if (v.formatted->editor.composing()) {
-            v.status = "Finish composing text before editing a link.";
+    void apply_markup(View& v, Markup action, const std::string& argument = {}) {
+        auto& editor = v.preview && v.editing_formatted ? v.formatted->editor : *v.editor;
+        if (editor.composing() || (editor.can_edit && !editor.can_edit())) {
+            v.status = "Finish the current edit before formatting.";
             return;
         }
-        const auto session = v.session;
-        const auto version = session->document->version();
+        if (v.preview && v.editing_formatted) {
+            v.formatted->apply_markup(action, argument);
+            v.status = v.formatted->error;
+        } else {
+            const auto [begin, end] = v.editor->selection();
+            const auto change =
+                markup_edit(v.session->document->text(), begin, end, action, argument);
+            v.status = change.error;
+            if (change.error.empty()) {
+                v.session->document->break_undo_group();
+                v.session->document->replace(change.begin, change.count, change.text);
+                v.editor->select(change.anchor, change.cursor);
+                edited(v.session);
+            }
+        }
+        seat_.update_text_input();
+        redraw();
+    }
+
+    void formatting_action(View& v, Markup action) {
+        if (!v.session || v.showing_tasks || (v.preview && !v.editing_formatted) ||
+            !markdown_path(v.session->note.path))
+            return;
+        auto& editor = v.preview ? v.formatted->editor : *v.editor;
+        if (editor.composing() || (editor.can_edit && !editor.can_edit())) {
+            v.status = "Finish the current edit before formatting.";
+            redraw();
+            return;
+        }
+        if (action == Markup::undo || action == Markup::redo) {
+            const ui::KeyEvent event{.keysym = XKB_KEY_z,
+                                     .text = {},
+                                     .modifiers = {.ctrl = true, .shift = action == Markup::redo}};
+            if (v.preview)
+                v.formatted->key(event);
+            else
+                v.editor->key(event);
+            seat_.update_text_input();
+            redraw();
+            return;
+        }
+        if (action == Markup::table) {
+            if (v.preview && v.formatted->in_table())
+                toggle_menu(v, View::Menu::table);
+            else
+                open_table_picker(v);
+            return;
+        }
+        if (action == Markup::link || action == Markup::image || action == Markup::code_block ||
+            action == Markup::attachment) {
+            const auto session = v.session;
+            const auto version = session->document->version();
+            const auto selection = formatting_selection(v);
+            const bool formatted = v.preview;
+            std::string initial;
+            if (action == Markup::code_block) {
+                if (const auto fence = code_fence_at(session->document->text(), selection.first))
+                    initial = fence->language;
+            }
+            if (action == Markup::link) {
+                if (formatted)
+                    initial = v.formatted->link_target();
+                else {
+                    const auto parsed = parse_markdown(session->document->text());
+                    for (const auto& block : parsed.blocks)
+                        for (const auto& run : block.runs)
+                            if ((run.flags & link) && run.source_begin &&
+                                selection.first >= *run.source_begin &&
+                                selection.first <= run.source_end)
+                                initial = run.target;
+                }
+            }
+            prompt(v,
+                   action == Markup::link    ? "Link destination (empty removes an existing link)"
+                   : action == Markup::image ? "Image URL or library-relative path"
+                   : action == Markup::attachment ? "Local image or file path"
+                                                  : "Code language (optional, e.g. python)",
+                   initial,
+                   [this, ptr = &v, session, version, selection, formatted,
+                    action](std::string value) {
+                       if (!live(ptr) || ptr->session != session)
+                           return;
+                       if (session->document->version() != version || ptr->preview != formatted) {
+                           ptr->status = "The note changed. Select the text again.";
+                           return;
+                       }
+                       if (formatted)
+                           ptr->formatted->select_source(selection.second, selection.first);
+                       else
+                           ptr->editor->select(selection.first, selection.second);
+                       if (action == Markup::attachment) {
+                           if (value.empty())
+                               return;
+                           std::error_code error;
+                           const auto path = fs::absolute(value, error);
+                           if (error || !fs::is_regular_file(path, error)) {
+                               ptr->status = "Choose an existing local file.";
+                               return;
+                           }
+                           std::string uri = "file://";
+                           for (unsigned char c : path.string()) {
+                               if (c <= 32 || c == '%' || c == '#') {
+                                   constexpr char hex[] = "0123456789ABCDEF";
+                                   uri += '%';
+                                   uri += hex[c >> 4];
+                                   uri += hex[c & 15];
+                               } else
+                                   uri += static_cast<char>(c);
+                           }
+                           import(*ptr, "text/uri-list", uri);
+                       } else
+                           apply_markup(*ptr, action, value);
+                   });
+            return;
+        }
+        apply_markup(v, action);
+    }
+
+    void formatting_controls(View& v, ui::Renderer& r, float x, float y, float available) {
         auto* ptr = &v;
-        prompt(v, "Link destination (empty removes link)", v.formatted->link_target(),
-               [this, ptr, session, version](std::string destination) {
-                   if (!live(ptr) || ptr->session != session)
-                       return;
-                   if (session->document->version() != version) {
-                       ptr->status = "The note changed. Select the link again.";
-                       return;
-                   }
-                   ptr->formatted->set_link(destination);
-                   ptr->status = ptr->formatted->error;
-                   seat_.update_text_input();
-                   redraw();
-               });
+        v.formatting_rect = {x, y, available, 30};
+        const auto selection = formatting_selection(v);
+        if (v.toolbar_version != v.session->document->version() ||
+            v.toolbar_selection != selection) {
+            v.toolbar_version = v.session->document->version();
+            v.toolbar_selection = selection;
+            v.toolbar_state =
+                markup_state(v.session->document->text(), selection.first, selection.second);
+        }
+        const float right = x + available;
+        auto menu = [&](float size, const std::string& label, View::Menu kind,
+                        std::optional<Icon> icon = {}) {
+            const ui::Rect rect{x, y, size, 30};
+            button(
+                v, r, rect, label, [this, ptr, kind, rect] { open_format_menu(*ptr, kind, rect); },
+                v.menu == kind, icon, false, kind == View::Menu::styles ? 14 : 0,
+                kind == View::Menu::formatting ? action_label("formatting_menu", "All formatting")
+                                               : label);
+            if (kind == View::Menu::styles)
+                draw_icon(r, {rect.right() - 19, y + 8, 14, 14}, Icon::chevron_down, palette_.muted,
+                          icon_style_);
+            x += size + 6;
+        };
+        if (available < 200) {
+            menu(std::min(available, 92.F), "Format", View::Menu::formatting);
+            return;
+        }
+        menu(96,
+             v.toolbar_state.heading ? "Heading " + std::to_string(v.toolbar_state.heading)
+                                     : "Paragraph",
+             View::Menu::styles);
+        auto control = [&](Markup action, Icon icon) {
+            if (x + 72 > right)
+                return;
+            const bool enabled = action == Markup::undo   ? v.session->document->can_undo()
+                                 : action == Markup::redo ? v.session->document->can_redo()
+                                                          : true;
+            button(
+                v, r, {x, y, 30, 30}, markup_label(action),
+                [this, ptr, action] { formatting_action(*ptr, action); },
+                v.toolbar_state.active(action), icon, false, 0,
+                action == Markup::bold     ? action_label("bold", "Bold")
+                : action == Markup::italic ? action_label("italic", "Italic")
+                : action == Markup::link   ? action_label("edit_link", "Link")
+                : action == Markup::table  ? action_label("insert_table", "Table")
+                : action == Markup::undo   ? "Undo (Ctrl+Z)"
+                : action == Markup::redo   ? "Redo (Ctrl+Shift+Z)"
+                                           : markup_label(action),
+                enabled);
+            x += 36;
+        };
+        control(Markup::bold, Icon::bold);
+        control(Markup::italic, Icon::italic);
+        if (x + 72 <= right)
+            menu(30, "Lists and indentation", View::Menu::lists, Icon::bullets);
+        if (x + 72 <= right)
+            menu(30, "Insert", View::Menu::insert, Icon::new_note);
+        control(Markup::strikethrough, Icon::strikethrough);
+        control(Markup::code, Icon::source);
+        control(Markup::link, Icon::link);
+        control(Markup::quote, Icon::quote);
+        control(Markup::table, Icon::table);
+        control(Markup::image, Icon::picture);
+        control(Markup::rule, Icon::divider);
+        control(Markup::undo, Icon::undo);
+        control(Markup::redo, Icon::redo);
+        menu(30, "All formatting", View::Menu::formatting, Icon::more);
     }
 
     void preview(View& v, ui::Renderer& r, ui::Rect bounds) {
@@ -6761,9 +6939,15 @@ private:
             float editor_top = height < 280 ? 112.F : 138.F;
             if (!v.showing_tasks && markdown_path(v.session->note.path)) {
                 const float controls_x = mode_selector(v, r, 16, mode_y);
-                if (v.preview && v.editing_formatted)
-                    formatting_controls(v, r, controls_x, mode_y, width < 400);
                 editor_top = mode_y + 38;
+                if (!v.preview || v.editing_formatted) {
+                    if (height < 300)
+                        formatting_controls(v, r, controls_x, mode_y, width - controls_x - 16);
+                    else {
+                        formatting_controls(v, r, 16, editor_top, width - 32);
+                        editor_top += 38;
+                    }
+                }
             }
             v.editor_rect = {0, editor_top, width, std::max(1.F, height - editor_top - 34)};
         } else {
@@ -6826,10 +7010,10 @@ private:
                            [this, ptr] { history(*ptr); });
                 toolbutton("Move page to notebook", Icon::move, [this, ptr] { move_note(*ptr); });
                 toolbutton("Move page to trash", Icon::trash, [this, ptr] { trash_note(*ptr); });
-                const bool live_edit = markdown && v.preview && v.editing_formatted;
-                if (live_edit)
-                    formatting_controls(v, r, 282, 240);
-                const float editor_top = live_edit ? 284.F : 244.F;
+                const bool editing_markdown = markdown && (!v.preview || v.editing_formatted);
+                if (editing_markdown)
+                    formatting_controls(v, r, 282, 240, width - 300);
+                const float editor_top = editing_markdown ? 284.F : 244.F;
                 v.editor_rect = {268, editor_top, width - 280, height - editor_top - 38};
             }
         }

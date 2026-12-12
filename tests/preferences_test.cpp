@@ -65,6 +65,14 @@ int main() {
         require(
             upgraded.shortcuts.at("rename") == "Ctrl+b" && upgraded.shortcuts.at("bold").empty(),
             "Saved bindings take precedence over newly introduced formatting defaults");
+        legacy["shortcuts"].erase("formatting_menu");
+        legacy["shortcuts"]["rename"] = "F10";
+        const auto toolbar_upgrade = parse_preferences(legacy);
+        require(toolbar_upgrade.shortcuts.at("rename") == "F10" &&
+                    toolbar_upgrade.shortcuts.at("formatting_menu").empty(),
+                "Toolbar default displaced an existing F10 binding");
+        require(shortcut_action(default_shortcuts(), {.keysym = XKB_KEY_F10}) == "formatting_menu",
+                "F10 opens formatting by default");
         require(shortcut_action(default_shortcuts(),
                                 {.keysym = XKB_KEY_plus,
                                  .modifiers = {.ctrl = true, .shift = true}}) == "text_larger",

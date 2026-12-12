@@ -179,6 +179,12 @@ class Scenario:
     def type_text(self, text):
         self.run(["wtype", "-s", "100", text])
 
+    def require_empty_editor(self):
+        probe = "Empty scratch probe"
+        self.type_text(probe)
+        require(self.copied_text(probe.encode()) == probe.encode(), "Scratch restored old content")
+        self.key("BackSpace")  # copied_text leaves the whole probe selected
+
     def copied_text(self, expected):
         self.clipboard(
             "text/plain", b"NoTaker clipboard readiness probe", "clipboard-probe"
@@ -503,17 +509,9 @@ default_floating = true
         require(
             reopened.get("pid") == main.pid, "Reopening scratch changed the writer PID"
         )
-        self.key("a", ctrl=True)
-        self.key("c", ctrl=True)
-        reopened_text = self.copied_text(b"Scratch entry retained after restart.")
-        require(
-            b"Scratch entry retained after restart." in reopened_text
-            and b"Pasted text is portable." in reopened_text,
-            "Scratch close/reopen did not restore saved content",
-        )
-        self.record(
-            "Closing and reopening scratch preserves its journal entry and stable app ID"
-        )
+        self.require_empty_editor()
+        require("Pasted text is portable." in scratch_note.read_text(), "Closing Scratch lost saved text")
+        self.record("Closing and reopening Scratch starts empty and preserves the previous note")
 
         self.ipc("msg", "window-close", reopened["id"])
         self.ipc("msg", "window-close", self.window("notaker")["id"])
@@ -534,13 +532,7 @@ default_floating = true
             and cold_window["workspace"].endswith(":2"),
             "Cold scratch identity/workspace incorrect",
         )
-        self.key("a", ctrl=True)
-        self.key("c", ctrl=True)
-        require(
-            b"Scratch entry retained after restart."
-            in self.copied_text(b"Scratch entry retained after restart."),
-            "Cold scratch did not resume the saved journal entry",
-        )
+        self.require_empty_editor()
         self.metrics["cold_scratch_content_observed_ms"] = (
             time.monotonic() - cold_started
         ) * 1000
@@ -559,7 +551,7 @@ default_floating = true
             json.dumps(self.windows(), indent=2) + "\n"
         )
         self.record(
-            "Cold scratch resumes content; opening main joins its process with a distinct workspace rule"
+            "Cold scratch starts empty; opening main joins its process with a distinct workspace rule"
         )
 
         self.key("n", ctrl=True, shift=True)

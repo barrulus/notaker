@@ -63,7 +63,8 @@ def run(args):
                 [args.binary.resolve(), "--library", relocated, "--scratch"], "upgraded"
             )
             s.focus("notaker-scratch")
-            s.copied_text(b"Portable scratch before upgrade.")
+            # Legacy scratch restoration preferences must not reopen the old note.
+            s.screenshot("fresh-scratch-after-upgrade")
             require(
                 hashes(relocated) == original,
                 "Opening the relocated library changed existing user data",
@@ -73,8 +74,8 @@ def run(args):
                 == identity,
                 "Upgrade changed library identity/schema",
             )
-            s.key("End", ctrl=True)
-            s.type_text("\nAdded after relocation and upgrade.")
+            s.require_empty_editor()
+            s.type_text("Added after relocation and upgrade.")
             s.key("s", ctrl=True)
             changed = wait_for(
                 "upgraded scratch save",
@@ -84,8 +85,9 @@ def run(args):
                 ),
             )
             require(
-                "Portable scratch before upgrade." in changed.read_text(),
-                "Upgrade lost earlier text",
+                "Portable scratch before upgrade." not in changed.read_text()
+                and bool(s.notes_containing("Portable scratch before upgrade.")),
+                "Upgrade did not keep the previous capture separate",
             )
             s.key("q", ctrl=True)
             require(
@@ -100,14 +102,14 @@ def run(args):
                     )
             preferences = json.loads((relocated / ".notaker/ui.json").read_text())
             require(
-                not Path(preferences["scratch"]).is_absolute(),
-                "Scratch preference is not portable",
+                "scratch" not in preferences,
+                "Legacy scratch restoration preference survived",
             )
             reopened = s.launch(
                 [args.binary.resolve(), "--library", relocated, "--scratch"], "reopened"
             )
             s.focus("notaker-scratch")
-            s.copied_text(b"Added after relocation and upgrade.")
+            s.require_empty_editor()
             s.screenshot("upgraded-scratch")
             s.key("q", ctrl=True)
             require(reopened.wait(timeout=10) == 0, "Second reopen failed")
@@ -119,7 +121,7 @@ def run(args):
                 "relocation_preserved": True,
                 "immutable_history_preserved": True,
                 "new_write_and_reopen": True,
-                "scratch_preference_relative": True,
+                "scratch_starts_empty": True,
             }
             (s.root / "upgrade.json").write_text(json.dumps(result, indent=2) + "\n")
             print(json.dumps(result, indent=2), flush=True)

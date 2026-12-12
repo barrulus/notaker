@@ -12,8 +12,12 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
     const ui::Rect box{(width - w) / 2, (height - h) / 2, w, h};
     s.bounds = box;
     const bool compact = h < 360;
-    const float header = compact ? 74 : 110, footer = s.error.empty() ? 52 : (compact ? 54 : 76);
-    s.body = {box.x + 16, box.y + header, w - 32, std::max(32.F, h - header - footer)};
+    const float header = compact ? 38 : 70, footer = s.error.empty() ? 52 : (compact ? 54 : 76);
+    const float navigation_width = std::clamp(w * .25F, 82.F, 160.F);
+    s.navigation = {box.x + 12, box.y + header, navigation_width,
+                    std::max(32.F, h - header - footer)};
+    s.body = {s.navigation.right() + 16, box.y + header, w - navigation_width - 44,
+              s.navigation.height};
     const float content = s.tab == SettingsTab::library      ? 320
                           : s.tab == SettingsTab::appearance ? 260
                           : s.tab == SettingsTab::history    ? 280
@@ -37,27 +41,60 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
                       bool selected = false) {
         const auto index = s.button_count++;
         draw_button(rect, label, std::move(action), selected);
-        if (index == s.focus)
+        if (index == s.focus && index >= 5)
             r.draw_box({rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4},
                        {.fill = ui::Color::rgba(0),
                         .radius = ui::Corners::all(10),
                         .border_width = 1,
                         .border = palette.accent});
     };
-    const char* tabs[] = {"Library", "Style", "History", "Keys", "Code"};
-    const float tab_width = (w - 56) / 5;
-    for (int i = 0; i < 5; ++i)
+    const char* pages[] = {"Library", "Style", "History", "Keys", "Code"};
+    const float row_height = std::min(36.F, s.navigation.height / 5);
+    r.fill_rect({s.navigation.right() + 7, s.navigation.y, 1, s.navigation.height},
+                mix_color(palette.panel, palette.muted, .25F));
+    if (auto* frame = ui::AccessibleFrame::current()) {
+        rummage::core::AccessibleNode navigation;
+        navigation.id = "settings-pages";
+        navigation.name = "Settings pages";
+        navigation.role = rummage::core::AccessibleRole::list;
+        navigation.bounds = ui::AccessibleFrame::bounds(s.navigation);
+        frame->add(std::move(navigation));
+    }
+    for (int i = 0; i < 5; ++i) {
+        const ui::Rect row{s.navigation.x, s.navigation.y + i * row_height, navigation_width,
+                           row_height};
+        const bool selected = static_cast<int>(s.tab) == i;
+        auto* frame = ui::AccessibleFrame::current();
+        const auto nodes = frame ? frame->nodes.size() : 0;
+        r.push_clip(row);
         button(
-            {box.x + 16 + i * (tab_width + 6), box.y + (compact ? 42.F : 70.F), tab_width, 28},
-            tabs[i],
+            row, pages[i],
             [&s, i] {
                 s.tab = static_cast<SettingsTab>(i);
                 s.scroll = 0;
-                s.focus = -1;
+                s.focus = i;
                 s.recording.clear();
                 s.error.clear();
             },
-            static_cast<int>(s.tab) == i);
+            selected);
+        r.pop_clip();
+        if (frame && frame->nodes.size() > nodes) {
+            auto& node = frame->nodes.back();
+            node.parent = "settings-pages";
+            node.role = rummage::core::AccessibleRole::list_item;
+            node.focused = s.focus == i;
+        }
+        // Flat tree rows use the same hit targets and keyboard focus as the
+        // settings controls, with a persistent selection in the left pane.
+        r.fill_rect(row, selected ? mix_color(palette.panel, palette.accent, .16F) : palette.panel);
+        if (selected)
+            r.fill_rect({row.x, row.y + 2, 3, row.height - 4}, palette.accent);
+        r.draw_text(pages[i], row.x + 14, row.y + (row.height - 14) / 2, 12,
+                    selected ? palette.accent : palette.text, row.width - 20);
+        if (s.focus == i)
+            r.draw_box(row,
+                       {.fill = ui::Color::rgba(0), .border_width = 1, .border = palette.accent});
+    }
     r.push_clip(s.body);
     const float x = s.body.x, y = s.body.y - s.scroll, inner = s.body.width;
     auto row = [&](float offset, const std::string& label, std::function<void()> action,

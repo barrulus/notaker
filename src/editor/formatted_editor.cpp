@@ -21,6 +21,27 @@ std::string escaped(std::string_view text) {
     return result;
 }
 
+std::string normalized_newlines(std::string_view text, std::string_view newline) {
+    std::string result;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' || text[i] == '\n') {
+            if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n')
+                ++i;
+            result += newline;
+        } else
+            result += text[i];
+    }
+    return result;
+}
+
+bool fence_input(std::string_view prefix, std::string_view value) {
+    const auto first = prefix.find_first_not_of(" ");
+    if (first == prefix.npos)
+        return prefix.size() <= 3 && !value.empty() && (value[0] == '`' || value[0] == '~');
+    return first <= 3 && (prefix[first] == '`' || prefix[first] == '~') &&
+           prefix.find_first_not_of(prefix[first], first) == prefix.npos;
+}
+
 struct TableRowSource {
     std::size_t begin{}, end{}, table{};
     bool header{};
@@ -304,6 +325,41 @@ void FormattedEditor::build() {
         const auto& table_row = table_rows[block_index++];
         auto raw_begin = block.source_begin.value_or(previous_end);
         auto raw_end = block.source_end;
+        if (block.kind == BlockKind::code) {
+            for (const auto& fence : parsed_.fences)
+                if ((block.source_begin && *block.source_begin == fence.open_begin) ||
+                    (!block.source_begin && fence.open_begin >= previous_end)) {
+                    raw_begin = fence.open_begin;
+                    raw_end = fence.close_end;
+                    // Keep the final line break in the ordinary editable gap.
+                    const bool task =
+                        std::any_of(tasks.blocks.begin(), tasks.blocks.end(),
+                                    [&](const auto& item) { return item.begin == raw_begin; });
+                    if (!task && raw_end > raw_begin && original_[raw_end - 1] == '\n') {
+                        --raw_end;
+                        if (raw_end > raw_begin && original_[raw_end - 1] == '\r')
+                            --raw_end;
+                    }
+                    break;
+                }
+        }
+        if (block.kind == BlockKind::rule) {
+            static const std::regex rule(
+                R"(^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*\r?$)");
+            auto at = previous_end;
+            while (at < original_.size()) {
+                const auto end = original_.find('\n', at);
+                const auto stop = end == std::string::npos ? original_.size() : end;
+                if (std::regex_match(original_.substr(at, stop - at), rule)) {
+                    raw_begin = at;
+                    raw_end = stop - (stop > at && original_[stop - 1] == '\r' ? 1 : 0);
+                    break;
+                }
+                if (end == std::string::npos)
+                    break;
+                at = end + 1;
+            }
+        }
         if (table_row) {
             raw_begin = table_row->begin;
             raw_end = table_row->end;
@@ -344,13 +400,7 @@ void FormattedEditor::build() {
             line_begin = raw_begin;
         const auto gap_end = std::max(previous_end, line_begin);
         const auto gap = std::string_view(original_).substr(previous_end, gap_end - previous_end);
-        const auto minimum_breaks =
-            (previous_kind == BlockKind::list_item && block.kind == BlockKind::list_item) ||
-                    previous_kind == BlockKind::heading || block.kind == BlockKind::heading
-                ? 1
-                : 2;
-        if (gap.find_first_not_of(" \t\r\n") == std::string_view::npos &&
-            (visible_.empty() || std::count(gap.begin(), gap.end(), '\n') >= minimum_breaks)) {
+        if (gap.find_first_not_of(" \t\r\n") == std::string_view::npos) {
             // Blank source lines remain editable space. Collapsing them as in
             // a read-only Markdown view makes text jump up as soon as it is typed.
             std::string spacing;
@@ -395,6 +445,16 @@ void FormattedEditor::build() {
                                  false,
                                  true});
             controls_.push_back({at + marker.size(), visible_.size(), task->task.id, label});
+        } else if (block.kind == BlockKind::rule) {
+            append(std::string_view(original_).substr(raw_begin, raw_end - raw_begin), raw_begin,
+                   raw_end, 0, true, true);
+        } else if (block.kind == BlockKind::code) {
+            // Fence markers stay editable in Live mode, including an unfinished
+            // opener and empty code lines. One CRLF maps to one displayed break.
+            append(normalized_newlines(
+                       std::string_view(original_).substr(raw_begin, raw_end - raw_begin), "\n"),
+                   raw_begin, raw_end, inline_code, true, true);
+            mappings_.back().whitespace = true;
         } else if (table_row) {
             if (tables_.size() <= table_row->table)
                 tables_.resize(table_row->table + 1);
@@ -433,6 +493,8 @@ void FormattedEditor::build() {
                    raw_begin, raw_end, link, false);
             controls_.push_back({at, visible_.size(), {}, "Edit in Source", {}, false, true});
         } else {
+            if (block.kind == BlockKind::quote && raw_begin > line_begin)
+                append("│ ", line_begin, raw_begin, 0, false);
             if (block.kind == BlockKind::list_item) {
                 std::string marker((block.level > 0 ? block.level - 1 : 0) * 2, ' ');
                 if (block.task_checked)
@@ -490,8 +552,14 @@ void FormattedEditor::build() {
                     flags |= strong | link;
                 if (block.kind == BlockKind::code)
                     flags |= inline_code;
-                append(run.text, *run.source_begin, run.source_end, flags, true,
-                       block.kind == BlockKind::code || (run.flags & inline_code));
+                const auto raw = std::string_view(original_).substr(
+                    *run.source_begin, run.source_end - *run.source_begin);
+                // Read mode folds soft breaks into spaces; an editor must keep
+                // each source line reachable, even after deleting a blank line.
+                const bool line_break = (run.text == " " || run.text == "\n") &&
+                                        raw.find('\n') != std::string_view::npos;
+                append(line_break ? "\n" : run.text, *run.source_begin, run.source_end, flags, true,
+                       run.flags & inline_code);
             }
             if (visible_.size() == at || (block.kind == BlockKind::list_item && block.runs.empty()))
                 append("", raw_begin, raw_begin);
@@ -551,8 +619,10 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
     const auto end = at + count;
     if (count && at == 0 && end == visible_.size() &&
         (parsed_.blocks.size() > 1 || !cells_.empty())) {
-        const auto next = formatted_prose_paste(
-            value, original_.find("\r\n") == std::string::npos ? "\n" : "\r\n");
+        const auto newline = original_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+        const auto next = !parse_markdown(value).fences.empty()
+                              ? normalized_newlines(value, newline)
+                              : formatted_prose_paste(value, newline);
         error.clear();
         source_->break_undo_group();
         publish(next, false);
@@ -624,7 +694,20 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
                 error = "Use the task button or Source mode to edit this item.";
                 return {};
             }
-    auto inserted = verbatim ? value : escaped(value);
+    if (!cell)
+        for (const auto& fence : parsed_.fences)
+            if (insertion >= fence.content_begin && insertion <= fence.content_end)
+                verbatim = true;
+    const auto source_line = insertion ? original_.rfind('\n', insertion - 1) : std::string::npos;
+    const auto line_begin = source_line == std::string::npos ? 0 : source_line + 1;
+    const bool fence =
+        !cell &&
+        fence_input(std::string_view(original_).substr(line_begin, insertion - line_begin), value);
+    const auto newline = original_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
+    const bool markdown_paste = !cell && value.find_first_of("\r\n") != std::string::npos &&
+                                !parse_markdown(value).fences.empty();
+    auto inserted =
+        normalized_newlines(verbatim || fence || markdown_paste ? value : escaped(value), newline);
     if (cell) {
         if (verbatim && value.find_first_of("`|") != std::string::npos) {
             error = "Edit pipes and backticks inside code cells in Source mode.";
@@ -650,7 +733,8 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
         const auto& active = cells_[*cell];
         if (active.source_begin == active.source_end)
             insertion = active.source_begin;
-    } else if (!verbatim && value != "\n" && value.find_first_of("\r\n") != std::string::npos) {
+    } else if (!verbatim && !markdown_paste && value != "\n" &&
+               value.find_first_of("\r\n") != std::string::npos) {
         const auto before = at ? visible_.rfind('\n', at - 1) : std::string::npos;
         const auto line_begin = before == std::string::npos ? 0 : before + 1;
         const auto after = visible_.find('\n', end);
@@ -742,7 +826,7 @@ std::optional<std::size_t> FormattedEditor::replace(std::size_t at, std::size_t 
             }
         }
         const auto newline = original_.find("\r\n") == std::string::npos ? "\n" : "\r\n";
-        inserted = std::string(newline) + (prefix.empty() ? newline : prefix);
+        inserted = std::string(newline) + prefix;
         if (!prefix.empty() &&
             line.find_first_not_of(" \t\r", match.length()) == std::string::npos) {
             deletions.emplace_back(line_begin, line_begin + match.length());
@@ -874,38 +958,62 @@ void FormattedEditor::insert(const std::string& value) {
     editor.insert(value);
 }
 
-void FormattedEditor::format(unsigned flag) {
-    refresh();
+std::pair<std::size_t, std::size_t> FormattedEditor::source_selection() const {
+    const auto [begin, end] = editor.selection();
+    return begin == end ? std::pair{source_cursor(), source_cursor()}
+                        : std::pair{source_offset(begin), source_offset(end, false)};
+}
+
+void FormattedEditor::apply_markup(Markup action, std::string_view argument) {
+    if (version_ != source_->version()) {
+        refresh();
+        error = "The note changed. Select the text again.";
+        return;
+    }
     if (can_edit && !can_edit())
         return;
+    if (editor.composing()) {
+        error = "Finish composing text before formatting.";
+        return;
+    }
     const auto [begin, end] = editor.selection();
-    if (begin == end) {
-        error = "Select text to format.";
-        return;
-    }
-    if (visible_.substr(begin, end - begin).find('\n') != std::string::npos) {
-        error = "Format one paragraph at a time.";
-        return;
-    }
+    const bool inline_action = action == Markup::bold || action == Markup::italic ||
+                               action == Markup::strikethrough || action == Markup::code ||
+                               action == Markup::link || action == Markup::image ||
+                               action == Markup::clear;
     for (const auto& map : mappings_)
-        if (map.begin < end && map.end > begin && (!map.editable || map.verbatim)) {
-            error = "Select ordinary text to format.";
+        if ((begin == end ? begin >= map.begin && begin < map.end
+                          : begin < map.end && end > map.begin) &&
+            !map.editable &&
+            (inline_action || std::any_of(controls_.begin(), controls_.end(), [&](const auto& c) {
+                 return c.begin == map.begin && !c.marker;
+             }))) {
+            error = "Select editable text to format.";
             return;
         }
-    const auto first = source_offset(begin), last = source_offset(end, false);
-    const std::string marker = flag == strong ? "**" : "*";
-    auto next = original_;
-    if (first >= marker.size() && next.substr(first - marker.size(), marker.size()) == marker &&
-        next.substr(last, marker.size()) == marker) {
-        next.erase(last, marker.size());
-        next.erase(first - marker.size(), marker.size());
-    } else {
-        next.insert(last, marker);
-        next.insert(first, marker);
+    if (!inline_action && in_table()) {
+        error = "Use the table controls to change table structure.";
+        return;
     }
+    const auto [first, last] = source_selection();
+    const auto change = markup_edit(original_, first, last, action, argument);
+    error = change.error;
+    if (!error.empty())
+        return;
+    auto next = original_;
+    next.replace(change.begin, change.count, change.text);
     source_->break_undo_group();
     publish(next, false);
-    editor.select(begin, end);
+    editor.select(visible_offset(change.anchor), visible_offset(change.cursor));
+    if (change.anchor == change.cursor)
+        insertion_caret_ = std::pair{editor.cursor, change.cursor};
+}
+
+void FormattedEditor::format(unsigned flag) {
+    apply_markup(flag == strong        ? Markup::bold
+                 : flag == strike      ? Markup::strikethrough
+                 : flag == inline_code ? Markup::code
+                                       : Markup::italic);
 }
 
 std::string FormattedEditor::link_target() {

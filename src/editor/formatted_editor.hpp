@@ -2,6 +2,7 @@
 #include <notaker/tasks.hpp>
 
 #include "editor.hpp"
+#include "markup.hpp"
 #include "table_editing.hpp"
 
 namespace notaker {
@@ -31,6 +32,8 @@ public:
     std::size_t source_anchor() const;
     std::string selected() const;
     void format(unsigned flag);
+    void apply_markup(Markup, std::string_view argument = {});
+    std::pair<std::size_t, std::size_t> source_selection() const;
     std::string link_target();
     void set_link(const std::string& target);
     // The header is additional to body_rows. Invalid dimensions leave source unchanged.

@@ -76,7 +76,9 @@ class SettingsScenario(ChromeScenario):
         )
 
         self.open_settings(3)
-        self.settings_row(106 + 7 * 40)  # Edit note title
+        for _ in range(3):
+            self.key("Next")  # Scroll to Edit note title
+        self.settings_row(106 + 16 * 40 - 360)
         self.key("s", ctrl=True)
         self.screenshot("03-conflicting-shortcut")
         self.key("F9")

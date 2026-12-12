@@ -20,7 +20,8 @@ These are the default bindings. Open **Settings → Keys** (F1) to change them. 
 | Task list / calendar | Ctrl+Shift+T / Ctrl+Shift+D |
 | Source / last rendered mode | Ctrl+P |
 | Live edit / Read | Ctrl+Shift+P |
-| Bold / italic selected formatted text | Ctrl+B / Ctrl+I |
+| All Markdown formatting | F10 |
+| Bold / italic selected text (Live or Source) | Ctrl+B / Ctrl+I |
 | Add, edit or remove a selected text link | Ctrl+K |
 | Next/previous formatted table cell | Tab / Shift+Tab |
 | Insert table with chosen dimensions | Ctrl+Alt+I |

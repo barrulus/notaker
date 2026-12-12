@@ -2,9 +2,9 @@
 
 [Documentation](README.md) · [Project README](../README.md)
 
-Open the settings gear in either window, or press **Ctrl+,**. Settings has five tabs: **Library**, **Style**, **History**, **Keys** and **Code**.
+Open the settings gear in either window, or press **Ctrl+,**. Choose a page from the left navigation tree: **Library**, **Style**, **History**, **Keys** and **Code**.
 
-**Save settings** applies changes to both windows and remembers them per library. **Cancel** discards the draft. The colour editor has its own Save/Cancel controls. Dialog content scrolls in compact windows; Tab and Enter activate controls, arrows/Page Up/Page Down scroll, Ctrl+S saves, and Escape cancels.
+**Save settings** applies changes to both windows and remembers them per library. **Cancel** discards the draft. The colour editor has its own Save/Cancel controls. Dialog content scrolls in compact windows; Tab and Enter activate controls, Up/Down select pages when the navigation tree has focus; Right enters the page controls and Left returns to the tree. Page Up/Page Down scroll, Ctrl+S saves, and Escape cancels.
 
 ## Library
 
@@ -28,7 +28,7 @@ Old revisions are deleted when that note next checkpoints; its newest revision i
 
 ## Keys
 
-Select an action and press its new shortcut. Duplicate bindings and reserved editing shortcuts are rejected. Escape cancels capture, Backspace disables the binding, and **Restore default shortcuts** resets the list. Toolbar hints update to match saved bindings. **F1** opens this tab directly.
+Select an action and press its new shortcut. Duplicate bindings and reserved editing shortcuts are rejected. Escape cancels capture, Backspace disables the binding, and **Restore default shortcuts** resets the list. Toolbar hints update to match saved bindings. **F1** opens this page directly.
 
 See [Keyboard shortcuts](shortcuts.md) for the complete default list.
 

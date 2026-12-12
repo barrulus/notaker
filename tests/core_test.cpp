@@ -93,6 +93,31 @@ int main() {
             }
         }
         {
+            Library titles(directory / "titles");
+            auto note = titles.create_note("Journal", "Untitled", "Fir", {}, {}, true);
+            const auto path = note.path;
+            titles.save(note, "First complete line after an autosave\nBody");
+            check(note.title == "First complete line after an autosave",
+                  "automatic title froze at first autosave");
+            note = titles.load(path);
+            const auto full = std::string(120, 'x') + " 日本";
+            titles.save(note, full + "\r\nSecond line");
+            check(note.title == full, "automatic title truncated the first line or retained CR");
+            check(note.path == path, "title updates changed note identity or path");
+            titles.rename(note, "Chosen title");
+            note = titles.load(path);
+            titles.save(note, "Corrected first line\nBody");
+            check(note.title == "Chosen title" && !note.automatic_title,
+                  "explicit title did not survive reload and body edits");
+            auto pinned = titles.create_note("Journal", "", "Same title", {}, {}, true);
+            titles.rename(pinned, "Same title");
+            titles.save(pinned, "Changed first line");
+            check(pinned.title == "Same title", "accepting the automatic title did not pin it");
+            auto legacy = titles.create_note("Journal", "Existing title", "Original");
+            titles.save(legacy, "Changed");
+            check(legacy.title == "Existing title", "legacy explicit title changed");
+        }
+        {
             Library concurrent(directory / "concurrent");
             auto target = concurrent.create_source("Work", "target.cpp", "initial\n");
             for (int i = 0; i < 80; ++i)

@@ -360,6 +360,8 @@ Json note_metadata(const Note& note, const fs::path& root, const fs::path& meta_
     Json data = fs::exists(meta_path) ? Json::parse(read_file(meta_path)) : Json::object();
     data["id"] = note.id;
     data["title"] = note.title;
+    if (note.automatic_title || data.contains("automatic_title"))
+        data["automatic_title"] = note.automatic_title;
     data["kind"] = note.kind;
     data["created"] = note.created;
     data["modified"] = note.modified;
@@ -850,6 +852,10 @@ Note Library::load(const fs::path& input) {
         if (note.modified.empty())
             note.modified = meta.value("modified", "");
         note.managed_front_matter = meta.value("managed_front_matter", false);
+        note.automatic_title = meta.value("automatic_title", false);
+        // An externally edited title is an explicit choice too.
+        if (note.title != meta.value("title", note.title))
+            note.automatic_title = false;
         note.parent_id = meta.value("parent_id", "");
         note.order = page_order(meta);
         if (!note.parent_id.empty() && !valid_id(note.parent_id))
@@ -966,14 +972,15 @@ std::string Library::serialize(const Note& note, const std::string& body) const 
 
 Note Library::create_note(const std::string& notebook, const std::string& title,
                           const std::string& body, const std::string& section,
-                          const std::string& parent_id) {
+                          const std::string& parent_id, bool automatic_title) {
     std::lock_guard lock(mutex_);
     section_name(notebook, section);
     if (!Document::valid_utf8(body) || body.find('\0') != std::string::npos)
         throw std::invalid_argument("Note body must be UTF-8 text without NUL bytes");
     Note note;
     note.id = new_id();
-    note.title = title.empty() ? "Untitled" : title;
+    note.automatic_title = automatic_title;
+    note.title = automatic_title ? first_line_title(body) : title.empty() ? "Untitled" : title;
     note.notebook = notebook;
     note.section = section;
     note.parent_id = parent_id;
@@ -1234,6 +1241,8 @@ void Library::save(Note& note, const std::string& body, const std::string& reaso
     Note next = note;
     next.modified = timestamp();
     next.body = body;
+    if (next.automatic_title)
+        next.title = first_line_title(body);
     const auto bytes = serialize(next, body);
     atomic_write(
         checked(state_ / "recovery" / (note.id + "-previous" + note.path.extension().string())),
@@ -1422,11 +1431,14 @@ void Library::rename(Note& note, const std::string& title) {
     if (title.empty())
         throw std::invalid_argument("Title must not be empty");
     const auto old = note.title;
+    const auto automatic = note.automatic_title;
     note.title = title;
+    note.automatic_title = false;
     try {
         save(note, note.body, "rename");
     } catch (...) {
         note.title = old;
+        note.automatic_title = automatic;
         throw;
     }
 }

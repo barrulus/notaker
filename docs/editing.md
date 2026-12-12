@@ -14,9 +14,15 @@ Your Markdown source remains the document in all three modes. Preview does not r
 
 The selected mode is highlighted above the page. A window remembers your explicit choice when switching between Markdown notes; new windows start in Live edit. **Ctrl+P** switches between Source and the last rendered mode; **Ctrl+Shift+P** switches between Live edit and Read. Hover over buttons for their descriptions and shortcut hints. Rename a note with **Edit title**, its title, or **F2**.
 
-Formatted editing works in both the main and scratch windows. You can edit prose, headings, lists, inline formatting, link labels and code text. Enter starts a paragraph or continues a list; Enter on an empty list item exits the list. **Ctrl+P** returns to source with the corresponding selection.
+New notes use the complete first line as their title, including corrections after autosave. **Edit title** pins your chosen title so later body edits do not change it. Live edit uses one line break per Enter and keeps code fence markers editable; type or paste a fenced block directly in Live edit.
 
-Select text within one paragraph, then use **B**, **I**, or **Link** (**Ctrl+B**, **Ctrl+I**, **Ctrl+K**) to format it. An empty link destination removes the link. Local images appear directly in Live edit with **Open image**, **Remove** and **Source** actions. Some unusual image syntax retains an **Edit in Source** fallback.
+Formatted editing works in both the main and scratch windows. You can edit prose, headings, lists, inline formatting, link labels and code text. Enter adds one line break or continues a list; Enter on an empty list item exits the list. **Ctrl+P** returns to source with the corresponding selection.
+
+The formatting toolbar is available in **Live edit** and **Source**. Its style menu offers **Paragraph** and **Heading 1–6**. Select text for **Bold**, **Italic**, **Strikethrough**, **Inline code**, and **Link**; active styles are highlighted. Bold, italic and links retain **Ctrl+B**, **Ctrl+I** and **Ctrl+K**. An empty link destination removes an existing link. Without a selection, new inline formatting inserts selected placeholder text that you can type over.
+
+**Lists** offers bullets, numbering, checklists, and indentation. These commands affect the current line or all selected lines. Selecting the same list style again removes its markers. **Block quote** toggles quoting. **Insert** offers links, image references, local image/file imports, labelled code blocks, tables, and horizontal dividers. Inside a code block, the code-block command edits its language label. **Clear inline formatting**, **Undo**, and **Redo** are also available.
+
+The **…** menu contains every action, including tools hidden on smaller windows. **F10** opens this menu from the editor; use Up/Down, Home/End and Enter to choose an action, or Escape to close it. Very short Scratch windows use a compact **Format** menu. Formatting preserves the selection and is a single undoable change. Local images appear directly in Live edit with **Open image**, **Remove** and **Source** actions. Some unusual image syntax retains an **Edit in Source** fallback.
 
 Source and formatted editing share autosave and undo history. The editor supports grouped undo/redo, selection, drag autoscroll, copy/cut/paste, indentation, wrapping, Unicode navigation, bidirectional text and input-method composition.
 

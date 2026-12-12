@@ -29,6 +29,39 @@ def run(args):
             wait_for("live editing by default", lambda: any(
                 e.get("event") == "page_mode" and e.get("mode") == "live"
                 and not e.get("scratch") for e in events(trace)))
+            s.type_text("Title")
+            capture = wait_for("first autosave", lambda: next(iter(s.notes_containing("Title")), None))
+            s.type_text(" completed after autosave")
+            wait_for("full first-line title", lambda:
+                     'title: "Title completed after autosave"' in capture.read_text())
+            s.key("Return")
+            s.type_text("Second line")
+            s.key("Return")
+            s.key("Return")
+            s.type_text("```python")
+            s.key("Return")
+            s.type_text('some_value = ["hello"]')
+            s.key("Return")
+            s.type_text("```")
+            s.key("Return")
+            s.type_text("After code")
+            s.key("s", ctrl=True)
+            expected_body = ('Title completed after autosave\nSecond line\n\n'
+                             '```python\nsome_value = ["hello"]\n```\nAfter code')
+            wait_for("single newlines and unescaped code", lambda:
+                     capture.read_text().split("---\n", 2)[2] == expected_body)
+            s.key("F2")
+            s.type_text("Pinned live title")
+            s.key("Return")
+            s.key("Home", ctrl=True)
+            s.key("End", shift=True)
+            s.type_text("Corrected first line")
+            s.key("s", ctrl=True)
+            wait_for("explicit title retained", lambda:
+                     'title: "Pinned live title"' in capture.read_text() and
+                     "Corrected first line\nSecond line" in capture.read_text())
+            s.screenshot("00-live-lines-code-and-title")
+            s.key("n", ctrl=True)
             s.type_text("Live default note")
             s.key("s", ctrl=True)
             note = wait_for("live prose saved", lambda: next(iter(s.notes_containing("Live default note")), None))
@@ -78,7 +111,7 @@ def run(args):
 
             # Text controls and icon controls must both explain their action.
             prior = len(events(trace))
-            s.hover("notaker", 305, 256, "04-bold-tooltip")
+            s.hover("notaker", 399, 256, "04-bold-tooltip")
             wait_for("formatting tooltip", lambda: any(
                 e.get("event") == "tooltip_shown" and "Bold" in e.get("label", "")
                 for e in events(trace)[prior:]))

@@ -12,6 +12,12 @@
 #include <vector>
 
 namespace notaker {
+// Automatic titles follow the complete first line, including later corrections.
+inline std::string first_line_title(std::string_view body) {
+    auto first = body.substr(0, body.find_first_of("\r\n"));
+    return first.empty() ? "Untitled" : std::string(first);
+}
+
 struct Note {
     std::string id, title, kind, notebook, created, modified;
     // Sections are notebook-relative directories. Parent IDs and sibling order are
@@ -23,6 +29,7 @@ struct Note {
     // Save guards and preserved front matter; applications should not modify these.
     std::string disk_content, front_matter;
     bool managed_front_matter{};
+    bool automatic_title{};
 };
 
 struct Revision {
@@ -76,7 +83,7 @@ public:
     [[nodiscard]] Note load(const std::filesystem::path& path);
     [[nodiscard]] Note create_note(const std::string& notebook, const std::string& title,
                                    const std::string& body = {}, const std::string& section = {},
-                                   const std::string& parent_id = {});
+                                   const std::string& parent_id = {}, bool automatic_title = false);
     [[nodiscard]] Note create_source(const std::string& notebook, const std::string& filename,
                                      const std::string& body = {}, const std::string& section = {});
     void set_page_hierarchy(Note& note, const std::string& parent_id, std::int64_t order);

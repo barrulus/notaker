@@ -46,7 +46,7 @@ struct SettingsViewState {
     bool saving{};
     float scroll{}, max_scroll{};
     int focus{-1}, button_count{};
-    ui::Rect bounds{}, body{};
+    ui::Rect bounds{}, navigation{}, body{};
 };
 
 using SettingsEmit = std::function<void(SettingsAction)>;

@@ -79,12 +79,94 @@ int main() {
             editor.key(key(XKB_KEY_Return));
         const auto before = source->text();
         editor.key({.text = "Another thought"});
-        expect_view(editor, "First thought\n\n\n\n\n\nAnother thought");
+        expect_view(editor, "First thought\n\n\nAnother thought");
         round_trip(editor, source);
         editor.key(key(XKB_KEY_z, true));
         require(source->text() == before, "Undo failed to restore spacing before typing");
         editor.key(key(XKB_KEY_z, true, true));
-        expect_view(editor, "First thought\n\n\n\n\n\nAnother thought");
+        expect_view(editor, "First thought\n\n\nAnother thought");
+    });
+
+    test("Enter and deletion preserve each LF and CRLF line", [] {
+        for (const std::string newline : {"\n", "\r\n"}) {
+            auto source = std::make_shared<Document>("First" + newline + newline + "Last");
+            FormattedEditor editor(source);
+            editor.editor.select(6, 6);
+            editor.key(key(XKB_KEY_BackSpace));
+            expect_view(editor, "First\nLast");
+            require(source->text() == "First" + newline + "Last", "Backspace removed wrong bytes");
+            editor.key(key(XKB_KEY_Delete));
+            expect_view(editor, "FirstLast");
+            require(source->text() == "FirstLast", "Delete left a carriage return or blank line");
+            editor.key(key(XKB_KEY_Return));
+            expect_view(editor, "First\nLast");
+            editor.key(key(XKB_KEY_z, true));
+            expect_view(editor, "FirstLast");
+            editor.key(key(XKB_KEY_z, true, true));
+            expect_view(editor, "First\nLast");
+            round_trip(editor, source);
+
+            source->reset("First" + newline + "Last");
+            editor.refresh();
+            editor.select_source(5, 5);
+            editor.key(key(XKB_KEY_Return));
+            require(source->text() == "First" + newline + newline + "Last", "Enter doubled CRLF");
+            expect_view(editor, "First\n\nLast");
+            editor.key(key(XKB_KEY_Delete));
+            expect_view(editor, "First\nLast");
+            editor.key(key(XKB_KEY_BackSpace));
+            expect_view(editor, "FirstLast");
+        }
+    });
+
+    test("type and edit fenced code without escaping markers", [] {
+        for (const std::string marker : {"```", "~~~"}) {
+            auto source = std::make_shared<Document>();
+            FormattedEditor editor(source);
+            for (char c : marker + "cpp")
+                editor.key({.text = std::string(1, c)});
+            editor.key(key(XKB_KEY_Return));
+            editor.key({.text = "auto& some_value = values[0];"});
+            editor.key(key(XKB_KEY_Return));
+            editor.key(key(XKB_KEY_Return));
+            editor.key({.text = "std::vector<int> other_value;"});
+            editor.key(key(XKB_KEY_Return));
+            for (char c : marker)
+                editor.key({.text = std::string(1, c)});
+            editor.key(key(XKB_KEY_Return));
+            editor.key({.text = "After code"});
+            const auto expected =
+                marker + "cpp\nauto& some_value = values[0];\n\nstd::vector<int> other_value;\n" +
+                marker + "\nAfter code";
+            require(source->text() == expected, "Typed fence changed source: " + source->text());
+            expect_view(editor, expected);
+            require(parse_markdown(source->text()).fences.size() == 1 &&
+                        parse_markdown(source->text()).fences.front().closed,
+                    "Typed code was not parsed as a closed code block");
+            round_trip(editor, source);
+            editor.key(key(XKB_KEY_z, true));
+            require(!source->text().ends_with("After code"), "Code typing cannot be undone");
+            editor.key(key(XKB_KEY_z, true, true));
+            require(source->text() == expected, "Code typing cannot be redone");
+        }
+    });
+
+    test("paste a CRLF code fence and remove an empty code line", [] {
+        auto source = std::make_shared<Document>("Before\r\n\r\n");
+        FormattedEditor editor(source);
+        editor.select_source(source->size(), source->size());
+        editor.insert("```python\r\nprint('hello')\r\n\r\nprint('world')\r\n```\r\n");
+        expect_view(editor, "Before\n\n```python\nprint('hello')\n\nprint('world')\n```\n");
+        const auto before = source->text();
+        const auto blank = editor.editor.document->text().find("\n\nprint");
+        editor.editor.select(blank + 1, blank + 1);
+        editor.key(key(XKB_KEY_Delete));
+        expect_view(editor, "Before\n\n```python\nprint('hello')\nprint('world')\n```\n");
+        require(source->text().find("print('hello')\r\nprint('world')") != std::string::npos,
+                "Deleting a code line damaged CRLF");
+        round_trip(editor, source);
+        editor.key(key(XKB_KEY_z, true));
+        require(source->text() == before, "Code deletion undo did not restore exact bytes");
     });
 
     test("paste over a whole multi-paragraph note", [] {

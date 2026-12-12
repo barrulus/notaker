@@ -138,17 +138,17 @@ class ChromeScenario(Scenario):
 
     def settings_tab(self, index, app_id="notaker"):
         x, y, width, height = self.settings_geometry(app_id)
-        tab_width = (width - 56) / 5
-        self.click(
-            app_id,
-            x + 16 + index * (tab_width + 6) + tab_width / 2,
-            y + (56 if height < 360 else 84),
-        )
+        navigation = min(160, max(82, width * .25))
+        header = 38 if height < 360 else 70
+        row_height = min(36, (height - header - 52) / 5)
+        self.click(app_id, x + 12 + navigation / 2, y + header + (index + .5) * row_height)
 
     def settings_row(self, offset, app_id="notaker"):
         x, y, width, height = self.settings_geometry(app_id)
+        navigation = min(160, max(82, width * .25))
         self.click(
-            app_id, x + width / 2, y + (74 if height < 360 else 110) + offset + 16
+            app_id, x + navigation + 28 + (width - navigation - 44) / 2,
+            y + (38 if height < 360 else 70) + offset + 16
         )
 
     def save_settings(self, app_id="notaker"):
@@ -562,10 +562,7 @@ class ChromeScenario(Scenario):
             scratch["workspace"] == "ws-2" or scratch["workspace"].endswith(":2"),
             "Cold scratch restart lost workspace/app ID rule",
         )
-        require(
-            marker.encode() in self.copied_text(marker.encode()),
-            "Scratch did not resume the selected notebook entry",
-        )
+        self.require_empty_editor()
         require(
             marker in scratch_note.read_text(), "Scratch restart changed saved entry"
         )
@@ -581,7 +578,7 @@ class ChromeScenario(Scenario):
         self.key("q", ctrl=True)
         require(app.wait(timeout=10) == 0, "Restarted scratch failed clean exit")
         self.record(
-            "Scratch notebook selector routes new entries to Gamma and restores the entry and scratch app ID after restart"
+            "Scratch notebook selector routes new entries to Gamma; restart preserves saved notes and opens an empty Scratch"
         )
         (self.root / "chrome.json").write_text(
             json.dumps(
