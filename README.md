@@ -2,9 +2,9 @@
 
 A native, local-first notebook and journal for Linux/Wayland. Keep notes, code snippets and tasks together in ordinary Markdown and source files, with autosave and revision history.
 
-![NoTaker showing notebook tabs and a journal checklist in Markdown preview](docs/screenshots/main-window.png)
+![NoTaker with icon controls, notebook navigation and a live Markdown editor](docs/screenshots/main-window.png)
 
-*The main window with a custom transparent theme. Colours and opacity are configurable; desktop blur comes from the compositor.*
+*The main window following a Noctalia palette. Choose desktop colours, built-in light/dark themes, or your own colour set.*
 
 ## What you can do
 
@@ -14,7 +14,7 @@ A native, local-first notebook and journal for Linux/Wayland. Keep notes, code s
 - **Keep tasks inside your notes**, then manage their priorities, prerequisites and dates in Tasks and Calendar.
 - **Work with code**, using built-in syntax highlighting and optional system formatters and language servers.
 - **Revisit earlier revisions** and keep your library portable, including its attachments and history.
-- **Adjust themes, transparency and shortcuts** for both main and scratch windows.
+- **Follow Noctalia’s palette or customise themes, transparency and shortcuts** for both main and scratch windows.
 
 No cloud service or proprietary note database is required. The application uses C++20 and a custom Rummage-derived interface, without Electron, Qt or GTK. Linux/Wayland is the implemented backend; Windows, macOS and X11 are not currently supported.
 

@@ -2,6 +2,7 @@
 
 #include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,9 @@ struct ThemeSet {
 };
 
 struct ThemeSettings {
+    // Runtime-only external palette: never serialized into the user's colour sets.
+    std::optional<ThemeSet> noctalia;
+    std::string noctalia_status;
     std::string active{"Dark"};
     std::map<std::string, ThemeSet> sets;
     nlohmann::json extra = nlohmann::json::object();

@@ -48,14 +48,14 @@ int main() {
                                                rect.y >= state.bounds.bottom() - 40;
                             require(body || fixed,
                                     "Partially clipped settings control accepted input");
-                            if (label == "Library" || label == "Style" || label == "History" ||
+                            if (label == "Library" || label == "Appearance" || label == "History" ||
                                 label == "Keys" || label == "Code")
                                 require(rect.right() < state.body.x &&
                                             rect.y >= state.navigation.y &&
                                             rect.bottom() <= state.navigation.bottom(),
                                         "Settings navigation must stay in the left pane");
                             reached.insert(label);
-                            draw_glass_control(renderer, rect, palette, selected);
+                            draw_control(renderer, rect, palette, selected);
                         },
                         [](SettingsAction) {});
                     renderer.end_frame();

@@ -78,13 +78,13 @@ std::string diagnostic_tooltip_text(const Diagnostic& diagnostic) {
 }
 
 Palette Palette::light() {
-    return {.background = ui::Color::rgb(0xf9f7f2),
-            .panel = ui::Color::rgb(0xeeece5),
-            .raised = ui::Color::rgb(0xdce4e0),
-            .text = ui::Color::rgb(0x28352f),
-            .muted = ui::Color::rgb(0x69776f),
-            .accent = ui::Color::rgb(0x167765),
-            .selection = ui::Color::rgb(0xc0dfd5),
+    return {.background = ui::Color::rgb(0xf8f9fc),
+            .panel = ui::Color::rgb(0xeff1f6),
+            .raised = ui::Color::rgb(0xe0e4ed),
+            .text = ui::Color::rgb(0x252a35),
+            .muted = ui::Color::rgb(0x626d80),
+            .accent = ui::Color::rgb(0x4d60ad),
+            .selection = ui::Color::rgb(0xd5ddf5),
             .error = ui::Color::rgb(0xad3c39),
             .keyword = ui::Color::rgb(0x355b9a),
             .string = ui::Color::rgb(0x39763c),

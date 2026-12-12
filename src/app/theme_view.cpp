@@ -14,7 +14,9 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
     const auto appearance = draft.appearance();
     const auto names = theme_names(settings);
     const float picker_height = state.picking ? names.size() * 34.F + 8 : 0;
-    const float content_height = 220 + picker_height + theme_roles().size() * 36.F;
+    const bool following = settings.active == "Noctalia";
+    const float follow_height = following ? 44.F : 0.F;
+    const float content_height = 220 + follow_height + picker_height + theme_roles().size() * 36.F;
     const float bw = std::min(620.F, width - 24), bh = std::min(650.F, height - 32);
     const ui::Rect box{(width - bw) / 2, (height - bh) / 2, bw, bh};
     state.bounds = box;
@@ -26,10 +28,10 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
     r.draw_box(box, {.fill = palette.panel,
                      .radius = ui::Corners::all(10),
                      .border_width = 1,
-                     .border = palette.accent});
+                     .border = mix_color(palette.panel, palette.muted, .25F)});
     if (auto* frame = ui::AccessibleFrame::current())
         frame->dialog("Colours and transparency", box);
-    r.draw_text("Colours and transparency", box.x + 16, box.y + 13, 18, palette.accent, bw - 110);
+    r.draw_text("Colours and transparency", box.x + 16, box.y + 13, 18, palette.text, bw - 110);
     auto rename_last = [&](const std::string& name) {
         if (auto* frame = ui::AccessibleFrame::current())
             for (auto it = frame->nodes.rbegin(); it != frame->nodes.rend(); ++it)
@@ -56,7 +58,7 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
             return true;
         }
         if (!rect.intersect(state.body).empty()) {
-            draw_glass_control(r, rect, palette, selected);
+            draw_control(r, rect, palette, selected);
             r.draw_text(label, rect.x + 10, rect.y + 7, 12, palette.text, rect.width - 20);
         }
         return false;
@@ -82,6 +84,14 @@ void draw_theme_view(ThemeViewState& state, const ThemeDraft& draft, ui::Rendere
         }
     }
     float top = y + picker_height;
+    if (following) {
+        r.draw_text(settings.noctalia_status.empty() ? "Save to connect Noctalia’s palette."
+                                                     : settings.noctalia_status,
+                    x + 2, top + 40, 11, palette.muted, w - 4);
+        r.draw_text("Save enables colour sync. Edit colours to save an independent copy.", x + 2,
+                    top + 58, 11, palette.muted, w - 4);
+        top += follow_height;
+    }
     button({x, top + 40, (w - 8) / 2, 30}, "Save as…",
            [emit] { emit({ThemeViewActionKind::SaveAs, {}, 0}); });
     if (settings.sets.contains(settings.active))

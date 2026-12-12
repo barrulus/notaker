@@ -18,10 +18,10 @@ namespace notaker {
 namespace ui = rummage::ui;
 
 struct Palette {
-    ui::Color background = ui::Color::rgb(0x151a23), panel = ui::Color::rgb(0x1c2330),
-              raised = ui::Color::rgb(0x293447), text = ui::Color::rgb(0xeeeae2),
-              muted = ui::Color::rgb(0x9aa8bb), accent = ui::Color::rgb(0x80d9bd),
-              selection = ui::Color::rgb(0x355368), error = ui::Color::rgb(0xffa29b),
+    ui::Color background = ui::Color::rgb(0x17191f), panel = ui::Color::rgb(0x1d2027),
+              raised = ui::Color::rgb(0x2b303b), text = ui::Color::rgb(0xe8eaf0),
+              muted = ui::Color::rgb(0x9ba3b4), accent = ui::Color::rgb(0xa9b8fa),
+              selection = ui::Color::rgb(0x394461), error = ui::Color::rgb(0xffa29b),
               keyword = ui::Color::rgb(0x9ebfff), string = ui::Color::rgb(0xa8d9a2),
               number = ui::Color::rgb(0xe5bd84), type = ui::Color::rgb(0xc7adeb);
     IconStyle icon_style{IconStyle::outline};

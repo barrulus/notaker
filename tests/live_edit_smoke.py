@@ -116,7 +116,7 @@ def run(args):
                 e.get("event") == "tooltip_shown" and "Bold" in e.get("label", "")
                 for e in events(trace)[prior:]))
             prior = len(events(trace))
-            s.hover("notaker", 388, 216, "05-read-tooltip")
+            s.hover("notaker", 342, 216, "05-read-tooltip")
             wait_for("text-button tooltip", lambda: any(
                 e.get("event") == "tooltip_shown" and "Read" in e.get("label", "")
                 for e in events(trace)[prior:]))
@@ -127,12 +127,12 @@ def run(args):
                 for e in events(trace)[prior:]))
 
             before_modes = note.read_bytes()
-            s.click("notaker", 388, 216)
+            s.click("notaker", 342, 216)
             s.screenshot("07-read-mode")
-            s.click("notaker", 450, 216)
+            s.click("notaker", 384, 216)
             s.screenshot("08-source-mode")
             require(note.read_bytes() == before_modes, "Changing modes rewrote source")
-            s.click("notaker", 320, 216)
+            s.click("notaker", 300, 216)
 
             main = s.focus("notaker")
             if not main.get("floating", False):
@@ -143,7 +143,7 @@ def run(args):
             wait_for("minimum width", lambda: s.window("notaker")["w"] == 760)
             s.screenshot("09-minimum-width-live-editor")
 
-            s.click("notaker", 450, 216)
+            s.click("notaker", 384, 216)
             prior = len(events(trace))
             s.key("n", ctrl=True)
             wait_for("chosen Source mode retained", lambda: any(
@@ -153,7 +153,7 @@ def run(args):
             s.key("s", ctrl=True)
             source_note = wait_for("source note saved", lambda: next(iter(s.notes_containing("# Source mode retained")), None))
             require("\\#" not in source_note.read_text(), "Source typing was escaped as live text")
-            s.click("notaker", 320, 216)
+            s.click("notaker", 300, 216)
             prior = len(events(trace))
             s.key("n", ctrl=True, alt=True)
             s.type_text("mode-test.py")

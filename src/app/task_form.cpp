@@ -133,7 +133,7 @@ void draw_date_picker(TaskFormFields& fields, Task& task, ui::Renderer& renderer
                 },
                 task.target == date);
         else {
-            draw_glass_control(renderer, rect, palette, task.target == date);
+            draw_control(renderer, rect, palette, task.target == date);
             renderer.draw_text(std::to_string(day), rect.x + 10, rect.y + 7, 12, palette.text,
                                rect.width - 12);
         }
@@ -304,7 +304,7 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
             return true;
         }
         if (!rect.intersect(body).empty()) {
-            draw_glass_control(renderer, rect, palette, selected);
+            draw_control(renderer, rect, palette, selected);
             renderer.draw_text(label, rect.x + 10, rect.y + 7, 12, palette.text, rect.width - 20);
         }
         return false;
@@ -318,7 +318,7 @@ void draw_task_form_fields(TaskFormFields& fields, Task& task,
             draw_button(rect, "", std::move(action), checked);
             checkbox_semantics(accessible_name, checked);
         } else {
-            draw_glass_control(renderer, rect, palette, checked);
+            draw_control(renderer, rect, palette, checked);
         }
         const ui::Rect square{rect.x + 10, rect.y + (rect.height - 16) / 2, 16, 16};
         renderer.draw_box(square, {.fill = palette.background,

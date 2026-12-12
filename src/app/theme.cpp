@@ -25,7 +25,9 @@ const std::vector<ThemeRole>& theme_roles() {
 }
 
 namespace {
-bool builtin(const std::string& name) { return name == "Dark" || name == "Light"; }
+bool builtin(const std::string& name) {
+    return name == "Dark" || name == "Light" || name == "Noctalia";
+}
 
 void validate_name(const std::string& name) {
     if (name.empty() || name.size() > 80 || name.front() == ' ' || name.back() == ' ' ||
@@ -114,7 +116,8 @@ ThemeSettings parse_theme_settings(const nlohmann::json& source, bool fallback_l
         for (auto it = sets.begin(); it != sets.end(); ++it) {
             validate_name(it.key());
             if (builtin(it.key()))
-                throw std::invalid_argument("Dark and Light are reserved colour set names");
+                throw std::invalid_argument(
+                    "Dark, Light and Noctalia are reserved colour set names");
             result.sets[it.key()] = parse_set(it.value(), fallback_light);
         }
         if (source.contains("active")) {
@@ -151,7 +154,7 @@ nlohmann::json serialize_theme_settings(const ThemeSettings& settings) {
     for (const auto& [name, set] : settings.sets) {
         validate_name(name);
         if (builtin(name))
-            throw std::invalid_argument("Dark and Light are reserved colour set names");
+            throw std::invalid_argument("Dark, Light and Noctalia are reserved colour set names");
         validate_opacity(set.opacity);
         auto value = set.extra.is_object() ? set.extra : nlohmann::json::object();
         auto colors = value.value("colors", nlohmann::json::object());
@@ -175,6 +178,14 @@ nlohmann::json serialize_theme_settings(const ThemeSettings& settings) {
 }
 
 ThemeAppearance theme_appearance(const ThemeSettings& settings) {
+    if (settings.active == "Noctalia") {
+        ThemeSettings resolved;
+        resolved.active = "Resolved";
+        resolved.sets[resolved.active] = settings.noctalia.value_or(ThemeSet{});
+        auto appearance = theme_appearance(resolved);
+        appearance.name = "Noctalia";
+        return appearance;
+    }
     if (builtin(settings.active))
         return {settings.active == "Light" ? Palette::light() : Palette{},
                 settings.active == "Light", 1, settings.active};
@@ -194,7 +205,7 @@ ThemeAppearance theme_appearance(const ThemeSettings& settings) {
 }
 
 std::vector<std::string> theme_names(const ThemeSettings& settings) {
-    std::vector<std::string> result{"Dark", "Light"};
+    std::vector<std::string> result{"Dark", "Light", "Noctalia"};
     for (const auto& [name, set] : settings.sets) {
         (void)set;
         result.push_back(name);
@@ -256,6 +267,8 @@ namespace {
 ThemeSet selected_set(const ThemeSettings& settings) {
     if (!builtin(settings.active))
         return settings.sets.at(settings.active);
+    if (settings.active == "Noctalia")
+        return settings.noctalia.value_or(ThemeSet{});
     ThemeSet result;
     result.light = settings.active == "Light";
     return result;
@@ -314,6 +327,11 @@ void ThemeDraft::opacity(float value) {
 }
 
 void ThemeDraft::reset() {
+    if (settings.active == "Noctalia") {
+        working = selected_set(settings);
+        modified = false;
+        return;
+    }
     working.colors.clear();
     working.opacity = 1;
     modified = draft_differs(*this);

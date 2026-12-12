@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
                 "Theme settings exposed as a dialog");
         h.click_label("Colour set: Ocean");
         require(h.state.picking, "Theme picker expands");
-        for (const auto& name : {"Dark", "Light", "Ocean"})
+        for (const auto& name : {"Dark", "Light", "Noctalia", "Ocean"})
             require(std::any_of(h.buttons.begin(), h.buttons.end(),
                                 [&](const auto& b) { return b.label == name; }),
                     "Picker contains builtins and named custom set");
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
                 "Save as opens parent's name editor");
         h.draft.select("Ocean");
         h.draw();
-        h.activate("Edit Background: #151A23");
+        h.activate("Edit Background: " + theme_color_hex(Palette{}.background));
         require(h.actions.back().kind == ThemeViewActionKind::EditColor &&
                     h.actions.back().value == "background",
                 "Color swatch edits correct palette role");

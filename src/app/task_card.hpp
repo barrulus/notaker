@@ -11,9 +11,9 @@ inline ui::Rect task_card_checkbox(ui::Rect row) {
 // Keep the checkbox and title on one surface, like a row in the task list.
 inline void draw_task_card(ui::Renderer& renderer, ui::Rect row, const Palette& palette,
                            const std::string& label, bool checked, bool focused = false) {
-    draw_glass_control(renderer, row, palette);
+    draw_control(renderer, row, palette);
     const auto checkbox = task_card_checkbox(row);
-    draw_glass_control(renderer, checkbox, palette, checked, focused);
+    draw_control(renderer, checkbox, palette, checked, focused);
     const ui::Rect square{checkbox.x + 7, checkbox.y + 7, 14, 14};
     renderer.draw_box(square, {.fill = ui::Color::rgba(0),
                                .radius = ui::Corners::all(2),

@@ -48,7 +48,9 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
                         .border_width = 1,
                         .border = palette.accent});
     };
-    const char* pages[] = {"Library", "Style", "History", "Keys", "Code"};
+    const char* pages[] = {"Library", "Appearance", "History", "Keys", "Code"};
+    const Icon page_icons[] = {Icon::notebook, Icon::palette, Icon::history, Icon::keyboard,
+                               Icon::source};
     const float row_height = std::min(36.F, s.navigation.height / 5);
     r.fill_rect({s.navigation.right() + 7, s.navigation.y, 1, s.navigation.height},
                 mix_color(palette.panel, palette.muted, .25F));
@@ -89,8 +91,13 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
         r.fill_rect(row, selected ? mix_color(palette.panel, palette.accent, .16F) : palette.panel);
         if (selected)
             r.fill_rect({row.x, row.y + 2, 3, row.height - 4}, palette.accent);
-        r.draw_text(pages[i], row.x + 14, row.y + (row.height - 14) / 2, 12,
-                    selected ? palette.accent : palette.text, row.width - 20);
+        const bool show_icon = navigation_width >= 125 && row.height >= 26;
+        if (show_icon)
+            draw_icon(r, {row.x + 12, row.y + (row.height - 18) / 2, 18, 18}, page_icons[i],
+                      selected ? palette.accent : palette.muted, palette.icon_style);
+        const float label_x = show_icon ? 40 : 10;
+        r.draw_text(pages[i], row.x + label_x, row.y + (row.height - 14) / 2, 12,
+                    selected ? palette.accent : palette.text, row.width - label_x - 4);
         if (s.focus == i)
             r.draw_box(row,
                        {.fill = ui::Color::rgba(0), .border_width = 1, .border = palette.accent});
@@ -103,7 +110,7 @@ void draw_settings_view(SettingsViewState& s, ui::Renderer& r, const Palette& pa
         if (rect.y >= s.body.y && rect.bottom() <= s.body.bottom())
             button(rect, label, std::move(action), selected);
         else if (!rect.intersect(s.body).empty()) {
-            draw_glass_control(r, rect, palette, selected);
+            draw_control(r, rect, palette, selected);
             r.draw_text(label, x + 10, rect.y + 7, 12, palette.text, inner - 20);
         }
     };

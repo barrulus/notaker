@@ -37,6 +37,12 @@ enum class Icon {
     chevron_down,
     chevron_up,
     more,
+    notebook,
+    tasks,
+    calendar,
+    open,
+    palette,
+    keyboard,
 };
 
 namespace icon_detail {
@@ -189,6 +195,12 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
             case Icon::picture:
             case Icon::divider:
             case Icon::more:
+            case Icon::notebook:
+            case Icon::tasks:
+            case Icon::calendar:
+            case Icon::open:
+            case Icon::palette:
+            case Icon::keyboard:
                 break;
         }
     }
@@ -361,6 +373,58 @@ inline void draw_icon(rummage::ui::Renderer& renderer, rummage::ui::Rect bounds,
         case Icon::chevron_down:
             p.line(6, 9, 12, 15);
             p.line(12, 15, 18, 9);
+            break;
+        case Icon::notebook:
+            p.box(4, 3, 16, 18, 2);
+            p.line(8, 3, 8, 21);
+            p.line(11, 8, 17, 8);
+            p.line(11, 12, 16, 12);
+            break;
+        case Icon::tasks:
+            p.box(3, 4, 18, 17, 2);
+            p.line(6, 9, 8, 11);
+            p.line(8, 11, 11, 7);
+            p.line(14, 9, 18, 9);
+            p.line(6, 16, 8, 18);
+            p.line(8, 18, 11, 14);
+            p.line(14, 16, 18, 16);
+            break;
+        case Icon::calendar:
+            p.box(3, 5, 18, 16, 2);
+            p.line(3, 10, 21, 10);
+            p.line(8, 3, 8, 7);
+            p.line(16, 3, 16, 7);
+            p.disc(8, 14, 1);
+            p.disc(12, 14, 1);
+            p.disc(16, 14, 1);
+            p.disc(8, 18, 1);
+            p.disc(12, 18, 1);
+            break;
+        case Icon::open:
+            p.line(4, 4, 10, 4);
+            p.line(4, 4, 4, 20);
+            p.line(4, 20, 20, 20);
+            p.line(20, 20, 20, 14);
+            p.line(12, 12, 21, 3);
+            p.line(14, 3, 21, 3);
+            p.line(21, 3, 21, 10);
+            break;
+        case Icon::palette:
+            p.arc(12, 12, 9, pi / 2, 3 * pi / 2);
+            p.line(21, 12, 15, 12);
+            p.line(15, 12, 12, 21);
+            p.disc(7, 10, 1.3F);
+            p.disc(11, 6, 1.3F);
+            p.disc(16, 8, 1.3F);
+            p.disc(7, 16, 1.3F);
+            break;
+        case Icon::keyboard:
+            p.box(2, 5, 20, 14, 2);
+            for (int x = 6; x <= 18; x += 4) {
+                p.disc(x, 9, .7F);
+                p.disc(x, 12, .7F);
+            }
+            p.line(7, 16, 17, 16);
             break;
         case Icon::more:
             p.disc(5, 12, 1.6F);

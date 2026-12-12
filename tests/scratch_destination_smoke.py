@@ -39,7 +39,7 @@ def run(args):
             original = capture("Journal", "Original capture")
             original_id = metadata(s.library, original)["id"]
             # Open shares the existing session with main.
-            s.click("notaker-scratch", scratch["w"] - 88, 23)
+            s.click("notaker-scratch", scratch["w"] - 68, 23)
             s.focus("notaker")
             s.copied_text(b"Original capture")
             s.focus("notaker-scratch")
@@ -64,7 +64,7 @@ def run(args):
             s.copied_text(b"Separate target capture")
             s.key("End", ctrl=True)
             # A newly typed draft must also be flushed to its original notebook.
-            s.click("notaker-scratch", scratch["w"] - 165, 23)
+            s.click("notaker-scratch", scratch["w"] - 106, 23)
             s.type_text("Unfinished target draft\n")
             destination(0)
             wait_for("draft preserved", lambda: s.notebook_notes("Target", "Unfinished target draft"))

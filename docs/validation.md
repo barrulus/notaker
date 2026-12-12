@@ -2,6 +2,12 @@
 
 Recorded on 2026-12-03, x86_64 Linux, Intel Core Ultra 9 275HX and the pinned Nix environment. Desktop tests use private compositors, buses, configuration directories and temporary libraries; they do not modify the user's running desktop or notes. Rendering uses Mesa llvmpipe.
 
+## UI and desktop palette checks
+
+The December 2026 UI refresh passes all 26 configured CTest tests, including theme parsing, custom-theme save/reset, legacy Noctalia colour mapping, invalid palette handling, and non-destructive bridge installation. Private Wayland smoke tests cover icon-mode controls, Markdown toolbar selection, compact Scratch, settings navigation, and live Noctalia dark/light updates in both windows. The palette smoke test isolates shell IPC with a command recorder; the generated JSON template was also rendered with the installed Noctalia CLI and all eight exported roles matched.
+
+`tests/noctalia_smoke.py` exercises preview without installing files, explicit Save/connection, atomic palette updates, recovery from partial JSON writes, and opting out. `tests/markup_toolbar_smoke.py`, `tests/live_edit_smoke.py`, and `tests/settings_smoke.py` cover the corresponding editor and settings workflows.
+
 ## Embedded tasks — 2026-12-04
 
 Release and AddressSanitizer/UndefinedBehaviorSanitizer builds pass all **11 CTest suites**, including the offscreen task-view and task-form tests (`ASAN_OPTIONS=detect_leaks=0` for the sanitizer run). C++ formatting, Python syntax and whitespace checks pass.

@@ -60,7 +60,7 @@ class MarkupScenario(ChromeScenario):
         self.command(25)  # Redo
         saved("[alpha beta](https://example.test/a%20b)")
         self.screenshot("02-formatting-and-undo")
-        self.click("notaker", 450, 216)  # Source
+        self.click("notaker", 384, 216)  # Source
         self.key("a", ctrl=True)
         self.type_text("one\ntwo")
         self.key("a", ctrl=True)

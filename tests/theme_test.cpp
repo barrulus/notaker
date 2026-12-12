@@ -1,10 +1,14 @@
 #include "app/theme.hpp"
 
 #include <cmath>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <unistd.h>
+
+#include "app/noctalia.hpp"
 
 using namespace notaker;
 
@@ -188,6 +192,94 @@ int main() {
                  {{"active", "X"}, {"sets", {{"X", {{"base", "unknown"}}}}}},
                  {{"active", "X"}, {"sets", {{"X", {{"colors", {{"text", false}}}}}}}}})
             rejects([&] { (void)parse_theme_settings(invalid); }, "Invalid theme JSON accepted");
+        const nlohmann::json desktop{{"surface", "#15151F"},    {"surface_container", "#242432"},
+                                     {"on_surface", "#EEEAF5"}, {"on_surface_variant", "#B9B3C5"},
+                                     {"primary", "#BFA2EA"},    {"secondary", "#AACCDD"},
+                                     {"tertiary", "#DDBBAA"},   {"error", "#FF9988"}};
+        auto following = parse_theme_settings({{"active", "Noctalia"}});
+        require(theme_appearance(following).name == "Noctalia" && following.sets.empty(),
+                "Following works before Noctalia is installed, using the default fallback");
+        following.noctalia = parse_noctalia_palette(desktop);
+        auto desktop_appearance = theme_appearance(following);
+        require(!desktop_appearance.light &&
+                    theme_color_hex(desktop_appearance.palette.accent) == "#BFA2EA" &&
+                    theme_color_hex(desktop_appearance.palette.panel) == "#242432",
+                "Resolved Noctalia roles map to the editor and chrome");
+        auto desktop_json = serialize_theme_settings(following);
+        require(desktop_json["active"] == "Noctalia" && desktop_json["sets"].empty() &&
+                    !desktop_json.contains("noctalia"),
+                "External colours are never frozen into saved theme settings");
+        ThemeDraft desktop_draft(following);
+        require(desktop_draft.save().active == "Noctalia", "Unmodified Noctalia remains live");
+        desktop_draft.color("accent", "#123456");
+        rejects([&] { (void)desktop_draft.save(); }, "Edited external palette needs a name");
+        desktop_draft.reset();
+        require(!desktop_draft.modified &&
+                    theme_color_hex(desktop_draft.appearance().palette.accent) == "#BFA2EA",
+                "Reset restores external colours rather than builtin colours");
+        auto independent = desktop_draft.save("Desktop copy");
+        require(independent.active == "Desktop copy" && independent.sets.size() == 1 &&
+                    independent.sets.at("Desktop copy").colors.at("accent") == "#BFA2EA",
+                "Save as captures external palette in an independent theme");
+        rejects([&] { create_theme(independent, "Noctalia"); }, "Noctalia name is reserved");
+        auto light_desktop = desktop;
+        light_desktop["surface"] = "#F8F8FC";
+        require(parse_noctalia_palette(light_desktop).light, "Light mode follows external surface");
+        auto bad_desktop = desktop;
+        bad_desktop["error"] = "broken";
+        rejects([&] { parse_noctalia_palette(bad_desktop); },
+                "Malformed palette is rejected whole");
+        bad_desktop.erase("error");
+        rejects([&] { parse_noctalia_palette(bad_desktop); }, "Incomplete palette is rejected");
+        nlohmann::json legacy_desktop;
+        for (const auto& [modern, legacy] : std::vector<std::pair<std::string, std::string>>{
+                 {"surface", "mSurface"},
+                 {"surface_container", "mSurfaceVariant"},
+                 {"on_surface", "mOnSurface"},
+                 {"on_surface_variant", "mOnSurfaceVariant"},
+                 {"primary", "mPrimary"},
+                 {"secondary", "mSecondary"},
+                 {"tertiary", "mTertiary"},
+                 {"error", "mError"}})
+            legacy_desktop[legacy] = desktop[modern];
+        require(parse_noctalia_palette(legacy_desktop).colors == following.noctalia->colors,
+                "Legacy Noctalia roles produce the same palette");
+        char folder[] = "/tmp/notaker-noctalia-test-XXXXXX";
+        require(mkdtemp(folder), "Create isolated palette fixture");
+
+        struct Cleanup {
+            std::filesystem::path root;
+
+            ~Cleanup() { std::filesystem::remove_all(root); }
+        } cleanup{folder};
+
+        const auto root = cleanup.root;
+        NoctaliaPaths paths{root / "app/colors.json", root / "legacy.json",
+                            root / "shell/notaker.toml", root / "app/template.json"};
+        require(!load_noctalia_palette(paths).colors,
+                "Missing source waits without a parse failure");
+        std::ofstream(paths.legacy) << legacy_desktop.dump();
+        require(load_noctalia_palette(paths).colors->colors == following.noctalia->colors,
+                "Legacy palette loads without needing a template");
+        connect_noctalia(paths);
+        connect_noctalia(paths);
+        require(std::filesystem::exists(paths.input) && std::filesystem::exists(paths.config),
+                "Connect installs its dedicated files and is idempotent");
+        std::ofstream(paths.output) << light_desktop.dump();
+        require(load_noctalia_palette(paths).colors->light,
+                "Modern export takes priority over stale legacy files");
+        std::ofstream(paths.output) << "{partial";
+        require(!load_noctalia_palette(paths).colors,
+                "Invalid new export cannot silently load an outdated legacy palette");
+        std::ofstream(paths.output) << desktop.dump();
+        require(load_noctalia_palette(paths).colors->colors == following.noctalia->colors,
+                "Valid subsequent update recovers from a partial write");
+        std::ofstream(paths.config) << "# user configuration\n";
+        rejects([&] { connect_noctalia(paths); }, "Connect cannot clobber a user-owned config");
+        std::ifstream config(paths.config);
+        std::string retained;
+        std::getline(config, retained);
+        require(retained == "# user configuration", "Existing configuration preserved");
         std::cout << "Theme drafts, explicit save/delete, migration, roundtrip and validation "
                      "checks passed\n";
     } catch (const std::exception& error) {

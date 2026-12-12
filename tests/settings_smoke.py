@@ -155,8 +155,8 @@ class SettingsScenario(ChromeScenario):
         wait_for(
             "failed destination reopens original",
             lambda: (
-                self.window("notaker")
-                and self.window("notaker")["id"] != previous_window
+                (window := self.window("notaker"))
+                and window["id"] != previous_window
             ),
         )
         self.focus("notaker")

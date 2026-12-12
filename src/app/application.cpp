@@ -50,6 +50,7 @@
 #include "editor/editor.hpp"
 #include "editor/formatted_editor.hpp"
 #include "icons.hpp"
+#include "noctalia.hpp"
 #include "notebook_tree.hpp"
 #include "settings_view.hpp"
 #include "task_card.hpp"
@@ -597,6 +598,9 @@ class Application {
     unsigned pending_order_writes_{};
     std::map<std::string, Picture> images_;
     ThemeSettings themes_;
+    NoctaliaPaths noctalia_paths_{noctalia_paths()};
+    bool noctalia_loading_{};
+    std::string noctalia_connection_status_;
     float background_opacity_{1.F};
     std::uint64_t theme_generation_{};
     unsigned pending_theme_writes_{};
@@ -668,7 +672,11 @@ public:
                 light_);
         } catch (...) {
         }
+        const auto desktop_palette = load_noctalia_palette(noctalia_paths_);
+        themes_.noctalia = desktop_palette.colors;
+        themes_.noctalia_status = desktop_palette.status;
         apply_palette();
+        loop_.add_timer(2s, 2s, [this] { refresh_noctalia(); });
         theme_watch_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (theme_watch_ >= 0) {
             inotify_add_watch(theme_watch_, (library_.root() / ".notaker").c_str(),
@@ -696,6 +704,8 @@ public:
                                         if (serialize_theme_settings(next) ==
                                             serialize_theme_settings(themes_))
                                             return;
+                                        next.noctalia = themes_.noctalia;
+                                        next.noctalia_status = themes_.noctalia_status;
                                         themes_ = std::move(next);
                                         theme_write_failed_ = false;
                                         ++theme_generation_;
@@ -1152,12 +1162,87 @@ private:
         return binding.empty() ? label : label + " · " + shortcut_label(binding);
     }
 
+    void refresh_noctalia() {
+        const bool previewing =
+            std::any_of(views_.begin(), views_.end(), [](const auto& v) { return v->theme_open; });
+        if (noctalia_loading_ || (themes_.active != "Noctalia" && !previewing))
+            return;
+        noctalia_loading_ = true;
+        worker_.post([this] {
+            auto result = load_noctalia_palette(noctalia_paths_);
+            loop_.post([this, result = std::move(result)] {
+                noctalia_loading_ = false;
+                const bool changed =
+                    result.status != themes_.noctalia_status ||
+                    (result.colors &&
+                     (!themes_.noctalia || result.colors->colors != themes_.noctalia->colors ||
+                      result.colors->light != themes_.noctalia->light));
+                if (!changed)
+                    return;
+                if (result.colors)
+                    themes_.noctalia = result.colors;
+                themes_.noctalia_status = result.status;
+                bool previewing = false;
+                for (auto& v : views_) {
+                    if (!v->theme_open)
+                        continue;
+                    auto& draft = v->theme_draft;
+                    draft.settings.noctalia = themes_.noctalia;
+                    draft.settings.noctalia_status = result.status;
+                    if (draft.settings.active == "Noctalia" && !draft.modified)
+                        draft.select("Noctalia");
+                    // A live update never discards an unsaved custom preview.
+                    apply_palette(draft.appearance());
+                    previewing = true;
+                }
+                if (!previewing)
+                    apply_palette();
+                redraw();
+            });
+        });
+    }
+
+    void enable_noctalia() {
+        noctalia_connection_status_.clear();
+        worker_.post([this] {
+            std::string error;
+            try {
+                connect_noctalia(noctalia_paths_);
+                ProcessRequest request;
+                request.argv = {"noctalia", "msg", "config-reload"};
+                request.timeout = 1500ms;
+                request.output_limit = 4096;
+                if (run_process(request).ok()) {
+                    request.argv = {"noctalia", "msg", "templates-apply"};
+                    if (!run_process(request).ok())
+                        error = "Noctalia connected; waiting for its next palette update";
+                } else if (!load_noctalia_palette(noctalia_paths_).colors)
+                    error = "Noctalia connected; start Noctalia to receive its palette";
+            } catch (const std::exception& e) {
+                error = std::string("Noctalia: ") + e.what();
+            }
+            loop_.post([this, error] {
+                noctalia_connection_status_ = error;
+                if (!error.empty() && themes_.active == "Noctalia")
+                    for (auto& view : views_)
+                        view->status = error;
+                refresh_noctalia();
+                redraw();
+            });
+        });
+    }
+
     void apply_palette(std::optional<ThemeAppearance> preview = std::nullopt) {
         const auto appearance = preview.value_or(theme_appearance(themes_));
         palette_ = appearance.palette;
         palette_.icon_style = icon_style_;
         light_ = appearance.light;
         background_opacity_ = appearance.opacity;
+        trace_event({{"event", "palette_applied"},
+                     {"name", appearance.name},
+                     {"background", theme_color_hex(palette_.background)},
+                     {"accent", theme_color_hex(palette_.accent)},
+                     {"light", light_}});
         for (auto& view : views_) {
             view->window->set_background(palette_.background);
             view->window->set_background_opacity(background_opacity_);
@@ -1166,6 +1251,8 @@ private:
 
     void publish_theme(ThemeSettings next, std::function<void(bool)> done = {}) {
         const auto value = serialize_theme_settings(next).dump(2) + "\n";
+        if (next.active == "Noctalia")
+            enable_noctalia();
         if (!theme_write_failed_ && !pending_theme_writes_ &&
             value == serialize_theme_settings(themes_).dump(2) + "\n") {
             if (done)
@@ -1225,7 +1312,9 @@ private:
             if (success) {
                 ptr->theme_open = false;
                 ptr->theme_view.dragging = false;
-                ptr->status = "Colours saved";
+                ptr->status = themes_.active == "Noctalia" && !noctalia_connection_status_.empty()
+                                  ? noctalia_connection_status_
+                                  : "Colours saved";
                 apply_palette();
             }
             seat_.update_text_input();
@@ -5485,9 +5574,9 @@ private:
             const float w = std::clamp(r.fonts().layout(book, 13, r.scale()).width / r.scale() + 48,
                                        110.F, 190.F);
             layout.emplace_back(ui::Rect{x, 70, w, 46}, book);
-            x += w - 12;
+            x += w + 4;
         }
-        v.tab_extent = std::max(0.F, x + 12 - v.tab_strip.width);
+        v.tab_extent = std::max(0.F, x - 4 - v.tab_strip.width);
         if (v.reveal_tab) {
             for (const auto& [rect, book] : layout)
                 if (book == v.notebook) {
@@ -5512,15 +5601,11 @@ private:
             if (hit.empty())
                 return;
             const bool selected = book == v.notebook;
-            r.draw_shadow({rect.x + 2, rect.y + 2, rect.width, rect.height}, {10, 10, 0, 0}, 3,
-                          palette_.background.with_alpha(.6F));
             button(
                 v, r, rect, book, [this, ptr = &v, book] { switch_book(*ptr, book); }, selected, {},
                 true);
             v.buttons.back().first = hit;
             v.tabs.emplace_back(hit, book);
-            if (selected)
-                r.fill_rect({rect.x + 16, rect.bottom() - 3, rect.width - 32, 3}, palette_.accent);
         };
         r.push_clip(v.tab_strip);
         for (auto it = layout.rbegin(); it != layout.rend(); ++it)
@@ -5596,7 +5681,8 @@ private:
 
     void button(View& v, ui::Renderer& r, ui::Rect rect, std::string text,
                 std::function<void()> action, bool selected = false, std::optional<Icon> icon = {},
-                bool tab = false, float trailing = 0, std::string tooltip = {}, bool enabled = true) {
+                bool tab = false, float trailing = 0, std::string tooltip = {}, bool enabled = true,
+                bool icon_label = false) {
         rummage::core::AccessibleNode node;
         node.id = "action-" + std::to_string(v.buttons.size());
         node.name = text;
@@ -5616,17 +5702,29 @@ private:
         };
         r.accessible(std::move(node), rect);
         const bool hovered = enabled && v.pointer_inside && inside(rect, v.pointer_x, v.pointer_y);
-        draw_glass_control(r, rect, palette_, selected, hovered, tab, icon == Icon::trash);
+        draw_control(r, rect, palette_, selected, hovered, tab, icon == Icon::trash,
+                     icon.has_value());
         if (icon) {
-            draw_icon(r, {rect.x + (rect.width - 20) / 2, rect.y + (rect.height - 20) / 2, 20, 20},
+            draw_icon(r,
+                      {rect.x + (icon_label ? 10 : (rect.width - 20) / 2),
+                       rect.y + (rect.height - 20) / 2, 20, 20},
                       *icon,
-                      icon == Icon::trash ? palette_.error
-                                          : (selected || hovered ? palette_.accent : palette_.text),
+                      !enabled                         ? palette_.muted.with_alpha(.45F)
+                      : hovered && icon == Icon::trash ? palette_.error
+                      : selected                       ? palette_.accent
+                      : hovered                        ? palette_.text
+                                                       : palette_.muted,
                       icon_style_);
+            if (icon_label)
+                r.draw_text(text, rect.x + 38, rect.y + (rect.height - 14) / 2, 12,
+                            selected ? palette_.accent : palette_.text, rect.width - 44);
         } else {
             const float padding = tab ? 18 : (rect.width < 40 ? 6 : 10);
-            r.draw_text(text, rect.x + padding, rect.y + (tab ? 13 : 7), tab ? 13 : 12,
-                        !enabled ? palette_.muted : selected ? palette_.accent : palette_.text,
+            r.draw_text(text, rect.x + padding, rect.y + (rect.height - (tab ? 16 : 15)) / 2,
+                        tab ? 13 : 12,
+                        !enabled   ? palette_.muted
+                        : selected ? palette_.accent
+                                   : palette_.text,
                         rect.width - padding * 2 - trailing);
         }
         v.tooltips.emplace_back(rect, tooltip.empty() ? text : std::move(tooltip));
@@ -5823,16 +5921,24 @@ private:
         auto* ptr = &v;
         const auto mode = !v.preview ? View::PageMode::source
                         : v.editing_formatted ? View::PageMode::live : View::PageMode::read;
-        button(v, r, {x, y, 76, 30}, "Live edit",
-               [this, ptr] { select_page_mode(*ptr, View::PageMode::live); }, mode == View::PageMode::live,
-               {}, false, 0, "Live edit — write directly in the formatted page");
-        button(v, r, {x + 80, y, 52, 30}, "Read",
-               [this, ptr] { select_page_mode(*ptr, View::PageMode::read); }, mode == View::PageMode::read,
-               {}, false, 0, "Read — view the page without editing");
-        button(v, r, {x + 136, y, 64, 30}, "Source",
-               [this, ptr] { select_page_mode(*ptr, View::PageMode::source); }, mode == View::PageMode::source,
-               {}, false, 0, action_label("preview", "Source — edit Markdown"));
-        return x + 208;
+        r.draw_box({x - 2, y - 2, 124, 34},
+                   {.fill = palette_.panel, .radius = ui::Corners::all(6)});
+        button(
+            v, r, {x, y, 36, 30}, "Live edit",
+            [this, ptr] { select_page_mode(*ptr, View::PageMode::live); },
+            mode == View::PageMode::live, Icon::rename, false, 0,
+            "Live edit — write directly in the formatted page");
+        button(
+            v, r, {x + 42, y, 36, 30}, "Read",
+            [this, ptr] { select_page_mode(*ptr, View::PageMode::read); },
+            mode == View::PageMode::read, Icon::preview, false, 0,
+            "Read — view the page without editing");
+        button(
+            v, r, {x + 84, y, 36, 30}, "Source",
+            [this, ptr] { select_page_mode(*ptr, View::PageMode::source); },
+            mode == View::PageMode::source, Icon::source, false, 0,
+            action_label("preview", "Source — edit Markdown"));
+        return x + 136;
     }
 
     static std::optional<std::size_t> table_dimension(const std::string& value, std::size_t maximum) {
@@ -6683,6 +6789,7 @@ private:
         const bool tree = v.query.empty() && v.notebook != "Journal";
         const bool journal = v.query.empty() && v.notebook == "Journal";
         r.fill_background({0, 116, 256, height - 146}, palette_.panel);
+        r.fill_rect({255, 116, 1, height - 146}, mix_color(palette_.panel, palette_.muted, .14F));
         if (tree) {
             button(v, r, {12, 128, 188, 30}, v.section.empty() ? "Unfiled pages" : v.section,
                    [this, ptr] { toggle_menu(*ptr, View::Menu::sections); },
@@ -6690,15 +6797,18 @@ private:
             draw_icon(r, {174, 135, 16, 16}, Icon::chevron_down, palette_.muted, icon_style_);
             button(v, r, {206, 128, 36, 30}, action_label("new_section", "New section"),
                    [this, ptr] { new_section(*ptr); }, false, Icon::new_section);
-            button(v, r, {12, 166, 116, 30}, "New page",
-                   [this, ptr] { new_note(*ptr); });
-            button(v, r, {136, 166, 108, 30}, "Actions…",
-                   [this, ptr] { toggle_menu(*ptr, View::Menu::pages); },
-                   v.menu == View::Menu::pages);
+            button(
+                v, r, {12, 166, 36, 30}, "New page", [this, ptr] { new_note(*ptr); }, false,
+                Icon::new_note);
+            button(
+                v, r, {208, 166, 36, 30}, "Page actions",
+                [this, ptr] { toggle_menu(*ptr, View::Menu::pages); }, v.menu == View::Menu::pages,
+                Icon::more);
         } else {
             r.draw_text(journal ? "JOURNAL" : "SEARCH RESULTS", 20, 137, 11, palette_.muted, 216);
-            button(v, r, {152, 128, 92, 30}, "New page",
-                   [this, ptr] { new_note(*ptr); });
+            button(
+                v, r, {208, 128, 36, 30}, "New page", [this, ptr] { new_note(*ptr); }, false,
+                Icon::new_note);
         }
         std::vector<PageTreeRow> rows;
         if (tree)
@@ -6754,12 +6864,8 @@ private:
                 const bool hovered = v.pointer_inside && inside(card, v.pointer_x, v.pointer_y);
                 if (selected || hovered)
                     r.draw_box(card, {.fill = mix_color(palette_.raised, palette_.accent,
-                                                       selected ? .12F : .04F),
-                                      .radius = ui::Corners::all(8),
-                                      .border_width = 1,
-                                      .border = mix_color(palette_.panel, palette_.accent,
-                                                         selected ? .28F : .10F),
-                                      .fill_bottom = palette_.panel});
+                                                        selected ? .12F : .04F),
+                                      .radius = ui::Corners::all(5)});
                 if (selected)
                     r.draw_box({card.x, card.y + 12, 3, card.height - 24},
                                {.fill = palette_.accent, .radius = ui::Corners::all(1.5F)});
@@ -6895,34 +7001,44 @@ private:
         auto* ptr = &v;
         r.fill_background({0, 0, width, v.scratch ? 134.F : 116.F}, palette_.panel);
         auto note_title = [&](float x, float y, float size) {
-            const ui::Rect title_rect{x, y, width - x - 126, 36};
+            const ui::Rect title_rect{x, y, width - x - 64, 36};
             const bool hovered = v.pointer_inside && inside(title_rect, v.pointer_x, v.pointer_y);
             r.draw_text(v.session ? v.session->title() : "Untitled", x, y + 5, size,
                         hovered ? palette_.accent : palette_.text, title_rect.width);
             if (v.session) {
                 v.buttons.emplace_back(title_rect, [this, ptr] { rename(*ptr); });
                 v.tooltips.emplace_back(title_rect, action_label("rename", "Edit title"));
-                button(v, r, {width - 112, y + 2, 96, 30}, "Edit title",
-                       [this, ptr] { rename(*ptr); });
+                button(
+                    v, r, {width - 50, y + 2, 34, 30}, "Edit title", [this, ptr] { rename(*ptr); },
+                    false, Icon::rename);
             }
         };
-        r.draw_text(v.scratch ? "SCRATCH" : "NoTaker", 20, 15, v.scratch ? 12 : 20,
-                    palette_.accent);
+        r.draw_text(v.scratch ? "Scratch" : "NoTaker", 20, 17, v.scratch ? 14 : 18, palette_.text);
+        const auto separator = mix_color(palette_.panel, palette_.muted, .16F);
+        if (!v.scratch) {
+            r.fill_rect({16, 55, width - 32, 1}, separator);
+            r.fill_rect({0, 115, width, 1}, separator);
+        }
         if (v.scratch) {
             button(
-                v, r, {width - 240, 8, 30, 30}, "Settings", [this, ptr] { open_settings(*ptr); },
+                v, r, {width - 160, 8, 32, 32}, "Settings", [this, ptr] { open_settings(*ptr); },
                 v.settings_open, Icon::settings);
-            button(v, r, {width - 200, 8, 70, 30}, "New", [this, ptr] { new_note(*ptr); });
-            button(v, r, {width - 122, 8, 68, 30}, "Open", [this, ptr] {
-                auto session = ptr->session;
-                open(false);
-                for (auto& main : views_)
-                    if (!main->scratch) {
-                        main->notebook = session->note.notebook;
-                        attach(*main, session);
-                        break;
-                    }
-            });
+            button(
+                v, r, {width - 122, 8, 32, 32}, "New capture", [this, ptr] { new_note(*ptr); },
+                false, Icon::new_note);
+            button(
+                v, r, {width - 84, 8, 32, 32}, "Open in main window",
+                [this, ptr] {
+                    auto session = ptr->session;
+                    open(false);
+                    for (auto& main : views_)
+                        if (!main->scratch) {
+                            main->notebook = session->note.notebook;
+                            attach(*main, session);
+                            break;
+                        }
+                },
+                false, Icon::open);
             button(v, r, {width - 46, 8, 28, 30}, "Close scratch window",
                    [ptr] { ptr->window->close(); }, false, Icon::close);
             if (!v.showing_tasks) {
@@ -6952,7 +7068,7 @@ private:
             v.editor_rect = {0, editor_top, width, std::max(1.F, height - editor_top - 34)};
         } else {
             button(
-                v, r, {140, 12, 68, 30}, "Notes",
+                v, r, {140, 8, 92, 40}, "Notes",
                 [this, ptr] {
                     ptr->showing_tasks = false;
                     ptr->task_view.drag_id.clear();
@@ -6960,17 +7076,21 @@ private:
                     ptr->status.clear();
                     seat_.update_text_input();
                 },
-                !v.showing_tasks);
+                !v.showing_tasks, Icon::notebook, true, 0, {}, true, true);
             button(
-                v, r, {214, 12, 68, 30}, "Tasks", [this, ptr] { show_tasks(*ptr, false); },
-                v.showing_tasks && !v.task_view.calendar);
+                v, r, {240, 8, 88, 40}, "Tasks", [this, ptr] { show_tasks(*ptr, false); },
+                v.showing_tasks && !v.task_view.calendar, Icon::tasks, true, 0, {}, true, true);
             button(
-                v, r, {288, 12, 86, 30}, "Calendar", [this, ptr] { show_tasks(*ptr, true); },
-                v.showing_tasks && v.task_view.calendar);
-            button(v, r, {width - 194, 12, 92, 30}, "Scratch", [this, ptr] {
-                activation_.request(display_.seat(), seat_.input_serial(), ptr->window->surface(),
-                                    [this](std::string token) { open(true, token); });
-            });
+                v, r, {336, 8, 112, 40}, "Calendar", [this, ptr] { show_tasks(*ptr, true); },
+                v.showing_tasks && v.task_view.calendar, Icon::calendar, true, 0, {}, true, true);
+            button(
+                v, r, {width - 136, 12, 34, 30}, "Scratch",
+                [this, ptr] {
+                    activation_.request(display_.seat(), seat_.input_serial(),
+                                        ptr->window->surface(),
+                                        [this](std::string token) { open(true, token); });
+                },
+                false, Icon::rename);
             button(
                 v, r, {width - 92, 12, 34, 30}, "Settings", [this, ptr] { open_settings(*ptr); },
                 v.settings_open, Icon::settings);
@@ -7110,8 +7230,10 @@ private:
             status = v.task_undo_session->note.title + ": " + v.task_undo_session->status;
         const bool offer_formatters =
             !formatter_offer_dismissed_ && !(v.session && v.session->importing);
-        r.draw_text(status, 16, height - 22, 11, palette_.muted,
-                    std::max(0.F, width - (offer_formatters ? 300.F : 150.F)));
+        const bool compact_status = width < 480;
+        r.draw_text(
+            status, 16, height - 22, 11, palette_.muted,
+            std::max(0.F, width - (offer_formatters ? (compact_status ? 104.F : 220.F) : 150.F)));
         if (v.session && v.session->importing)
             button(v, r, {width - 130, height - 29, 116, 27}, "Cancel import", [this, ptr] {
                 ptr->session->import_cancel.request_stop();
@@ -7119,16 +7241,24 @@ private:
                 redraw();
             });
         else if (offer_formatters) {
-            button(v, r, {width - 280, height - 28, 190, 26}, "Scan for formatters…", [this, ptr] {
-                open_settings(*ptr, SettingsTab::code);
-                scan_formatter_settings(ptr->settings);
-                redraw();
-            });
-            button(v, r, {width - 82, height - 28, 70, 26}, "Not now", [this] {
-                formatter_offer_dismissed_ = true;
-                config();
-                redraw();
-            });
+            const float action_width = compact_status ? 32.F : 144.F;
+            button(
+                v, r, {width - action_width - 54, height - 28, action_width, 26},
+                "Find formatters…",
+                [this, ptr] {
+                    open_settings(*ptr, SettingsTab::code);
+                    scan_formatter_settings(ptr->settings);
+                    redraw();
+                },
+                false, compact_status ? std::optional{Icon::format} : std::nullopt);
+            button(
+                v, r, {width - 46, height - 28, 30, 26}, "Dismiss formatter suggestion",
+                [this] {
+                    formatter_offer_dismissed_ = true;
+                    config();
+                    redraw();
+                },
+                false, Icon::close);
         } else if (v.session)
             r.draw_text(std::to_string(v.session->document->line_count()) + " lines", width - 110,
                         height - 22, 11, palette_.muted, 100);

@@ -106,7 +106,7 @@ class ChromeScenario(Scenario):
             width = 110  # All fixture names fit the minimum rendered tab width.
             if notebook == name:
                 return x + width / 2, 92
-            x += width - 12
+            x += width + 4
         raise AssertionError("Unknown notebook tab: " + name)
 
     def create_note_with_button(self, notebook, marker):
@@ -162,7 +162,7 @@ class ChromeScenario(Scenario):
         )
         body = original.split("---\n", 2)[2]
         window = self.window("notaker")
-        self.click("notaker", window["w"] - 64, 148)
+        self.click("notaker", window["w"] - 33, 148)
         self.type_text("A deliberate title")
         self.key("Return")
         wait_for(
@@ -348,12 +348,12 @@ class ChromeScenario(Scenario):
             "Tab order changed after restart",
         )
         self.record(
-            "Dragging reorders overlapping tabs; restart retains order and the second visible tab selects Beta"
+            "Dragging reorders notebook tabs; restart retains order and the second visible tab selects Beta"
         )
 
-        self.hover("notaker", 388, 217, "03-read-mode-tooltip")
+        self.hover("notaker", 342, 217, "03-read-mode-tooltip")
         prior = len(events(trace))
-        self.click("notaker", 388, 217)
+        self.click("notaker", 342, 217)
         wait_for(
             "read mode selector",
             lambda: any(
@@ -361,7 +361,7 @@ class ChromeScenario(Scenario):
             ),
         )
         self.screenshot("04-icon-preview")
-        self.click("notaker", 450, 217)
+        self.click("notaker", 384, 217)
         self.key("F2")
         self.drag("notaker", self.tab_center(expected, "Gamma"), (90, 92))
         require(
@@ -490,7 +490,7 @@ class ChromeScenario(Scenario):
             for line in journal_scratch.read_text().splitlines()
             if line.startswith("id:")
         )
-        self.click("notaker-scratch", scratch["w"] - 88, 23)
+        self.click("notaker-scratch", scratch["w"] - 68, 23)
         self.focus("notaker")
         require(
             seed.encode() in self.copied_text(seed.encode()),
@@ -536,7 +536,7 @@ class ChromeScenario(Scenario):
             not self.notes_containing(marker),
             "Scratch destination selection still wrote to Journal",
         )
-        self.click("notaker-scratch", scratch["w"] - 64, 110)
+        self.click("notaker-scratch", scratch["w"] - 33, 110)
         self.type_text("Scratch title chosen by me")
         self.key("Return")
         wait_for(
@@ -544,7 +544,7 @@ class ChromeScenario(Scenario):
             lambda: 'title: "Scratch title chosen by me"' in scratch_note.read_text(),
         )
         # Scratch exposes the same settings, and selection is shared with main.
-        self.click("notaker-scratch", scratch["w"] - 225, 23)
+        self.click("notaker-scratch", scratch["w"] - 144, 23)
         self.settings_tab(1, "notaker-scratch")
         self.settings_row(158, "notaker-scratch")
         self.save_settings("notaker-scratch")

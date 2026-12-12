@@ -97,7 +97,7 @@ Unlabelled or unsupported blocks, and blocks whose formatter fails, remain uncha
 
 ### Format as you type
 
-Enable **Settings → Style → Format as you type** to format automatically after a one-second typing pause. It is off by default and remembered per library.
+Enable **Settings → Appearance → Format as you type** to format automatically after a one-second typing pause. It is off by default and remembered per library.
 
 The main and scratch windows share one formatting job when editing the same note. Newer edits discard stale results, and caret and selection positions are remapped. Undo/redo does not immediately trigger formatting again. Input-method composition and mouse selection defer formatting. **Ctrl+F6** remains the explicit language-server action for the block at the cursor.
 
